@@ -146,7 +146,6 @@ class ModalTextDetector:
     _instance: ModalTextDetector | None = None
     _modal_detector = None
     _modal_lock = Lock()
-    _layout_unavailable = False
 
     def __new__(cls) -> ModalTextDetector:
         if cls._instance is None:
@@ -203,40 +202,19 @@ class ModalTextDetector:
         h, w = image.shape[:2]
         image_bytes = self._encode_png(image)
 
-        blocks: list[DetectedBlock] = []
-        text_mask_bytes: bytes | None = None
-        if not ModalTextDetector._layout_unavailable:
-            try:
-                payload = self._modal_detector.detect_layout.remote(
-                    image_bytes, text_threshold
-                )
-                text_mask_bytes = payload.get("mask", b"")
-                for row in payload.get("blocks", []) or []:
-                    x1, y1, x2, y2, score = row
-                    blocks.append(
-                        DetectedBlock(int(x1), int(y1), int(x2), int(y2), float(score))
-                    )
-            except Exception as e:  # older deployment without detect_layout
-                ModalTextDetector._layout_unavailable = True
-                logger.warning(
-                    "Modal detector has no detect_layout method (%s); "
-                    "falling back to mask-only detection. Redeploy "
-                    "modal_detector_service.py to enable text-block grouping.",
-                    e,
-                )
-                text_mask_bytes = None
-                blocks = []
+        try:
+            payload = self._modal_detector.detect_layout.remote(image_bytes, text_threshold)
+        except Exception as e:
+            raise RuntimeError(
+                "Modal detection failed. Deploy `modal_detector_service.py` and "
+                "ensure your Modal auth/env vars are configured."
+            ) from e
 
-        if text_mask_bytes is None:
-            try:
-                text_mask_bytes = self._modal_detector.detect_mask.remote(
-                    image_bytes, text_threshold
-                )
-            except Exception as e:
-                raise RuntimeError(
-                    "Modal detection failed. Deploy `modal_detector_service.py` and "
-                    "ensure your Modal auth/env vars are configured."
-                ) from e
+        text_mask_bytes = payload.get("mask", b"")
+        blocks = [
+            DetectedBlock(int(x1), int(y1), int(x2), int(y2), float(score))
+            for x1, y1, x2, y2, score in payload.get("blocks", []) or []
+        ]
 
         text_mask = self._decode_mask(text_mask_bytes, expected_h=h, expected_w=w)
         regions = self._extract_regions_from_mask(
