@@ -23,26 +23,15 @@ from huggingface_hub.utils import RepositoryNotFoundError, filter_repo_objects
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 README_PATH = PROJECT_ROOT / "README.md"
 
+# Only git-visible files are uploaded, so anything in .gitignore never reaches
+# the Space. These patterns drop the rest that the Space does not need.
 DEPLOY_IGNORE_PATTERNS = [
-    ".venv/**",
-    "venv/**",
-    "__pycache__/**",
-    "**/__pycache__/**",
-    "*.pyc",
+    # Secrets and local config; gitignored too, listed again as a safety net.
     ".env",
     ".env.*",
-    ".idea/**",
-    ".kilo/**",
-    ".kiro/**",
-    ".ruff_cache/**",
-    ".codex",
-    ".codex/**",
     "gradio_sdk.txt",
+    # Tracked, but not needed to run the Space.
     "output/**",
-    "manga_testing/**",
-    "temp_repo/**",
-    "main/weights/**",
-    # Not needed to run the Space: agent docs, the CLI and the deploy/Modal scripts.
     "AGENTS.md",
     "CLAUDE.md",
     "main/cli.py",
