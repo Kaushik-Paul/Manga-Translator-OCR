@@ -86,11 +86,8 @@ def run_translation_pipeline(
         model=cfg.model,
         translation_max_concurrent_calls=cfg.translation_max_concurrent_calls,
         source_lang=cfg.source_lang,
-        use_modal=cfg.use_modal,
         use_mangaocr_cpu=cfg.use_mangaocr_cpu,
-        use_detection_model=cfg.use_detection_model,
         modal_max_parallel_pages=cfg.modal_max_parallel_pages,
-        local_max_parallel_pages=cfg.local_max_parallel_pages,
         gradio_action_password=cfg.gradio_action_password,
         output_dir=translated_dir,
     )
@@ -106,8 +103,8 @@ def run_translation_pipeline(
         except Exception as e:
             return i, local_path, None, e
 
-    # Use batch parallel processing when Modal is enabled (same as CLI)
-    if cfg.use_modal and total > 1:
+    # Batch parallel processing (same as CLI)
+    if total > 1:
         max_workers = min(cfg.modal_max_parallel_pages, total)
         tasks = list(enumerate(local_paths, start=1))
         total_batches = (total + max_workers - 1) // max_workers
