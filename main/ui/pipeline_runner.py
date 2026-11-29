@@ -86,7 +86,6 @@ def run_translation_pipeline(
         model=cfg.model,
         translation_max_concurrent_calls=cfg.translation_max_concurrent_calls,
         source_lang=cfg.source_lang,
-        use_mangaocr_cpu=cfg.use_mangaocr_cpu,
         modal_max_parallel_pages=cfg.modal_max_parallel_pages,
         gradio_action_password=cfg.gradio_action_password,
         output_dir=translated_dir,

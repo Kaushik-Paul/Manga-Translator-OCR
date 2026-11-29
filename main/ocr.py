@@ -18,13 +18,12 @@ from PIL import Image
 
 logger = logging.getLogger(__name__)
 _MODAL_OCR_APP_NAME = "manga-ocr-service"
-_MODAL_GPU_CLS_NAME = "MangaOCR"
-_MODAL_CPU_CLS_NAME = "MangaOCRCPU"
+_MODAL_OCR_CLS_NAME = "MangaOCRCPU"
 
 
 class ModalOCREngine:
     """
-    Japanese manga OCR that sends manga-ocr inference to the Modal GPU service.
+    Japanese manga OCR that sends manga-ocr inference to the Modal CPU service.
 
     Handles vertical/horizontal text, furigana and varied fonts. Crops are
     tightened with the detector mask, and noisy results are refined with
@@ -35,8 +34,6 @@ class ModalOCREngine:
     _instance: ModalOCREngine | None = None
     _modal_ocr = None
     _modal_lock = Lock()
-    _modal_cls_name = _MODAL_GPU_CLS_NAME
-    _runtime_label = "GPU"
     _COMMON_JP_PATTERNS = (
         "です",
         "ます",
@@ -64,17 +61,13 @@ class ModalOCREngine:
             import modal
 
             logger.debug(
-                "Connecting to Modal %s OCR service (%s.%s)...",
-                self._runtime_label,
+                "Connecting to Modal OCR service (%s.%s)...",
                 _MODAL_OCR_APP_NAME,
-                self._modal_cls_name,
+                _MODAL_OCR_CLS_NAME,
             )
-            MangaOCRCls = modal.Cls.from_name(_MODAL_OCR_APP_NAME, self._modal_cls_name)
+            MangaOCRCls = modal.Cls.from_name(_MODAL_OCR_APP_NAME, _MODAL_OCR_CLS_NAME)
             self._modal_ocr = MangaOCRCls()
-            logger.debug(
-                "Connected to Modal %s OCR service.",
-                self._runtime_label,
-            )
+            logger.debug("Connected to Modal OCR service.")
 
     def _run_manga_ocr(self, image: NDArray) -> str:
         """Send the image to Modal for manga-ocr inference."""
@@ -115,7 +108,7 @@ class ModalOCREngine:
         if not should_refine:
             return base.strip()
 
-        # Batch all variants into a single .map() call for parallel GPU inference
+        # Batch all variants into a single .map() call for parallel inference
         variants = self._build_preprocess_variants(crop)
         variant_bytes = [self._encode_png(v) for v in variants]
 
@@ -226,19 +219,9 @@ class ModalOCREngine:
         return variants
 
 
-class ModalCPUOCREngine(ModalOCREngine):
-    """Modal OCR engine variant that targets the CPU-backed service."""
-
-    _instance: ModalCPUOCREngine | None = None
-    _modal_ocr = None
-    _modal_lock = Lock()
-    _modal_cls_name = _MODAL_CPU_CLS_NAME
-    _runtime_label = "CPU"
-
-
 def get_ocr_engine(lang: str = "ja") -> ModalOCREngine:
     """
-    Return the Modal OCR engine chosen by USE_MANGAOCR_CPU.
+    Return the shared Modal OCR engine.
 
     Args:
         lang: Source language. Only "ja" is supported for OCR.
@@ -248,14 +231,6 @@ def get_ocr_engine(lang: str = "ja") -> ModalOCREngine:
             "OCR language '%s' is not supported; falling back to manga-ocr (ja).",
             lang,
         )
-
-    from .config import settings
-
-    if settings.use_mangaocr_cpu:
-        logger.debug("Using Modal CPU OCR engine.")
-        return ModalCPUOCREngine()
-
-    logger.debug("Using Modal GPU OCR engine.")
     return ModalOCREngine()
 
 

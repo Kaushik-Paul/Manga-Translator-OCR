@@ -111,10 +111,6 @@ def run(argv: list[str] | None = None) -> None:
 
     logger.info("Source language: %s", settings.source_lang)
     logger.info("Translation model: %s", settings.active_translation_model)
-    logger.info(
-        "OCR backend: %s",
-        "modal cpu service" if settings.use_mangaocr_cpu else "modal gpu service",
-    )
     logger.info("Output directory: %s", settings.output_dir)
     logger.info("─" * 40)
 
