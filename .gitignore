@@ -259,8 +259,8 @@ manga_testing/**
 
 temp_repo/**
 
-main/weights/**
-!main/weights/.gitkeep
+# Old local model weights; no longer used (detection and OCR run on Modal)
+main/weights/
 
 main/fonts/**
 !main/fonts/.gitkeep
