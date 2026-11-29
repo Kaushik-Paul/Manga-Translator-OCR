@@ -7,7 +7,7 @@
 
 Manga Translator OCR is an end-to-end, state-of-the-art pipeline for seamlessly extracting, translating, and rendering Japanese manga and doujinshi pages into English.
 
-Whether you're looking for an interactive reading experience through a clean Web UI or you need to bulk-translate entire chapters via the CLI, this tool provides an automated, high-quality translation pipeline tailored specifically for graphic novels. This project uses parallel processing to dramatically speed up page operations and supports cloud GPU offloading for resource-heavy models to supercharge the translation speed.
+Whether you're looking for an interactive reading experience through a clean Web UI or you need to bulk-translate entire chapters via the CLI, this tool provides an automated, high-quality translation pipeline tailored specifically for graphic novels. This project uses parallel processing to dramatically speed up page operations and runs the resource-heavy models on Modal.com, so nothing heavy runs on your machine.
 
 ## 🙌 Acknowledgements & Shoutouts
 
@@ -25,7 +25,7 @@ This project wouldn't be possible without the incredible work from the open-sour
 * **Smart LLM Translations**: Context-aware translations through an OpenAI-compatible chat-completions endpoint, configured entirely with environment variables. Translation requests explicitly disable reasoning so the output budget is reserved for translated text.
 * **Seamless Inpainting & Rendering**: Dynamically removes original Japanese text from the image and smartly renders the translated English text to fit perfectly inside the speech bubbles.
 * **Parallel Page Processing**: Processes multiple pages concurrently out of the box — overlapping I/O-bound API calls with CPU-bound detection/OCR for faster batch translations, even without a local GPU.
-* **Cloud GPU Acceleration**: Need more speed? Toggle Modal.com integration to offload OCR and Detection to remote GPUs and process entire chapters in parallel!
+* **Cloud Inference on Modal**: Detection and OCR run as Modal.com CPU services, so the app itself stays light and processes chapters in parallel.
 * **Flexibility & Speed**: Use the interactive Gradio Web UI for single page experimentation, or the robust CLI for automated, folder-wide batch processing.
 
 ## 🚀 Try It Live
@@ -75,11 +75,6 @@ MODEL="your-model-name"
 # Required: Modal credentials. Detection and OCR always run on Modal.
 MODAL_TOKEN_ID="ak-xxx"
 MODAL_TOKEN_SECRET="as-xxx"
-
-# Optional:
-# false -> Modal T4 GPU OCR (faster, higher cost)
-# true  -> Modal CPU OCR (slower, lower cost)
-USE_MANGAOCR_CPU="false"
 
 # Optional: Hugging Face token, used by the Space deploy script
 HF_TOKEN="hf_xxx"
