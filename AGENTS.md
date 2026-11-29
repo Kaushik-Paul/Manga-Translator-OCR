@@ -42,7 +42,7 @@ manga-translator-ocr/
 │   ├── scripts/                 # Deployment and utility scripts
 │   │   ├── modal_ocr_service.py     # Modal CPU OCR service definition
 │   │   ├── modal_detector_service.py # Modal detector service definition
-│   │   └── deploy_space.py          # Deploy the app to a HF Space (respects .gitignore, deletes stale files)
+│   │   └── deploy_space.py          # Deploy to both HF Spaces (holds their README metadata)
 │   └── ui/                      # Gradio UI components
 │       ├── gradio_app.py        # Full Gradio Blocks app, event handlers, global state
 │       ├── pipeline_runner.py   # Generator-based pipeline wrapper for UI progress reporting
@@ -50,7 +50,6 @@ manga-translator-ocr/
 ├── manga_testing/               # Test images (gitignored)
 ├── AGENTS.md                    # Agent instructions (this file, the single source of truth)
 ├── CLAUDE.md                    # Only imports AGENTS.md; do not add content there
-├── gradio_sdk.txt               # HF Space README metadata for both Spaces (gitignored, local only)
 ├── pyproject.toml               # Project metadata and dependencies
 ├── .env                         # Local secrets (gitignored in production)
 └── .python-version              # Python 3.12
@@ -158,28 +157,27 @@ uv run python -m main.cli --input ./manga_chapter/ --output ./output/ -v
 (set -a; . ./.env; set +a; uv run modal deploy main/scripts/modal_ocr_service.py)
 (set -a; . ./.env; set +a; uv run modal deploy main/scripts/modal_detector_service.py)
 
-# Deploy to Hugging Face Spaces: follow "Deploying to Hugging Face Spaces" below.
+# Deploy both Hugging Face Spaces (see "Deploying to Hugging Face Spaces" below).
 # Do not use `uv run gradio deploy`; it ignores .gitignore.
+uv run python -m main.scripts.deploy_space --dry-run
+uv run python -m main.scripts.deploy_space
 
 ```
 
 ## Deploying to Hugging Face Spaces
-The app is deployed to **two** Spaces, and both must be updated on every release:
+The app is deployed to **two** Spaces, and both must be updated on every release: `kaushikpaul/Manga-Translator-OCR` and `kaushikpaul/Manga-Translator-OCR_Copy`.
 
-| Space | Metadata `title` in `gradio_sdk.txt` |
-|---|---|
-| `kaushikpaul/Manga-Translator-OCR` | `Manga-Translator-OCR` |
-| `kaushikpaul/Manga-Translator-OCR_Copy` | `Manga-Translator-OCR_Copy` |
+`main/scripts/deploy_space.py` does the whole job:
+- `uv run python -m main.scripts.deploy_space --dry-run` lists, per Space, the files it would upload and the stale files it would delete.
+- `uv run python -m main.scripts.deploy_space` deploys every Space, one commit each, and waits until each one runs the new commit. It stops at the first Space that fails to build or start. `--repo-id <Space>` deploys just one.
 
-A Space reads its config from YAML front matter at the top of `README.md`. The GitHub `README.md` must **never** contain that front matter. Each Space's block is kept in the local, gitignored `gradio_sdk.txt`, as two `---` … `---` blocks in the order of the table above.
+How it works:
+- Hugging Face reads a Space's config (`sdk`, `sdk_version`, `app_file`, `python_version`, title, emoji, colors) from YAML front matter at the top of `README.md`. That front matter lives in `SPACES` in the script and is added to `README.md` only in the uploaded copy. The GitHub `README.md` must **never** contain front matter. `sdk_version` is the locally installed Gradio version.
+- It uploads only git-visible files minus `DEPLOY_IGNORE_PATTERNS`, so fonts are included and `.env`, `AGENTS.md`, `CLAUDE.md`, `main/cli.py` and `main/scripts/` are not. Every other file on the Space is deleted in the same commit, so a Space always matches `master`.
+- It refuses to deploy unless the checkout is a clean `master`, since uncommitted and untracked files would be uploaded. Run `git checkout master && git pull` first.
+- It reads `HF_TOKEN` from `.env`.
 
-Deploy only from an up-to-date, clean `master` (`git checkout master && git pull && git status`). Then, for **each** Space in turn:
-
-1. Prepend that Space's metadata block from `gradio_sdk.txt` to `README.md`, followed by a blank line.
-2. Deploy: `uv run python -m main.scripts.deploy_space --repo-id kaushikpaul/<Space name>`. Add `--dry-run` first to list the files it would upload. The script uploads only git-visible files minus its ignore list (fonts included; `.env`, `AGENTS.md`, `CLAUDE.md`, `main/cli.py` and `main/scripts/` are not). Files on the Space that are not in the upload set are deleted in the same commit, so the Space always matches the upload set; `--dry-run` lists those deletions too.
-3. Remove the metadata again with `git checkout -- README.md`, and confirm `git status` is clean.
-
-Never commit `README.md` while it has metadata in it. After both deploys, wait until each Space reports `RUNNING`, for example with `HfApi().get_space_runtime("kaushikpaul/<Space name>").stage`. App secrets (`API_KEY`, `GRADIO_ACTION_PASSWORD`, GCP and Modal tokens, ...) are set in each Space's settings on Hugging Face, not uploaded.
+App secrets (`BASE_URL`, `API_KEY`, `MODEL`, `MODAL_TOKEN_ID`, `MODAL_TOKEN_SECRET`, `GCP_SERVICE_ACCOUNT_BASE64`, `GCP_BUCKET_NAME`, `GRADIO_ACTION_PASSWORD`, ...) are set in each Space's settings on Hugging Face, never uploaded.
 
 ## Linting
 - Ruff is configured (`.ruff_cache/` present). Run with: `uv run ruff check .`
