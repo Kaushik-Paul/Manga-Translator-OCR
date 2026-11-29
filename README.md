@@ -116,22 +116,20 @@ Text detection and OCR always run on Modal, so deploy both services before trans
 
 ### Deploying to Hugging Face (Gradio Spaces)
 
-To host the app completely on Hugging Face Spaces, use the bundled deploy helper instead of `gradio deploy`. It uses the Hugging Face API directly and respects Git's ignore rules, so local folders like `.venv/`, `output/` and `manga_testing/` are not uploaded accidentally. The fonts are uploaded with the code, and any file on the Space that is not in the upload set (left over from an older deploy) is deleted in the same commit.
+To host the app on Hugging Face Spaces, use the bundled deploy helper instead of `gradio deploy`. It uses the Hugging Face API directly and respects Git's ignore rules, so local folders like `.venv/`, `output/` and `manga_testing/` are never uploaded. The fonts are uploaded with the code, and any file on the Space that is not in the upload set (left over from an older deploy) is deleted in the same commit.
 
-1. **Deploy using the safe project command**:
-   Ensure your Hugging Face CLI is authenticated and run:
+1. **Point the script at your Spaces**: edit `SPACES` in `main/scripts/deploy_space.py`. Each entry holds a Space id and its front matter (title, emoji, colors). The script adds that front matter to the uploaded `README.md` only, so the repository README stays clean.
 
-   ```bash
-   uv run python -m main.scripts.deploy_space --repo-id kaushikpaul/Manga-Translator-OCR
-   ```
-
-   You can preview the exact upload set and the stale files it would delete first:
+2. **Deploy** from a clean `master`, with `HF_TOKEN` in `.env`:
 
    ```bash
-   uv run python -m main.scripts.deploy_space --repo-id kaushikpaul/Manga-Translator-OCR --dry-run
+   uv run python -m main.scripts.deploy_space --dry-run   # preview uploads and deletions
+   uv run python -m main.scripts.deploy_space             # deploy every Space and wait until it runs
    ```
 
-2. **Configure Secrets**: In your new HF Space's settings tab, add `BASE_URL`, `API_KEY`, `MODEL`, `MODAL_TOKEN_ID`, `MODAL_TOKEN_SECRET` and `GRADIO_ACTION_PASSWORD`. Store the keys, tokens and password as Space secrets.
+   Add `--repo-id <Space id>` to deploy a single Space.
+
+3. **Configure Secrets**: In each Space's settings tab, add `BASE_URL`, `API_KEY`, `MODEL`, `MODAL_TOKEN_ID`, `MODAL_TOKEN_SECRET`, `GCP_SERVICE_ACCOUNT_BASE64`, `GCP_BUCKET_NAME` and `GRADIO_ACTION_PASSWORD` as Space secrets.
 
 ---
 
