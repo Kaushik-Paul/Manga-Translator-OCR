@@ -265,7 +265,6 @@ def detect_text_color(
 
     # 3. Otsu threshold on the distance map.
     dist_u8 = np.clip(dist, 0, 255).astype(np.uint8)
-    _, otsu_mask = cv2.threshold(dist_u8, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
     threshold = max(float(cv2.threshold(dist_u8, 0, 255, cv2.THRESH_OTSU)[0]), 25.0)
 
     # 4. Extract text pixels and compute their median colour.
@@ -1406,7 +1405,6 @@ def render_text_on_image(
                     y=current_y - box_y,
                     line_h=lh,
                     line_w=lw,
-                    default_x=line_x - box_x,
                 )
                 if masked_rel_x is not None:
                     line_x = box_x + masked_rel_x
@@ -1507,7 +1505,6 @@ def _place_dialogue_lines_in_mask(
             y=current_y - box_y,
             line_h=lh,
             line_w=lw,
-            default_x=line_x - box_x,
         )
         if masked_rel_x is None:
             return None
@@ -4685,7 +4682,6 @@ def _fit_line_x_to_mask(
     y: int,
     line_h: int,
     line_w: int,
-    default_x: int,
 ) -> int | None:
     """Center a line inside the mask span for the corresponding scan rows."""
     span = _mask_band_span(mask=mask, y=y, line_h=line_h, line_w=line_w)
