@@ -27,14 +27,6 @@ def _int_env(name: str, default: int) -> int:
     return value if value > 0 else default
 
 
-def _bool_env(name: str, default: bool) -> bool:
-    """Read a boolean from env with a sane fallback."""
-    raw = os.getenv(name)
-    if raw is None:
-        return default
-    return raw.strip().lower() in ("true", "1", "yes", "on")
-
-
 @dataclass
 class Settings:
     """Application settings loaded from environment and CLI overrides."""
@@ -47,12 +39,8 @@ class Settings:
         default_factory=lambda: _int_env("TRANSLATION_MAX_CONCURRENT_CALLS", 3)
     )
 
-    # OCR and detection always run on Modal.
+    # OCR and detection always run on Modal (CPU services).
     source_lang: str = "ja"  # "ja" for Japanese
-    # False -> Modal GPU OCR service, True -> Modal CPU OCR service.
-    use_mangaocr_cpu: bool = field(
-        default_factory=lambda: _bool_env("USE_MANGAOCR_CPU", False)
-    )
     # Pages processed in parallel per batch.
     # Conservative default for Modal starter/free plan workloads.
     modal_max_parallel_pages: int = field(
