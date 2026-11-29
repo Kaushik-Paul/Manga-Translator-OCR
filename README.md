@@ -121,7 +121,7 @@ Text detection and OCR always run on Modal, so deploy both services before trans
 
 ### Deploying to Hugging Face (Gradio Spaces)
 
-To host the app completely on Hugging Face Spaces, use the bundled deploy helper instead of `gradio deploy`. It uses the Hugging Face API directly and respects Git's ignore rules, so local folders like `.venv/`, `output/`, `manga_testing/` and `temp_repo/` are not uploaded accidentally. The fonts are uploaded with the code, and any file on the Space that is not in the upload set (left over from an older deploy) is deleted in the same commit.
+To host the app completely on Hugging Face Spaces, use the bundled deploy helper instead of `gradio deploy`. It uses the Hugging Face API directly and respects Git's ignore rules, so local folders like `.venv/`, `output/` and `manga_testing/` are not uploaded accidentally. The fonts are uploaded with the code, and any file on the Space that is not in the upload set (left over from an older deploy) is deleted in the same commit.
 
 1. **Deploy using the safe project command**:
    Ensure your Hugging Face CLI is authenticated and run:
