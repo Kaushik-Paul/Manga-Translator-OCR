@@ -103,6 +103,38 @@ The web UI opens on a lock screen and stays hidden until `GRADIO_ACTION_PASSWORD
 - Do not add new tests while implementing fixes, features, refactors, or any other work in this repository.
 - Do not create test files or add test cases to existing files unless the user explicitly asks for tests in the current task.
 
+# Improving Translation Quality
+
+Most requests are "these pages look wrong, fix it". A request can be as short as a test set, some page numbers and the symptom. These rules fill in the rest.
+
+## Test data
+- Raw pages: `manga_testing/<set>/` (for example `manga_testing/dosei/12.webp`). The user's translated output for a set, when present, is in `output/<set>/`. Both folders are gitignored, so search tools may skip them: list them with the shell and open the images directly to look at them.
+- Write your own runs to a new folder per experiment, for example `uv run python -m main.cli --input manga_testing/dosei/12.webp manga_testing/dosei/14.webp --output output/<task>-after/`.
+- Reference implementations worth reading: [manga-image-translator](https://github.com/zyddnys/manga-image-translator) and [comic-translate](https://github.com/ogkalu2/comic-translate) (parts of `renderer.py` follow comic-translate). If you need their code, clone them **outside the repository**, for example in a scratch directory. A clone inside the repo would be untracked, and the deploy script refuses to run with untracked files.
+
+## Cost limits
+Every page costs Modal compute and LLM tokens, and takes time.
+- Never translate a whole folder. Use **at most 5 pages per run**: the reported pages plus a few others from different sets, to catch regressions.
+- Re-run only the pages a change can affect.
+
+## Quality rules (check every result against all of them)
+1. Translated text fits inside its bubble. It must not spill outside, be clipped, or hide behind the bubble outline.
+2. Text size follows the bubble. A big bubble must not get tiny text, but never shrink text until it is hard to read.
+3. Never break a word across lines with a hyphen. This bug was fixed once; do not bring it back.
+4. One bubble gets one translation. Adjacent bubbles must not be merged into one.
+5. No empty bubbles. If Japanese text was erased, a translation must be drawn in its place. The `Page coverage: detected=…, OCR=…, rendered=…, OCR-empty=…, render-failed=…, filtered=…` log line shows where units were lost.
+6. Erase cleanly. No leftover ink, outlines or halos under the new text. Sound effects and big lettering are either fully replaced or left alone, never half erased.
+
+## How to work
+- **Fixes must be generic.** They must improve translation quality across manga, not just on the reported pages. Do not add a change that fixes the examples but makes other pages worse.
+- **Always compare against a baseline.** Run the same pages on unchanged `master` (stash your changes or use a separate worktree) into `output/<task>-before/`, then with your change into `output/<task>-after/`, and look at both. Regressions often come from collision luck in the older renderer path, not from your change, and only a baseline tells them apart.
+- Iterate in small steps until the result is clearly better. If it is not, refine the change and check again. In the PR, report before and after per page.
+
+## Pipeline notes
+- Balloon-aware path: the detector's text blocks and mask go to `layout.group_text_by_bubbles`, which produces one unit per balloon, rendered by `renderer.render_text_in_bubble`. Glyphs outside any balloon go through the older region path in `pipeline.py` / `renderer.py`.
+- Lettering refinement (k-means colour clustering) runs only for chromatic lettering. Refining black/white lettering breaks the older renderer's cloud and box heuristics.
+- Known open issue: two see-through balloons that touch (for example `dosei/3`) can still be read as one. The likely fix is a dedicated bubble detector, such as comic-translate's RT-DETR model.
+
 # Tech Stack
 
 ## Language & Runtime
