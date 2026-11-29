@@ -33,14 +33,14 @@ manga-translator-ocr/
 │   ├── config.py                # Settings dataclass, .env loading, singleton `settings`
 │   ├── pipeline.py              # Core orchestrator: detection → OCR → translate → inpaint → render
 │   ├── detector.py              # ModalTextDetector (Modal client + mask region extraction), TextRegion dataclass
-│   ├── ocr.py                   # ModalOCREngine (GPU), ModalCPUOCREngine
+│   ├── ocr.py                   # ModalOCREngine (Modal client + crop preprocessing/scoring)
 │   ├── translator.py            # LLM prompting, batch translation, repair pass
 │   ├── model_client.py          # OpenAI-compatible chat-completions client
 │   ├── renderer.py              # Inpainting (cv2), text rendering (PIL), font/bubble logic
 │   ├── gcp_storage.py           # GCS download/upload, presigned URLs, ZIP handling, library listing
 │   ├── fonts/                   # Bundled comic fonts (animeace2.otf, CCWildWordsRoman.ttf, CJK fonts), tracked in git
 │   ├── scripts/                 # Deployment and utility scripts
-│   │   ├── modal_ocr_service.py     # Modal GPU/CPU OCR service definition
+│   │   ├── modal_ocr_service.py     # Modal CPU OCR service definition
 │   │   ├── modal_detector_service.py # Modal detector service definition
 │   │   └── deploy_space.py          # Deploy the app to a HF Space (respects .gitignore, deletes stale files)
 │   └── ui/                      # Gradio UI components
@@ -59,12 +59,12 @@ manga-translator-ocr/
 ## Architecture Patterns
 
 ### Singleton Models
-`ModalTextDetector`, `ModalOCREngine`, and `ModalCPUOCREngine` all use `__new__`-based singletons. The Modal handle is created on first use via `_ensure_modal()`. Never instantiate these directly in loops.
+`ModalTextDetector` and `ModalOCREngine` both use `__new__`-based singletons. The Modal handle is created on first use via `_ensure_modal()`. Never instantiate these directly in loops.
 
 ### Factory Functions
 Use factory functions to get the right backend based on config:
 - `get_text_detector()` → returns `ModalTextDetector`
-- `get_ocr_engine(lang)` → returns `ModalOCREngine` or `ModalCPUOCREngine` (`USE_MANGAOCR_CPU`)
+- `get_ocr_engine(lang)` → returns `ModalOCREngine`
 
 ### Settings Singleton
 `from main.config import settings` — always import the singleton, never instantiate `Settings()` directly except in `pipeline_runner.py` where a config override is needed.
@@ -130,7 +130,6 @@ BASE_URL                  # Required OpenAI-compatible API root
 API_KEY                   # Required API key for the translation endpoint
 MODEL                     # Required translation model ID
 MODAL_TOKEN_ID / MODAL_TOKEN_SECRET  # Required: Modal credentials
-USE_MANGAOCR_CPU          # true/false — Modal CPU vs GPU OCR
 MODAL_MAX_PARALLEL_PAGES  # Pages processed in parallel per batch
 TRANSLATION_MAX_CONCURRENT_CALLS  # LLM translation request concurrency
 GCP_SERVICE_ACCOUNT_BASE64
@@ -154,7 +153,7 @@ uv run python -m main.cli --input page01.jpg
 # Translate a directory
 uv run python -m main.cli --input ./manga_chapter/ --output ./output/ -v
 
-# Deploy Modal services (GPU OCR + detector). Use the MODAL_TOKEN_* from .env:
+# Deploy Modal services (OCR + detector, both on CPU). Use the MODAL_TOKEN_* from .env:
 # the local `modal` CLI profile may point to a different workspace.
 (set -a; . ./.env; set +a; uv run modal deploy main/scripts/modal_ocr_service.py)
 (set -a; . ./.env; set +a; uv run modal deploy main/scripts/modal_detector_service.py)
