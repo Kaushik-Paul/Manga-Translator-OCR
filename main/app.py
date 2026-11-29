@@ -27,9 +27,9 @@ def setup_logging() -> None:
     # Quiet noisy third-party libraries
     for lib in (
         "httpx", "httpcore", "h2", "hpack",
-        "PIL", "transformers", "torch",
+        "PIL",
         "gradio", "modal", "grpc", "grpclib",
-        "urllib3", "onnxruntime",
+        "urllib3",
     ):
         logging.getLogger(lib).setLevel(logging.WARNING)
 

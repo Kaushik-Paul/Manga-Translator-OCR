@@ -28,9 +28,9 @@ def setup_logging(verbose: bool = False) -> None:
     # Quiet noisy third-party libraries
     for lib in (
         "httpx", "httpcore", "h2", "hpack",
-        "PIL", "transformers", "torch",
+        "PIL",
         "modal", "grpc", "grpclib",
-        "urllib3", "onnxruntime", "asyncio",
+        "urllib3", "asyncio",
     ):
         logging.getLogger(lib).setLevel(logging.WARNING)
 
@@ -112,18 +112,9 @@ def run(argv: list[str] | None = None) -> None:
     logger.info("Source language: %s", settings.source_lang)
     logger.info("Translation model: %s", settings.active_translation_model)
     logger.info(
-        "Detection backend: %s",
-        "modal service" if settings.use_detection_model else "local model",
+        "OCR backend: %s",
+        "modal cpu service" if settings.use_mangaocr_cpu else "modal gpu service",
     )
-    if settings.use_modal:
-        ocr_backend = (
-            "modal cpu service"
-            if settings.use_mangaocr_cpu
-            else "modal gpu service"
-        )
-    else:
-        ocr_backend = "local manga-ocr (cpu)"
-    logger.info("OCR backend: %s", ocr_backend)
     logger.info("Output directory: %s", settings.output_dir)
     logger.info("─" * 40)
 
@@ -165,13 +156,11 @@ def run(argv: list[str] | None = None) -> None:
         logger.error("No valid input images were found.")
         sys.exit(1)
 
-    if settings.use_modal and len(unique_images) > 1:
+    if len(unique_images) > 1:
         logger.info(
-            "USE_MODAL=true -> processing pages in parallel (up to %d workers).",
+            "Processing pages in parallel (up to %d workers).",
             settings.modal_max_parallel_pages,
         )
-    elif len(unique_images) > 1:
-        logger.info("USE_MODAL=false -> processing pages sequentially.")
 
     results = translate_images(unique_images, config=settings)
     if len(unique_images) == 1 and results:

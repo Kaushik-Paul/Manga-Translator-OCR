@@ -1,22 +1,19 @@
 """
-Text detection using the comic-text-detector ONNX model.
+Text detection with the comic-text-detector model, run on Modal.
 
-Uses the ML model from https://github.com/dmMaze/comic-text-detector
-(same model used by manga-image-translator) for accurate text detection
-in manga/comic pages. Runs on CPU via ONNX Runtime.
-
-The model outputs:
+The ONNX model from https://github.com/dmMaze/comic-text-detector (the same
+model manga-image-translator uses) runs in the Modal service defined in
+`main/scripts/modal_detector_service.py`. It returns:
 - Text block bounding boxes (groups of text)
-- Text line segments
 - Text mask (pixel-level text segmentation)
+
+Region extraction from the mask and reading-order sorting run locally.
 """
 
 from __future__ import annotations
 
 import logging
-import os
 from dataclasses import dataclass
-from pathlib import Path
 from threading import Lock
 
 import cv2
@@ -25,18 +22,6 @@ from numpy.typing import NDArray
 
 logger = logging.getLogger(__name__)
 
-# Model configuration
-_MODEL_REPO = "mayocream/comic-text-detector-onnx"
-_MODEL_FILE = "comic-text-detector.onnx"
-_MODEL_PATH_ENV = "COMIC_TEXT_DETECTOR_MODEL_PATH"
-_LOCAL_MODEL_PATH = (
-    Path(__file__).resolve().parent / "weights" / "comic-text-detector" / _MODEL_FILE
-)
-_MODEL_INPUT_SIZE = (1024, 1024)  # Model expects 1024x1024 input
-# YOLO text-block head post-processing (same defaults as the reference
-# comic-text-detector / manga-image-translator implementation).
-_BLOCK_CONF_THRESHOLD = 0.4
-_BLOCK_NMS_THRESHOLD = 0.35
 _MODAL_DETECTOR_APP = "manga-detector-service"
 _MODAL_DETECTOR_CLASS = "ComicTextDetectorService"
 
@@ -150,173 +135,61 @@ class DetectionResult:
     blocks: list[DetectedBlock]
 
 
-def _letterbox_blob(image: NDArray) -> tuple[NDArray, float, int, int]:
-    """Resize keeping aspect ratio and pad to the model input (top-left anchored).
-
-    The model was trained on letterboxed inputs; stretching a portrait manga
-    page to a square distorts glyph shapes and weakens both the mask and the
-    block predictions.
+class ModalTextDetector:
     """
-    h, w = image.shape[:2]
-    in_w, in_h = _MODEL_INPUT_SIZE
-    ratio = min(in_w / float(w), in_h / float(h))
-    new_w = max(1, min(in_w, int(round(w * ratio))))
-    new_h = max(1, min(in_h, int(round(h * ratio))))
-    interp = cv2.INTER_AREA if ratio < 1.0 else cv2.INTER_LINEAR
-    canvas = np.zeros((in_h, in_w, 3), dtype=np.uint8)
-    canvas[:new_h, :new_w] = cv2.resize(image, (new_w, new_h), interpolation=interp)
-    rgb = cv2.cvtColor(canvas, cv2.COLOR_BGR2RGB)
-    blob = np.transpose(rgb.astype(np.float32) / 255.0, (2, 0, 1))[None]
-    return blob, ratio, new_h, new_w
+    Detector that runs comic-text-detector inference on a Modal CPU service.
 
-
-def _named_output(outputs: list, names: list[str], wanted: str) -> NDArray | None:
-    for name, out in zip(names, outputs):
-        if name == wanted:
-            return np.asarray(out)
-    return None
-
-
-def _decode_mask_output(
-    seg: NDArray,
-    content_h: int,
-    content_w: int,
-    orig_h: int,
-    orig_w: int,
-    threshold: float,
-) -> NDArray:
-    """Crop the letterbox padding from the seg map and binarize at page size."""
-    mask = np.asarray(seg, dtype=np.float32).squeeze()
-    if mask.ndim == 3:
-        mask = mask[0]
-    if mask.ndim != 2 or mask.size == 0:
-        return np.zeros((orig_h, orig_w), dtype=np.uint8)
-    if float(mask.max()) > 1.0:
-        mask = mask / float(mask.max())
-    mask = mask[: max(1, content_h), : max(1, content_w)]
-    resized = cv2.resize(mask, (orig_w, orig_h), interpolation=cv2.INTER_LINEAR)
-    return (resized > threshold).astype(np.uint8) * 255
-
-
-def _decode_block_output(
-    blk: NDArray,
-    ratio: float,
-    orig_h: int,
-    orig_w: int,
-    conf_threshold: float = _BLOCK_CONF_THRESHOLD,
-    nms_threshold: float = _BLOCK_NMS_THRESHOLD,
-) -> list[DetectedBlock]:
-    """Decode YOLO rows ``[cx, cy, w, h, obj, cls...]`` into page-space boxes."""
-    arr = np.asarray(blk, dtype=np.float32)
-    if arr.ndim == 3:
-        arr = arr[0]
-    if arr.ndim != 2 or arr.shape[1] < 6 or arr.shape[0] == 0:
-        return []
-
-    scores = arr[:, 4] * arr[:, 5:].max(axis=1)
-    keep = scores > conf_threshold
-    if not np.any(keep):
-        return []
-    arr = arr[keep]
-    scores = scores[keep]
-
-    rects = [
-        [float(cx - bw / 2.0), float(cy - bh / 2.0), float(bw), float(bh)]
-        for cx, cy, bw, bh in arr[:, :4]
-    ]
-    picked = cv2.dnn.NMSBoxes(rects, scores.tolist(), conf_threshold, nms_threshold)
-    if picked is None or len(picked) == 0:
-        return []
-
-    blocks: list[DetectedBlock] = []
-    scale = 1.0 / max(ratio, 1e-6)
-    for idx in np.asarray(picked).reshape(-1):
-        x, y, bw, bh = rects[int(idx)]
-        x1 = int(np.clip(round(x * scale), 0, orig_w))
-        y1 = int(np.clip(round(y * scale), 0, orig_h))
-        x2 = int(np.clip(round((x + bw) * scale), 0, orig_w))
-        y2 = int(np.clip(round((y + bh) * scale), 0, orig_h))
-        if x2 - x1 < 4 or y2 - y1 < 4:
-            continue
-        blocks.append(DetectedBlock(x1, y1, x2, y2, float(scores[int(idx)])))
-    return blocks
-
-
-class ComicTextDetector:
-    """
-    ML-based text detector using the comic-text-detector ONNX model.
-
-    Singleton pattern — model loaded once and reused.
+    Region extraction and sorting run locally. Singleton: the Modal handle is
+    created once and reused.
     """
 
-    _instance: ComicTextDetector | None = None
-    _session = None
-    _session_lock = Lock()
+    _instance: ModalTextDetector | None = None
+    _modal_detector = None
+    _modal_lock = Lock()
+    _layout_unavailable = False
 
-    def __new__(cls) -> ComicTextDetector:
+    def __new__(cls) -> ModalTextDetector:
         if cls._instance is None:
             cls._instance = super().__new__(cls)
         return cls._instance
 
-    def _ensure_model(self) -> None:
-        """Load bundled ONNX model (with fallback download) if not already loaded."""
-        if self._session is not None:
+    def _ensure_modal(self) -> None:
+        if self._modal_detector is not None:
             return
-        with self._session_lock:
-            if self._session is not None:
+        with self._modal_lock:
+            if self._modal_detector is not None:
                 return
+            import modal
 
-            logger.debug("Loading comic-text-detector ONNX model...")
+            logger.debug("Connecting to Modal comic-text-detector service...")
+            DetectorCls = modal.Cls.from_name(_MODAL_DETECTOR_APP, _MODAL_DETECTOR_CLASS)
+            self._modal_detector = DetectorCls()
+            logger.debug("Connected to Modal comic-text-detector service.")
 
-            import onnxruntime as ort
+    @staticmethod
+    def _encode_png(image: NDArray) -> bytes:
+        ok, encoded = cv2.imencode(".png", image)
+        if not ok:
+            raise ValueError("Failed to encode image for Modal detector call.")
+        return encoded.tobytes()
 
-            env_model_path = os.getenv(_MODEL_PATH_ENV, "").strip()
-            if env_model_path:
-                env_candidate = Path(env_model_path).expanduser()
-                if not env_candidate.is_file():
-                    raise FileNotFoundError(
-                        f"{_MODEL_PATH_ENV} points to a missing file: {env_candidate}"
-                    )
-                model_path = str(env_candidate)
-                logger.debug(
-                    "Using detector model from %s: %s",
-                    _MODEL_PATH_ENV,
-                    model_path,
-                )
-            elif _LOCAL_MODEL_PATH.is_file():
-                model_path = str(_LOCAL_MODEL_PATH)
-                logger.debug("Using bundled detector model: %s", model_path)
-            else:
-                from huggingface_hub import hf_hub_download
+    @staticmethod
+    def _decode_mask(mask_bytes: bytes, expected_h: int, expected_w: int) -> NDArray:
+        if not mask_bytes:
+            return np.zeros((expected_h, expected_w), dtype=np.uint8)
 
-                model_path = hf_hub_download(
-                    repo_id=_MODEL_REPO,
-                    filename=_MODEL_FILE,
-                )
-                logger.debug("Detector model downloaded to: %s", model_path)
+        payload = np.frombuffer(mask_bytes, dtype=np.uint8)
+        decoded = cv2.imdecode(payload, cv2.IMREAD_GRAYSCALE)
+        if decoded is None:
+            raise ValueError("Modal detector returned invalid mask bytes.")
 
-            # Create ONNX Runtime session (CPU only)
-            sess_options = ort.SessionOptions()
-            sess_options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-            self._session = ort.InferenceSession(
-                model_path,
-                sess_options=sess_options,
-                providers=["CPUExecutionProvider"],
+        if decoded.shape != (expected_h, expected_w):
+            decoded = cv2.resize(
+                decoded,
+                (expected_w, expected_h),
+                interpolation=cv2.INTER_NEAREST,
             )
-            logger.debug("comic-text-detector model loaded (CPU).")
-
-    def detect(
-        self,
-        image: NDArray,
-        text_threshold: float = 0.15,
-        min_area: int = 30,
-        padding: int = 5,
-    ) -> tuple[list[TextRegion], NDArray]:
-        """Detect text regions in a manga page (legacy two-value API)."""
-        result = self.detect_layout(
-            image, text_threshold=text_threshold, min_area=min_area, padding=padding
-        )
-        return result.regions, result.text_mask
+        return (decoded > 0).astype(np.uint8) * 255
 
     def detect_layout(
         self,
@@ -325,115 +198,57 @@ class ComicTextDetector:
         min_area: int = 30,
         padding: int = 5,
     ) -> DetectionResult:
-        """
-        Detect text in a manga page.
-
-        Args:
-            image: Input image (BGR, as loaded by cv2.imread).
-            text_threshold: Threshold for text mask binarization.
-            min_area: Minimum region area in pixels.
-            padding: Padding around detected regions.
-
-        Returns:
-            DetectionResult with mask-derived regions, the full-page text mask
-            and the model's text-block boxes.
-        """
-        self._ensure_model()
+        self._ensure_modal()
 
         h, w = image.shape[:2]
-        blob, ratio, content_h, content_w = _letterbox_blob(image)
+        image_bytes = self._encode_png(image)
 
-        input_name = self._session.get_inputs()[0].name
-        output_names = [o.name for o in self._session.get_outputs()]
-        outputs = self._session.run(None, {input_name: blob})
+        blocks: list[DetectedBlock] = []
+        text_mask_bytes: bytes | None = None
+        if not ModalTextDetector._layout_unavailable:
+            try:
+                payload = self._modal_detector.detect_layout.remote(
+                    image_bytes, text_threshold
+                )
+                text_mask_bytes = payload.get("mask", b"")
+                for row in payload.get("blocks", []) or []:
+                    x1, y1, x2, y2, score = row
+                    blocks.append(
+                        DetectedBlock(int(x1), int(y1), int(x2), int(y2), float(score))
+                    )
+            except Exception as e:  # older deployment without detect_layout
+                ModalTextDetector._layout_unavailable = True
+                logger.warning(
+                    "Modal detector has no detect_layout method (%s); "
+                    "falling back to mask-only detection. Redeploy "
+                    "modal_detector_service.py to enable text-block grouping.",
+                    e,
+                )
+                text_mask_bytes = None
+                blocks = []
 
-        seg = _named_output(outputs, output_names, "seg")
-        if seg is not None:
-            text_mask = _decode_mask_output(
-                seg, content_h, content_w, h, w, text_threshold
-            )
-        else:
-            text_mask = self._parse_mask(outputs, h, w, text_threshold)
+        if text_mask_bytes is None:
+            try:
+                text_mask_bytes = self._modal_detector.detect_mask.remote(
+                    image_bytes, text_threshold
+                )
+            except Exception as e:
+                raise RuntimeError(
+                    "Modal detection failed. Deploy `modal_detector_service.py` and "
+                    "ensure your Modal auth/env vars are configured."
+                ) from e
 
-        blk = _named_output(outputs, output_names, "blk")
-        blocks = _decode_block_output(blk, ratio, h, w) if blk is not None else []
-
+        text_mask = self._decode_mask(text_mask_bytes, expected_h=h, expected_w=w)
         regions = self._extract_regions_from_mask(
             image, text_mask, min_area=min_area, padding=padding
         )
         regions = _sort_manga_order(regions, page_width=w)
-
         logger.debug(
-            "Detected %d mask regions and %d text blocks using comic-text-detector.",
+            "Detected %d mask regions and %d text blocks using Modal comic-text-detector.",
             len(regions),
             len(blocks),
         )
         return DetectionResult(regions=regions, text_mask=text_mask, blocks=blocks)
-
-    def _parse_mask(
-        self,
-        outputs: list,
-        orig_h: int,
-        orig_w: int,
-        threshold: float,
-    ) -> NDArray:
-        """Parse the text segmentation mask from model outputs."""
-        # The model can output different things depending on version.
-        # We look for the mask output (2D or 3D array representing
-        # per-pixel text probability)
-        mask = None
-
-        for i, out in enumerate(outputs):
-            arr = np.array(out)
-            logger.debug("Output %d shape: %s, dtype: %s", i, arr.shape, arr.dtype)
-
-            # The mask output is typically a 2D or has spatial dimensions
-            # matching the input size (1024x1024)
-            if len(arr.shape) >= 2:
-                # Check if any dimension matches model input size
-                flat = arr.squeeze()
-                if len(flat.shape) >= 2:
-                    spatial_dims = flat.shape[-2:]
-                    if (
-                        spatial_dims[0] >= 256
-                        and spatial_dims[1] >= 256
-                    ):
-                        # This looks like a spatial mask
-                        if len(flat.shape) == 3:
-                            # Take the text channel (usually index 0 or last)
-                            flat = flat[0] if flat.shape[0] <= 4 else flat[-1]
-                        mask = flat
-                        logger.debug("Using output %d as text mask (shape: %s)", i, mask.shape)
-                        break
-
-        if mask is None:
-            # Fallback: use the largest spatial output
-            best_size = 0
-            for out in outputs:
-                arr = np.array(out).squeeze()
-                if len(arr.shape) >= 2:
-                    size = arr.shape[-1] * arr.shape[-2]
-                    if size > best_size:
-                        best_size = size
-                        mask = arr if len(arr.shape) == 2 else arr[0]
-
-        if mask is None:
-            logger.warning("Could not find text mask in model outputs, falling back to empty mask.")
-            return np.zeros((orig_h, orig_w), dtype=np.uint8)
-
-        # Normalize mask to [0, 1]
-        if mask.max() > 1.0:
-            mask = mask / mask.max()
-
-        # Resize mask back to original image dimensions
-        mask_resized = cv2.resize(
-            mask.astype(np.float32), (orig_w, orig_h), interpolation=cv2.INTER_LINEAR
-        )
-
-        # Binarize
-        binary_mask = (mask_resized > threshold).astype(np.uint8) * 255
-
-        return binary_mask
 
     def _extract_regions_from_mask(
         self,
@@ -844,142 +659,14 @@ class ComicTextDetector:
         return True
 
 
-class ModalTextDetector(ComicTextDetector):
-    """
-    Detector that offloads ONNX mask inference to a Modal CPU service.
-
-    Region extraction and sorting still run locally so downstream behavior
-    stays aligned with the existing pipeline.
-    """
-
-    _instance: ModalTextDetector | None = None
-    _modal_detector = None
-    _modal_lock = Lock()
-    _layout_unavailable = False
-
-    def __new__(cls) -> ModalTextDetector:
-        if cls._instance is None:
-            cls._instance = super(ComicTextDetector, cls).__new__(cls)
-        return cls._instance
-
-    def _ensure_modal(self) -> None:
-        if self._modal_detector is not None:
-            return
-        with self._modal_lock:
-            if self._modal_detector is not None:
-                return
-            import modal
-
-            logger.debug("Connecting to Modal comic-text-detector service...")
-            DetectorCls = modal.Cls.from_name(_MODAL_DETECTOR_APP, _MODAL_DETECTOR_CLASS)
-            self._modal_detector = DetectorCls()
-            logger.debug("Connected to Modal comic-text-detector service.")
-
-    @staticmethod
-    def _encode_png(image: NDArray) -> bytes:
-        ok, encoded = cv2.imencode(".png", image)
-        if not ok:
-            raise ValueError("Failed to encode image for Modal detector call.")
-        return encoded.tobytes()
-
-    @staticmethod
-    def _decode_mask(mask_bytes: bytes, expected_h: int, expected_w: int) -> NDArray:
-        if not mask_bytes:
-            return np.zeros((expected_h, expected_w), dtype=np.uint8)
-
-        payload = np.frombuffer(mask_bytes, dtype=np.uint8)
-        decoded = cv2.imdecode(payload, cv2.IMREAD_GRAYSCALE)
-        if decoded is None:
-            raise ValueError("Modal detector returned invalid mask bytes.")
-
-        if decoded.shape != (expected_h, expected_w):
-            decoded = cv2.resize(
-                decoded,
-                (expected_w, expected_h),
-                interpolation=cv2.INTER_NEAREST,
-            )
-        return (decoded > 0).astype(np.uint8) * 255
-
-    def detect_layout(
-        self,
-        image: NDArray,
-        text_threshold: float = 0.15,
-        min_area: int = 30,
-        padding: int = 5,
-    ) -> DetectionResult:
-        self._ensure_modal()
-
-        h, w = image.shape[:2]
-        image_bytes = self._encode_png(image)
-
-        blocks: list[DetectedBlock] = []
-        text_mask_bytes: bytes | None = None
-        if not ModalTextDetector._layout_unavailable:
-            try:
-                payload = self._modal_detector.detect_layout.remote(
-                    image_bytes, text_threshold
-                )
-                text_mask_bytes = payload.get("mask", b"")
-                for row in payload.get("blocks", []) or []:
-                    x1, y1, x2, y2, score = row
-                    blocks.append(
-                        DetectedBlock(int(x1), int(y1), int(x2), int(y2), float(score))
-                    )
-            except Exception as e:  # older deployment without detect_layout
-                ModalTextDetector._layout_unavailable = True
-                logger.warning(
-                    "Modal detector has no detect_layout method (%s); "
-                    "falling back to mask-only detection. Redeploy "
-                    "modal_detector_service.py to enable text-block grouping.",
-                    e,
-                )
-                text_mask_bytes = None
-                blocks = []
-
-        if text_mask_bytes is None:
-            try:
-                text_mask_bytes = self._modal_detector.detect_mask.remote(
-                    image_bytes, text_threshold
-                )
-            except Exception as e:
-                raise RuntimeError(
-                    "Modal detection failed. Deploy `modal_detector_service.py` and "
-                    "ensure your Modal auth/env vars are configured."
-                ) from e
-
-        text_mask = self._decode_mask(text_mask_bytes, expected_h=h, expected_w=w)
-        regions = self._extract_regions_from_mask(
-            image, text_mask, min_area=min_area, padding=padding
-        )
-        regions = _sort_manga_order(regions, page_width=w)
-        logger.debug(
-            "Detected %d mask regions and %d text blocks using Modal comic-text-detector.",
-            len(regions),
-            len(blocks),
-        )
-        return DetectionResult(regions=regions, text_mask=text_mask, blocks=blocks)
-
-    def _ensure_model(self) -> None:
-        # No local ONNX session required when using Modal detector service.
-        pass
-
-
-def get_text_detector() -> ComicTextDetector:
-    """Factory for selecting local vs Modal detection backend."""
-    from .config import settings
-
-    if settings.use_detection_model:
-        logger.debug("Using Modal comic-text-detector service.")
-        return ModalTextDetector()
-
-    logger.debug("Using local comic-text-detector model.")
-    return ComicTextDetector()
+def get_text_detector() -> ModalTextDetector:
+    """Return the shared Modal-backed detector."""
+    return ModalTextDetector()
 
 
 def detect_text_layout(image: NDArray, **kwargs) -> DetectionResult:
     """Detect text regions, the full-page text mask and model text blocks."""
-    detector = get_text_detector()
-    return detector.detect_layout(image, **kwargs)
+    return get_text_detector().detect_layout(image, **kwargs)
 
 
 def extract_regions_from_mask(
@@ -990,30 +677,12 @@ def extract_regions_from_mask(
 ) -> list[TextRegion]:
     """Run the mask-morphology region extractor on an arbitrary text mask.
 
-    Does not touch the ONNX/Modal backends (the extractor is pure OpenCV).
+    Does not call the Modal service (the extractor is pure OpenCV).
     """
-    extractor = ComicTextDetector.__new__(ComicTextDetector)
-    regions = extractor._extract_regions_from_mask(
+    regions = get_text_detector()._extract_regions_from_mask(
         image, mask, min_area=min_area, padding=padding
     )
     return _sort_manga_order(regions, page_width=image.shape[1])
-
-
-def detect_text_regions(
-    image: NDArray,
-    **kwargs,
-) -> tuple[list[TextRegion], NDArray]:
-    """
-    Detect text regions in a manga page using the ML model.
-
-    Args:
-        image: Input image (BGR format).
-
-    Returns:
-        Tuple of (list of TextRegion, full-page text mask).
-    """
-    detector = get_text_detector()
-    return detector.detect(image, **kwargs)
 
 
 def _sort_manga_order(

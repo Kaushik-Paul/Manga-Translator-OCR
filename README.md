@@ -45,14 +45,10 @@ git clone https://github.com/kaushikpaul/Manga-Translator-OCR.git
 cd Manga-Translator-OCR
 ```
 
-### 2. Prepare Weights and Fonts
+### 2. Prepare Fonts
 
-Both the `main/weights` and `main/fonts` folders are intentionally placed in `.gitignore` to keep the repository lightweight. You must populate them locally before running the app.
+No model weights are needed locally: detection and OCR run on Modal (see "Deploying Models to Modal" below), and the Modal services download their models themselves.
 
-* **Weights (`main/weights/`)**: Download the necessary model weights.
-  1. Download the Manga OCR models from: [kha-white/manga-ocr-base](https://huggingface.co/kha-white/manga-ocr-base)
-  2. Download the Comic Text Detector models from: [mayocream/comic-text-detector-onnx](https://huggingface.co/mayocream/comic-text-detector-onnx)
-  3. Place the downloaded assets directly inside `main/weights/`.
 * **Fonts (`main/fonts/`)**: Add your favorite custom `.ttf` or `.otf` fonts (e.g., WildWords, AnimeAce) into the `main/fonts/` folder. These will be used to render the translated English text cleanly onto the speech bubbles.
   * *Important:* After adding your fonts, you must update the font search lists at the top of `main/renderer.py` (e.g., `_DIALOGUE_FONT_SEARCH_PATHS`) to include your new font filenames so the pipeline knows which ones to use.
 
@@ -76,25 +72,22 @@ BASE_URL="https://api.example.com/v1"
 API_KEY="your-api-key"
 MODEL="your-model-name"
 
-# Optional: Enable Modal OCR offloading
-USE_MODAL="false"
+# Required: Modal credentials. Detection and OCR always run on Modal.
+MODAL_TOKEN_ID="ak-xxx"
+MODAL_TOKEN_SECRET="as-xxx"
 
-# Optional (only when USE_MODAL=true):
+# Optional:
 # false -> Modal T4 GPU OCR (faster, higher cost)
 # true  -> Modal CPU OCR (slower, lower cost)
 USE_MANGAOCR_CPU="false"
 
-# Optional: Hugging Face token (helps authenticated/faster model downloads)
+# Optional: Hugging Face token, used by the Space deploy script
 HF_TOKEN="hf_xxx"
 
 # Optional: Max parallel LLM translation requests (set to 1 to fully serialize)
 TRANSLATION_MAX_CONCURRENT_CALLS="3"
 
-# Optional: Parallel pages when running locally (USE_MODAL=false).
-# 2 is ideal for dual-core CPU + 16 GB RAM setups (e.g. HF Spaces).
-LOCAL_MAX_PARALLEL_PAGES="2"
-
-# Optional (only when USE_MODAL=true): max parallel pages per batch
+# Optional: max parallel pages per batch
 MODAL_MAX_PARALLEL_PAGES="2"
 
 # Required for the Gradio web UI: the password on its lock screen
@@ -107,9 +100,9 @@ GRADIO_ACTION_PASSWORD="change-this-password"
 
 ## ☁️ Deployments
 
-### Deploying Models to Modal (Optional GPU Acceleration)
+### Deploying Models to Modal (Required)
 
-If you want to speed up inference by offloading the heavy OCR and Detection workloads to Modal's serverless GPUs, you can deploy the included scripts:
+Text detection and OCR always run on Modal, so deploy both services before translating anything:
 
 1. Setting up Modal:
 
@@ -124,11 +117,11 @@ If you want to speed up inference by offloading the heavy OCR and Detection work
    uv run modal deploy main/scripts/modal_ocr_service.py
    ```
 
-3. Update `.env`: Set `USE_MODAL="true"` so your local pipeline route requests to Modal.
+3. Put the same Modal credentials in `.env` (`MODAL_TOKEN_ID`, `MODAL_TOKEN_SECRET`) so the app can call the services.
 
 ### Deploying to Hugging Face (Gradio Spaces)
 
-To host the app completely on Hugging Face Spaces, use the bundled deploy helper instead of `gradio deploy`. It uses the Hugging Face API directly and respects Git's ignore rules, so local folders like `.venv/`, `output/`, `manga_testing/`, `temp_repo/`, `main/weights/`, and `main/fonts/` are not uploaded accidentally.
+To host the app completely on Hugging Face Spaces, use the bundled deploy helper instead of `gradio deploy`. It uses the Hugging Face API directly and respects Git's ignore rules, so local folders like `.venv/`, `output/`, `manga_testing/`, `temp_repo/`, and `main/fonts/` are not uploaded accidentally.
 
 1. **Deploy using the safe project command**:
    Ensure your Hugging Face CLI is authenticated and run:
@@ -206,7 +199,7 @@ uv run python -m main.cli --input page.png --model kimi-k2.6
 ## 🏗️ How It Works (The Pipeline)
 
 1. **Detection**: `comic-text-detector` analyzes the image and creates precise masks for every speech bubble and text block.
-2. **Text Extraction (OCR)**: The masked regions are passed to `manga-ocr` (either locally or optionally distributed via Modal) to extract raw Japanese text.
+2. **Text Extraction (OCR)**: The masked regions are passed to `manga-ocr` (running on Modal) to extract raw Japanese text.
 3. **Translation**: The extracted Japanese text is sent to the configured OpenAI-compatible LLM endpoint.
 4. **Inpainting**: The original Japanese text is erased from the background image using advanced inpainting techniques.
 5. **Rendering**: The translated English text is algorithmically fitted, word-wrapped, and rendered back onto the clean image bubbles.

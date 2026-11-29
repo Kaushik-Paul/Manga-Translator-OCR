@@ -3,8 +3,8 @@
 Manga Translator OCR is an end-to-end pipeline that translates Japanese manga/doujinshi pages into English. It detects speech bubbles, extracts Japanese text via OCR, translates it using an LLM, inpaints the original text, and renders the English translation back onto the page.
 
 ## Core Pipeline (in order)
-1. **Detection** — `comic-text-detector` ONNX model finds text regions and produces a pixel-level mask
-2. **OCR** — `manga-ocr` extracts Japanese text from each region (supports vertical text, furigana, varied fonts)
+1. **Detection** — `comic-text-detector` ONNX model (on Modal) finds text regions and produces a pixel-level mask
+2. **OCR** — `manga-ocr` (on Modal) extracts Japanese text from each region (supports vertical text, furigana, varied fonts)
 3. **Translation** — Batch call to an OpenAI-compatible LLM endpoint; includes a repair pass for broken outputs
 4. **Inpainting** — OpenCV Telea algorithm erases original Japanese text using the ML mask
 5. **Rendering** — PIL renders translated English text into the cleaned bubble using comic fonts
@@ -14,9 +14,8 @@ Manga Translator OCR is an end-to-end pipeline that translates Japanese manga/do
 - **CLI** — `main/cli.py` — batch translation of files or directories
 
 ## Deployment Targets
-- Local (CPU-only, no Modal)
-- Hugging Face Spaces (Gradio deploy)
-- Modal.com for GPU-accelerated OCR and detection offloading
+- Hugging Face Spaces (Gradio deploy) or a local run of the UI/CLI
+- Modal.com always runs detection and OCR. There is no local inference path, so the app needs Modal credentials and both Modal services deployed
 
 ## Key Constraints
 - Source language is Japanese only (`source_lang = "ja"`)
@@ -33,16 +32,13 @@ manga-translator-ocr/
 │   ├── cli.py                   # CLI entry point (python -m main.cli)
 │   ├── config.py                # Settings dataclass, .env loading, singleton `settings`
 │   ├── pipeline.py              # Core orchestrator: detection → OCR → translate → inpaint → render
-│   ├── detector.py              # ComicTextDetector (ONNX), ModalTextDetector, TextRegion dataclass
-│   ├── ocr.py                   # MangaOCREngine, ModalOCREngine, ModalCPUOCREngine
+│   ├── detector.py              # ModalTextDetector (Modal client + mask region extraction), TextRegion dataclass
+│   ├── ocr.py                   # ModalOCREngine (GPU), ModalCPUOCREngine
 │   ├── translator.py            # LLM prompting, batch translation, repair pass
 │   ├── model_client.py          # OpenAI-compatible chat-completions client
 │   ├── renderer.py              # Inpainting (cv2), text rendering (PIL), font/bubble logic
 │   ├── gcp_storage.py           # GCS download/upload, presigned URLs, ZIP handling, library listing
 │   ├── fonts/                   # Bundled comic fonts (animeace2.otf, CCWildWordsRoman.ttf, CJK fonts)
-│   ├── weights/                 # Model weights (gitignored, must be populated manually)
-│   │   ├── comic-text-detector/ # comic-text-detector.onnx
-│   │   └── manga-ocr-base/      # HuggingFace model files
 │   ├── scripts/                 # Deployment and utility scripts
 │   │   ├── modal_ocr_service.py     # Modal GPU/CPU OCR service definition
 │   │   ├── modal_detector_service.py # Modal detector service definition
@@ -64,12 +60,12 @@ manga-translator-ocr/
 ## Architecture Patterns
 
 ### Singleton Models
-`ComicTextDetector`, `MangaOCREngine`, `ModalOCREngine`, and `ModalCPUOCREngine` all use `__new__`-based singletons. Models are lazy-loaded on first use via `_ensure_model()` / `_ensure_modal()`. Never instantiate these directly in loops.
+`ModalTextDetector`, `ModalOCREngine`, and `ModalCPUOCREngine` all use `__new__`-based singletons. The Modal handle is created on first use via `_ensure_modal()`. Never instantiate these directly in loops.
 
 ### Factory Functions
 Use factory functions to get the right backend based on config:
-- `get_text_detector()` → returns `ModalTextDetector` or `ComicTextDetector`
-- `get_ocr_engine(lang)` → returns `ModalOCREngine`, `ModalCPUOCREngine`, or `MangaOCREngine`
+- `get_text_detector()` → returns `ModalTextDetector`
+- `get_ocr_engine(lang)` → returns `ModalOCREngine` or `ModalCPUOCREngine` (`USE_MANGAOCR_CPU`)
 
 ### Settings Singleton
 `from main.config import settings` — always import the singleton, never instantiate `Settings()` directly except in `pipeline_runner.py` where a config override is needed.
@@ -93,8 +89,8 @@ The web UI opens on a lock screen and stays hidden until `GRADIO_ACTION_PASSWORD
 - "Downloaded" is a `downloaded-at` custom metadata key on the CBZ. The app sets it whenever it hands out the CBZ's link, from the Library tab or from the post-run download button. A new run replaces the CBZ, which clears the mark. Patching metadata moves the object's `updated` time, so the translated time shown is `time_created`.
 
 ### Parallelism
-- Multiple pages: `ThreadPoolExecutor` with batch processing (configurable via `MODAL_MAX_PARALLEL_PAGES` / `LOCAL_MAX_PARALLEL_PAGES`)
-- Multiple OCR sub-regions per page: parallel only when `USE_MODAL=true` (3 workers max)
+- Multiple pages: `ThreadPoolExecutor` with batch processing (configurable via `MODAL_MAX_PARALLEL_PAGES`)
+- Multiple OCR sub-regions per page: parallel Modal calls (3 workers max)
 - LLM translation API: bounded by `BoundedSemaphore` (`TRANSLATION_MAX_CONCURRENT_CALLS`)
 
 ## Code Style Conventions
@@ -118,16 +114,14 @@ The web UI opens on a lock screen and stays hidden until `GRADIO_ACTION_PASSWORD
 ## Core Dependencies
 | Library | Purpose |
 |---|---|
-| `manga-ocr` | Japanese OCR (HuggingFace model `kha-white/manga-ocr-base`) |
-| `onnxruntime` | Local inference for `comic-text-detector` ONNX model |
 | `opencv-python-headless` | Image processing, inpainting, morphological ops |
 | `Pillow` | Text rendering onto images |
 | `httpx` | LLM provider API calls (sync, with timeout config) |
 | `python-dotenv` | `.env` loading via `main/config.py` |
 | `gradio>=5.0` | Web UI |
-| `modal>=0.73` | Cloud GPU offloading for OCR and detection |
+| `modal>=0.73` | Runs OCR and detection (the services install `manga-ocr` / `onnxruntime` in their own images) |
 | `google-cloud-storage` | GCP bucket integration (raw/translated manga storage) |
-| `huggingface-hub` | Model weight downloads (fallback if local weights missing) |
+| `huggingface-hub` | Space deploy script |
 
 ## Configuration
 All settings are loaded from `.env` via `main/config.py` into a `Settings` dataclass singleton (`settings`). Key env vars:
@@ -136,11 +130,9 @@ All settings are loaded from `.env` via `main/config.py` into a `Settings` datac
 BASE_URL                  # Required OpenAI-compatible API root
 API_KEY                   # Required API key for the translation endpoint
 MODEL                     # Required translation model ID
-USE_MODAL                 # true/false — enables Modal GPU offloading
+MODAL_TOKEN_ID / MODAL_TOKEN_SECRET  # Required: Modal credentials
 USE_MANGAOCR_CPU          # true/false — Modal CPU vs GPU OCR
-USE_DETECTION_MODEL       # true/false — Modal vs local ONNX detector
-MODAL_MAX_PARALLEL_PAGES  # Parallelism when USE_MODAL=true
-LOCAL_MAX_PARALLEL_PAGES  # Parallelism when USE_MODAL=false
+MODAL_MAX_PARALLEL_PAGES  # Pages processed in parallel per batch
 TRANSLATION_MAX_CONCURRENT_CALLS  # LLM translation request concurrency
 GCP_SERVICE_ACCOUNT_BASE64
 GCP_BUCKET_NAME
@@ -188,7 +180,7 @@ A Space reads its config from YAML front matter at the top of `README.md`. The G
 Deploy only from an up-to-date, clean `master` (`git checkout master && git pull && git status`). Then, for **each** Space in turn:
 
 1. Prepend that Space's metadata block from `gradio_sdk.txt` to `README.md`, followed by a blank line.
-2. Deploy: `uv run python -m main.scripts.deploy_space --repo-id kaushikpaul/<Space name>`. Add `--dry-run` first to list the files it would upload. The script uploads only git-visible files minus its ignore list. `.env`, weights and fonts are never uploaded.
+2. Deploy: `uv run python -m main.scripts.deploy_space --repo-id kaushikpaul/<Space name>`. Add `--dry-run` first to list the files it would upload. The script uploads only git-visible files minus its ignore list. `.env` and fonts are never uploaded.
 3. Remove the metadata again with `git checkout -- README.md`, and confirm `git status` is clean.
 
 Never commit `README.md` while it has metadata in it. After both deploys, wait until each Space reports `RUNNING`, for example with `HfApi().get_space_runtime("kaushikpaul/<Space name>").stage`. App secrets (`API_KEY`, `GRADIO_ACTION_PASSWORD`, GCP and Modal tokens, ...) are set in each Space's settings on Hugging Face, not uploaded.
