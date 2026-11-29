@@ -47,28 +47,16 @@ class Settings:
         default_factory=lambda: _int_env("TRANSLATION_MAX_CONCURRENT_CALLS", 3)
     )
 
-    # OCR
+    # OCR and detection always run on Modal.
     source_lang: str = "ja"  # "ja" for Japanese
-    use_modal: bool = field(
-        default_factory=lambda: _bool_env("USE_MODAL", False)
-    )
-    # Only used when USE_MODAL=true:
     # False -> Modal GPU OCR service, True -> Modal CPU OCR service.
     use_mangaocr_cpu: bool = field(
         default_factory=lambda: _bool_env("USE_MANGAOCR_CPU", False)
     )
-    # True -> Modal detector service. False -> local ONNX detector.
-    use_detection_model: bool = field(
-        default_factory=lambda: _bool_env("USE_DETECTION_MODEL", False)
-    )
+    # Pages processed in parallel per batch.
     # Conservative default for Modal starter/free plan workloads.
     modal_max_parallel_pages: int = field(
         default_factory=lambda: _int_env("MODAL_MAX_PARALLEL_PAGES", 2)
-    )
-    # Parallel pages when running locally (USE_MODAL=false).
-    # 2 is ideal for dual-core CPU + 16 GB RAM (overlaps I/O waits).
-    local_max_parallel_pages: int = field(
-        default_factory=lambda: _int_env("LOCAL_MAX_PARALLEL_PAGES", 2)
     )
 
     # Gradio UI auth gate for costly actions (translate / download).
@@ -105,8 +93,6 @@ class Settings:
             )
         if self.modal_max_parallel_pages < 1:
             raise ValueError("MODAL_MAX_PARALLEL_PAGES must be >= 1.")
-        if self.local_max_parallel_pages < 1:
-            raise ValueError("LOCAL_MAX_PARALLEL_PAGES must be >= 1.")
 
 
 # Singleton
