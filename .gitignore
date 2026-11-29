@@ -262,9 +262,6 @@ temp_repo/**
 # Old local model weights; no longer used (detection and OCR run on Modal)
 main/weights/
 
-main/fonts/**
-!main/fonts/.gitkeep
-
 
 .DS_Store
 
