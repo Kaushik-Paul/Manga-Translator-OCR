@@ -53,8 +53,6 @@ class RenderTextUnit:
     # Balloon interior from the layout stage; when set the unit is one whole
     # balloon and is rendered into this exact shape.
     bubble: BubbleMask | None = None
-    # Group-derived units are already complete balloons/blocks: never re-split.
-    from_layout: bool = False
     page_height: int = 0
     # Glyph strokes of refined balloon-less lettering (region-local), used to
     # read the lettering colour instead of the erase mask's outline halo.
@@ -239,7 +237,6 @@ def translate_page(
                     style_hint=style_hint,
                     parent_region_index=region_idx,
                     bubble=group.bubble,
-                    from_layout=True,
                     page_height=image.shape[0],
                     glyph_mask=glyph_mask,
                 )
@@ -1905,8 +1902,6 @@ def _split_bright_component_into_text_lobes(
     )
     lobes: list[tuple[int, int, int, int, int, np.ndarray]] = []
     for label in range(1, num_lobes):
-        x = int(stats[label, cv2.CC_STAT_LEFT])
-        y = int(stats[label, cv2.CC_STAT_TOP])
         w = int(stats[label, cv2.CC_STAT_WIDTH])
         h = int(stats[label, cv2.CC_STAT_HEIGHT])
         area = int(stats[label, cv2.CC_STAT_AREA])
@@ -2803,56 +2798,6 @@ def _is_renderable_unit(unit: RenderTextUnit, text: str) -> bool:
     return True
 
 
-def _is_large_nonbubble_translation_mismatch(unit: RenderTextUnit, translated: str) -> bool:
-    """Avoid destroying large decorative/source blocks for tiny bad replacements.
-
-    A common OCR failure on cover/title/SFX overlays is that a large Japanese
-    block is recognized as a small interjection. Rendering that tiny fragment
-    after inpainting the whole source block looks worse than preserving the
-    original. This gate is deliberately limited to non-bubble regions.
-    """
-    clean_translation = " ".join(translated.split())
-    if not clean_translation:
-        return True
-
-    region = unit.context_region or unit.region
-    region_area = max(1, region.w * region.h)
-    if region_area < 42_000:
-        return False
-    if _context_region_has_bright_bubble(unit.region) or _context_region_has_bright_bubble(region):
-        return False
-
-    source_compact = "".join(unit.source_text.split())
-    if len(source_compact) < 8:
-        return False
-
-    script_total, kana_count, kanji_count, _ = _script_profile(source_compact)
-    if script_total < 8:
-        return False
-
-    translated_words = re.findall(r"[A-Za-z0-9']+", clean_translation)
-    translated_alpha_len = sum(len(word) for word in translated_words)
-    source_is_semantic_block = kanji_count >= 2 or len(source_compact) >= 14
-    if source_is_semantic_block and region_area >= 70_000:
-        return True
-
-    replacement_is_tiny = (
-        len(translated_words) <= 2
-        and translated_alpha_len <= 14
-        and not any(ch in clean_translation for ch in ".?!")
-    )
-    if source_is_semantic_block and replacement_is_tiny:
-        return True
-
-    # Large kana-only effects can still be valid SFX, but if OCR translated a
-    # long effect block to a one-word whisper, preserve the original rather than
-    # leaving a half-erased page.
-    if kanji_count == 0 and kana_count >= 10 and translated_alpha_len <= 8:
-        return True
-
-    return False
-
-
 def _is_compact_sfx_render(text: str) -> bool:
     """Return True when translated SFX is short enough to render as lettering."""
     clean = text.strip()
@@ -2871,62 +2816,6 @@ def _is_compact_sfx_render(text: str) -> bool:
     if len(tokens) > 1:
         return True
     return has_repeated_letter or len(letters) <= 5
-
-
-def _is_short_nonbubble_dialogue_noise(unit: RenderTextUnit, translated: str) -> bool:
-    """Suppress short dialogue-looking OCR fragments from large SFX/art regions."""
-
-    src_clean = "".join(unit.source_text.split())
-    if not src_clean:
-        return True
-
-    script_total, kana_count, kanji_count, _ = _script_profile(src_clean)
-    alpha_words = re.findall(r"[A-Za-z']+", translated)
-    word_count = len(alpha_words)
-    translated_len = len(translated.strip())
-    region_area = max(1, unit.region.w * unit.region.h)
-    context = unit.context_region or unit.region
-
-    short_source = (
-        script_total <= 4
-        or (kana_count <= 4 and kanji_count == 0)
-        or (script_total <= 8 and kanji_count == 0)
-    )
-    short_translation = translated_len <= 16 or word_count <= 3
-    large_source_region = region_area >= 12_000 or (
-        context.w * context.h >= 35_000 and region_area >= 5_000
-    )
-    if not alpha_words:
-        return True
-
-    # Preserve short, ordinary dialogue when the OCR glyph crop itself sits on
-    # speech-balloon paper.  A large expanded context can contain some white
-    # bubble elsewhere, which previously let free-text fragments render on art.
-    if _context_region_has_bright_bubble(unit.region):
-        return False
-
-    source_has_sentence_punct = any(c in src_clean for c in "。！？?!")
-    if (
-        kanji_count == 0
-        and not source_has_sentence_punct
-        and script_total <= 4
-        and word_count <= 3
-        and translated_len <= 20
-    ):
-        return True
-
-    if (
-        kanji_count == 0
-        and word_count <= 3
-        and translated_len <= 18
-        and region_area >= 30_000
-    ):
-        return True
-
-    if not (short_source and short_translation and large_source_region):
-        return False
-
-    return translated_len <= 10 or word_count <= 2
 
 
 def _context_region_has_bright_bubble(region: TextRegion) -> bool:
