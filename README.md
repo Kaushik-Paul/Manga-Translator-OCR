@@ -49,7 +49,7 @@ cd Manga-Translator-OCR
 
 No model weights are needed locally: detection and OCR run on Modal (see "Deploying Models to Modal" below), and the Modal services download their models themselves.
 
-* **Fonts (`main/fonts/`)**: Add your favorite custom `.ttf` or `.otf` fonts (e.g., WildWords, AnimeAce) into the `main/fonts/` folder. These will be used to render the translated English text cleanly onto the speech bubbles.
+* **Fonts (`main/fonts/`)**: The comic and CJK fonts the renderer uses ship with the repository. You can also add your favorite custom `.ttf` or `.otf` fonts (e.g., WildWords, AnimeAce) into the `main/fonts/` folder. These will be used to render the translated English text cleanly onto the speech bubbles.
   * *Important:* After adding your fonts, you must update the font search lists at the top of `main/renderer.py` (e.g., `_DIALOGUE_FONT_SEARCH_PATHS`) to include your new font filenames so the pipeline knows which ones to use.
 
 ### 3. Install dependencies
@@ -121,7 +121,7 @@ Text detection and OCR always run on Modal, so deploy both services before trans
 
 ### Deploying to Hugging Face (Gradio Spaces)
 
-To host the app completely on Hugging Face Spaces, use the bundled deploy helper instead of `gradio deploy`. It uses the Hugging Face API directly and respects Git's ignore rules, so local folders like `.venv/`, `output/`, `manga_testing/`, `temp_repo/`, and `main/fonts/` are not uploaded accidentally.
+To host the app completely on Hugging Face Spaces, use the bundled deploy helper instead of `gradio deploy`. It uses the Hugging Face API directly and respects Git's ignore rules, so local folders like `.venv/`, `output/`, `manga_testing/` and `temp_repo/` are not uploaded accidentally. The fonts are uploaded with the code, and any file on the Space that is not in the upload set (left over from an older deploy) is deleted in the same commit.
 
 1. **Deploy using the safe project command**:
    Ensure your Hugging Face CLI is authenticated and run:
@@ -130,23 +130,13 @@ To host the app completely on Hugging Face Spaces, use the bundled deploy helper
    uv run python -m main.scripts.deploy_space --repo-id kaushikpaul/Manga-Translator-OCR
    ```
 
-   You can preview the exact upload set first:
+   You can preview the exact upload set and the stale files it would delete first:
 
    ```bash
-   uv run python -m main.scripts.deploy_space --dry-run
+   uv run python -m main.scripts.deploy_space --repo-id kaushikpaul/Manga-Translator-OCR --dry-run
    ```
 
-2. **Configure Secrets**: In your new HF Space's settings tab, add `BASE_URL`, `API_KEY`, and `MODEL`. Store `API_KEY` as a Space secret.
-
-3. **Upload Heavy Assets**: Since `weights` and `fonts` are intentionally skipped by the safe deploy command, use our bundled upload script to sync these heavy assets automatically up to HF without straining your Git history.
-
-   Ensure your Hugging Face CLI is authenticated, edit `main/scripts/upload_assets.py` to match your Space's `REPO_ID`, and then run:
-
-   ```bash
-   uv run python main/scripts/upload_assets.py
-   ```
-
-   *Note: This script dynamically allows Large Files in the remote repository's `.gitignore` and pushes your local `main/weights/` and `main/fonts/` directly to Gradio via the Hugging Face API.*
+2. **Configure Secrets**: In your new HF Space's settings tab, add `BASE_URL`, `API_KEY`, `MODEL`, `MODAL_TOKEN_ID`, `MODAL_TOKEN_SECRET` and `GRADIO_ACTION_PASSWORD`. Store the keys, tokens and password as Space secrets.
 
 ---
 
