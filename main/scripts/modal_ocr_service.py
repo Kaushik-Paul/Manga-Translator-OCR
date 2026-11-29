@@ -1,12 +1,11 @@
 """
-Modal services for manga-ocr inference (GPU and CPU variants).
+Modal service for manga-ocr inference on CPU workers.
 
 Deploy with:
     modal deploy modal_ocr_service.py
 
-This deploys both classes under the same app:
-- GPU class: `modal.Cls.from_name("manga-ocr-service", "MangaOCR")`
-- CPU class: `modal.Cls.from_name("manga-ocr-service", "MangaOCRCPU")`
+The app calls it via:
+`modal.Cls.from_name("manga-ocr-service", "MangaOCRCPU")`.
 """
 
 from __future__ import annotations
@@ -29,16 +28,27 @@ manga_ocr_image = (
 _MODAL_SECRETS = [modal.Secret.from_name("huggingface-secret")]
 
 
-class _MangaOCRServiceBase:
-    """Shared inference logic for GPU/CPU Modal OCR services."""
+@app.cls(
+    cpu=2,
+    memory=8192,
+    image=manga_ocr_image,
+    secrets=_MODAL_SECRETS,
+    scaledown_window=120,  # Keep warm for 2 min after last call
+    timeout=300,  # 5 min max per call
+)
+class MangaOCRCPU:
+    """
+    Runs manga-ocr inference on Modal CPU workers.
 
-    _FORCE_CPU = False
+    The model is loaded once when the container starts via @modal.enter(),
+    and reused across all subsequent calls.
+    """
 
     @modal.enter()
     def load_model(self) -> None:
         from manga_ocr import MangaOcr
 
-        self.model = MangaOcr(force_cpu=self._FORCE_CPU)
+        self.model = MangaOcr(force_cpu=True)
 
     @modal.method()
     def ocr(self, image_bytes: bytes) -> str:
@@ -63,37 +73,3 @@ class _MangaOCRServiceBase:
         except Exception as e:
             print(f"manga-ocr inference failed: {e}")
             return ""
-
-
-@app.cls(
-    gpu="T4",
-    image=manga_ocr_image,
-    secrets=_MODAL_SECRETS,
-    scaledown_window=120,  # Keep warm for 2 min after last call
-    timeout=300,  # 5 min max per call
-)
-class MangaOCR(_MangaOCRServiceBase):
-    """
-    Runs manga-ocr inference on a T4 GPU.
-
-    The model is loaded once when the container starts via @modal.enter(),
-    and reused across all subsequent calls.
-    """
-
-
-@app.cls(
-    cpu=2,
-    memory=8192,
-    image=manga_ocr_image,
-    secrets=_MODAL_SECRETS,
-    scaledown_window=120,  # Keep warm for 2 min after last call
-    timeout=300,  # 5 min max per call
-)
-class MangaOCRCPU(_MangaOCRServiceBase):
-    """
-    Runs manga-ocr inference on Modal CPU workers.
-
-    This is slower than GPU, but significantly cheaper to keep online.
-    """
-
-    _FORCE_CPU = True
