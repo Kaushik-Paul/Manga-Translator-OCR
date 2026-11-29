@@ -174,7 +174,6 @@ Thumbs.db
 .abstra/
 .codex
 .codex/
-.kilo/
 
 # Node.js
 node_modules/
@@ -252,15 +251,7 @@ __marimo__/
 output/**
 !output/.gitkeep
 
-implementation/**
-!implementation/.gitkeep
-
 manga_testing/**
-
-temp_repo/**
-
-# Old local model weights; no longer used (detection and OCR run on Modal)
-main/weights/
 
 
 .DS_Store
@@ -715,5 +706,4 @@ pyrightconfig.json
 
 # Local AI briefing files (ignored from git)
 /gradio_sdk.txt
-/.kiro/
 /FUTURE_FIXES.md
