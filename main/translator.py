@@ -360,32 +360,6 @@ def _needs_repair_translation(
     return False
 
 
-def _violates_constraint(
-    translated: str,
-    constraint: TranslationConstraint | None,
-) -> bool:
-    """Return True when a translation obviously exceeds its bubble budget."""
-    if constraint is None:
-        return False
-
-    clean = " ".join(translated.split()).strip()
-    if not clean:
-        return False
-
-    if constraint.max_words is not None:
-        word_budget = max(1, int(constraint.max_words))
-        words = re.findall(r"[A-Za-z0-9']+", clean)
-        if len(words) > word_budget:
-            return True
-
-    if constraint.max_chars is not None:
-        char_budget = max(1, int(constraint.max_chars))
-        if len(clean) > char_budget:
-            return True
-
-    return False
-
-
 def _constraint_tag(constraint: TranslationConstraint | None) -> str:
     """Serialize a constraint to an inline hint consumed by the translator prompt."""
     if constraint is None:
@@ -402,15 +376,6 @@ def _constraint_tag(constraint: TranslationConstraint | None) -> str:
         return ""
 
     return "(" + ", ".join(parts) + ")"
-
-
-def _looks_like_romaji_noise(text: str) -> bool:
-    """Simple heuristic: flag obvious transliterated-sounding outputs."""
-    words = [w.lower() for w in re.findall(r"[A-Za-z']+", text)]
-    if len(words) < 3:
-        return False
-    romaji_markers = {"desu", "kun", "chan", "sama", "senpai", "san"}
-    return any(w in romaji_markers for w in words)
 
 
 # Common romaji SFX that LLMs sometimes output instead of English equivalents.
