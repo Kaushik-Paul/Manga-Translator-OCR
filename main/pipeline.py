@@ -161,7 +161,7 @@ def translate_page(
         for sub_idx, ocr_region in enumerate(ocr_regions, 1):
             all_ocr_tasks.append((region_idx, sub_idx, ocr_region))
 
-    # Run OCR — parallel (3 workers) for Modal, sequential for local CPU
+    # Run OCR on Modal with up to 3 parallel calls
     def _ocr_one(task: tuple[int, int, TextRegion]) -> tuple[int, int, TextRegion, str]:
         region_idx, sub_idx, ocr_region = task
         text = ocr_engine.extract_text(ocr_region.cropped, ocr_region.mask).strip()
@@ -174,7 +174,7 @@ def translate_page(
             text = _vote_lettering_ocr(candidates + [text])
         return region_idx, sub_idx, ocr_region, text
 
-    if cfg.use_modal and len(all_ocr_tasks) > 1:
+    if len(all_ocr_tasks) > 1:
         from concurrent.futures import ThreadPoolExecutor
 
         max_workers = min(3, len(all_ocr_tasks))
@@ -567,11 +567,7 @@ def translate_images(
     """
     Translate a list of image files.
 
-    Processing mode:
-    - Local OCR (`USE_MODAL=false`): batched parallel workers
-      (overlaps I/O-bound translation API calls with CPU-bound
-      detection/OCR for ~30-40% throughput improvement).
-    - Modal OCR (`USE_MODAL=true`): batched parallel workers
+    Pages run in batches of up to MODAL_MAX_PARALLEL_PAGES parallel workers.
     """
     cfg = config or settings
     files = [Path(f) for f in image_files]
@@ -602,19 +598,12 @@ def translate_images(
         except Exception as e:
             return None, e
 
-    # Determine parallelism based on backend
-    if cfg.use_modal:
-        max_workers = min(cfg.modal_max_parallel_pages, total)
-        label = "Modal"
-    else:
-        max_workers = min(cfg.local_max_parallel_pages, total)
-        label = "local"
+    max_workers = min(cfg.modal_max_parallel_pages, total)
 
     if max_workers > 1 and total > 1:
         total_batches = (total + max_workers - 1) // max_workers
         logger.info(
-            "Using batched parallel page processing (%s, %d workers per batch).",
-            label,
+            "Using batched parallel page processing (%d workers per batch).",
             max_workers,
         )
         for batch_index, start in enumerate(range(0, total, max_workers), start=1):
