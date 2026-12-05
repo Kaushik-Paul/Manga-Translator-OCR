@@ -861,6 +861,15 @@ button:disabled {
     white-space: nowrap !important;
 }
 
+/* Queue card: the job table, then the picked job's header and actions. */
+.mt-queue-table {
+    margin-bottom: 0.5rem !important;
+}
+
+.mt-results .mt-preview-bar {
+    align-items: center !important;
+}
+
 .mt-library-count {
     margin: 0 !important;
     font-size: 0.88rem;
@@ -982,6 +991,10 @@ button:disabled {
 
 .mt-badge-finished {
     --mt-badge-color: var(--mt-accent);
+}
+
+.mt-badge-failed {
+    --mt-badge-color: var(--mt-danger);
 }
 
 @keyframes mt-pulse {
