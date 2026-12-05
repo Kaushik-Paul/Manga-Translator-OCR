@@ -2,7 +2,7 @@
 Gradio UI for the Manga Translator.
 
 Provides a web interface to:
-1. Load manga folders from GCP Cloud Storage
+1. Load manga folders from GCP Cloud Storage (or upload ZIPs into it)
 2. Select images for translation
 3. Queue translations; they run one after another with live progress
 4. Download translated results
@@ -21,7 +21,7 @@ from pathlib import Path
 
 import gradio as gr
 import pandas as pd
-from gradio.data_classes import FileData
+from gradio.data_classes import FileData, ListFiles
 
 from ..config import settings
 from ..gcp_storage import (
@@ -57,11 +57,11 @@ GLOBAL_STATE = {
 
 
 def _keep_original_filename(component: gr.File) -> gr.File:
-    """Make a single-file `gr.File` hand back the filename the user picked.
+    """Make a `gr.File` hand back the filenames the user picked.
 
     Gradio strips characters such as `[`, `]` and `&` from the temp file it
     stores, but the browser still sends the untouched name as `orig_name`.
-    It is attached to the returned path as `.orig_name`.
+    It is attached to each returned path as `.orig_name`.
 
     This wraps the instance's `preprocess` instead of subclassing `gr.File`,
     because every Component subclass makes Gradio write a `.pyi` stub of the
@@ -71,8 +71,11 @@ def _keep_original_filename(component: gr.File) -> gr.File:
 
     def preprocess_with_original_name(payload):
         processed = preprocess(payload)
-        if isinstance(payload, FileData) and isinstance(processed, str):
-            processed.orig_name = payload.orig_name  # type: ignore[attr-defined]
+        files = payload.root if isinstance(payload, ListFiles) else [payload]
+        paths = processed if isinstance(processed, list) else [processed]
+        for data, path in zip(files, paths):
+            if isinstance(data, FileData) and isinstance(path, str):
+                path.orig_name = data.orig_name  # type: ignore[attr-defined]
         return processed
 
     component.preprocess = preprocess_with_original_name  # type: ignore[method-assign]
@@ -705,20 +708,26 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
                     gr.HTML(
                         _modal_header(
                             "📦",
-                            "Upload a manga ZIP",
-                            "The pages are uploaded to raw-manga/&lt;zip-name&gt;/ and "
-                            "loaded straight away.",
+                            "Upload manga ZIPs",
+                            "Each ZIP's pages go to raw-manga/&lt;zip-name&gt;/. Queued "
+                            "ZIPs are translated one after another, all pages each.",
                         ),
                         elem_classes=["mt-bare"],
                     )
                     upload_zip_file = _keep_original_filename(
                         gr.File(
-                            label="ZIP file",
+                            label="ZIP files",
                             file_types=[".zip"],
+                            file_count="multiple",
                             type="filepath",
                             height=180,
                             elem_classes=["mt-dropzone"],
                         )
+                    )
+                    upload_queue_checkbox = gr.Checkbox(
+                        label="Add to the translation queue after upload",
+                        info="Off: the pages are only uploaded, and the last ZIP is loaded to pick pages.",
+                        value=True,
                     )
                     upload_status = gr.HTML(visible=False, elem_classes=["mt-status"])
                     upload_error = gr.HTML(visible=False, elem_classes=["mt-status"])
@@ -1021,80 +1030,80 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
                 raise gr.Error(str(e)) from e
             return ""  # back to following the running job
 
-        def confirm_zip_upload(zip_file_path: str | None):
-            # Disable upload/delete/clear actions while upload is in progress.
-            yield (
-                gr.update(visible=True),
-                gr.update(),
-                gr.update(visible=True, value="⏳ Uploading ZIP..."),
-                gr.update(visible=False, value=""),
-                gr.update(),
-                gr.update(),
-                gr.update(),
-                gr.update(),
-                *_operation_controls(True),
+        def _upload_view(
+            status: str = "",
+            error: str = "",
+            busy: bool = False,
+            reset_files: bool = False,
+            workspace: tuple = (),
+        ):
+            """Outputs of confirm_zip_upload; `workspace` loads a folder into the workspace."""
+            return (
+                gr.update(visible=True),  # upload_modal
+                gr.update(value=None) if reset_files else gr.update(),  # upload_zip_file
+                gr.update(visible=bool(status), value=status),  # upload_status
+                gr.update(visible=bool(error), value=error),  # upload_error
+                *(workspace or (gr.update(),) * 4),  # folder_input + folder_load_outputs
+                *_operation_controls(busy),
             )
 
-            if not zip_file_path:
-                yield (
-                    gr.update(visible=True),
-                    gr.update(),
-                    gr.update(visible=False, value=""),
-                    gr.update(
-                        visible=True,
-                        value='<span class="result-error">⚠️ Please select a .zip file.</span>',
-                    ),
-                    gr.update(),
-                    gr.update(),
-                    gr.update(),
-                    gr.update(),
-                    *_operation_controls(False),
+        def confirm_zip_upload(zip_file_paths: list[str] | None, add_to_queue: bool):
+            paths = list(zip_file_paths or [])
+            if not paths:
+                yield _upload_view(
+                    error='<span class="result-error">⚠️ Please select at least one .zip file.</span>'
                 )
                 return
 
-            try:
-                folder_name, uploaded_count = upload_raw_manga_zip(
-                    zip_path=Path(zip_file_path),
-                    local_dir=settings.output_dir,
-                    original_filename=getattr(zip_file_path, "orig_name", None),
+            uploaded: list[tuple[str, int]] = []
+            queued: list[str] = []
+            problems: list[str] = []
+            for index, path in enumerate(paths, start=1):
+                display_name = getattr(path, "orig_name", None) or Path(path).name
+                yield _upload_view(
+                    status=f"⏳ Uploading {index}/{len(paths)}: {html.escape(display_name)}…",
+                    busy=True,
                 )
-                folder_status_update, image_section_update, image_selector_update = load_folder(
-                    folder_name
-                )
+                try:
+                    folder_name, uploaded_count = upload_raw_manga_zip(
+                        zip_path=Path(path),
+                        local_dir=settings.output_dir,
+                        original_filename=display_name,
+                    )
+                except Exception as e:
+                    logger.error("Error uploading ZIP %s to raw-manga: %s", display_name, e)
+                    problems.append(f"{html.escape(display_name)}: {html.escape(str(e))}")
+                    continue
+                uploaded.append((folder_name, uploaded_count))
+                if not add_to_queue:
+                    continue
+                try:
+                    translation_queue.enqueue(folder_name, list_images_in_folder(folder_name))
+                    queued.append(folder_name)
+                except Exception as e:
+                    logger.error("Error queueing %s: %s", folder_name, e)
+                    problems.append(
+                        f"{html.escape(folder_name)}: uploaded, but not queued: {html.escape(str(e))}"
+                    )
 
-                yield (
-                    gr.update(visible=True),
-                    gr.update(value=None),
-                    gr.update(
-                        visible=True,
-                        value=(
-                            '<span class="result-success">✅ Uploaded '
-                            f'{uploaded_count} file(s) to raw-manga/<b>{html.escape(folder_name)}</b>/.</span>'
-                        ),
-                    ),
-                    gr.update(visible=False, value=""),
-                    gr.update(value=folder_name),
-                    folder_status_update,
-                    image_section_update,
-                    image_selector_update,
-                    *_operation_controls(False),
-                )
-            except Exception as e:
-                logger.error("Error uploading ZIP to raw-manga: %s", e)
-                yield (
-                    gr.update(visible=True),
-                    gr.update(value=None),
-                    gr.update(visible=False, value=""),
-                    gr.update(
-                        visible=True,
-                        value=f'<span class="result-error">❌ Upload failed: {e}</span>',
-                    ),
-                    gr.update(),
-                    gr.update(),
-                    gr.update(),
-                    gr.update(),
-                    *_operation_controls(False),
-                )
+            lines = [
+                f"✅ Uploaded {count} file(s) to raw-manga/<b>{html.escape(name)}</b>/"
+                + (" and queued it." if name in queued else ".")
+                for name, count in uploaded
+            ]
+            status = (
+                '<span class="result-success">' + "<br>".join(lines) + "</span>" if lines else ""
+            )
+            error = (
+                '<span class="result-error">❌ ' + "<br>❌ ".join(problems) + "</span>"
+                if problems
+                else ""
+            )
+            workspace: tuple = ()
+            if uploaded and not add_to_queue:
+                folder_name = uploaded[-1][0]
+                workspace = (gr.update(value=folder_name), *load_folder(folder_name))
+            yield _upload_view(status=status, error=error, reset_files=True, workspace=workspace)
 
         def confirm_delete_folder(folder_name: str):
             # Disable upload/delete/clear actions while delete is in progress.
@@ -1589,7 +1598,7 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
 
         upload_confirm_btn.click(
             fn=_require_unlocked(confirm_zip_upload),
-            inputs=[unlocked, upload_zip_file],
+            inputs=[unlocked, upload_zip_file, upload_queue_checkbox],
             outputs=[
                 *upload_modal_outputs,
                 folder_input,
@@ -1602,7 +1611,7 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
                 delete_confirm_btn,
                 clear_btn,
             ],
-        )
+        ).then(**refresh_queue)
 
         delete_close_btn.click(
             fn=_close_delete_modal,
