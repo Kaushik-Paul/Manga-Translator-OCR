@@ -113,7 +113,7 @@ The web UI opens on a lock screen and stays hidden until `GRADIO_ACTION_PASSWORD
 
 ## Pull Requests and Releases
 - Split a task into several small PRs instead of one big one. Each PR covers one concern (for example a storage change, a backend feature, the UI on top of it) and works on its own, so it can be reviewed and merged by itself.
-- Branch every PR from `master` unless it needs another PR's code. Then stack it: branch from that PR's branch, set that branch as the PR's base, and say so in the PR description.
+- Branch every PR from `master` unless it needs another PR's code. Then stack it: branch from that PR's branch, set that branch as the PR's base, and say so in the PR description. When the lower PR is merged, retarget the stacked PR to `master` (`gh pr edit <n> --base master`) **before** its base branch is deleted: GitHub closes a PR whose base branch is gone. So merge the lower PR without `--delete-branch`, retarget, then delete the branch.
 - Deploy once, at the end: when every PR of the task is merged, update **both** Hugging Face Spaces from a clean, up-to-date `master` (see "Deploying to Hugging Face Spaces"). Do not deploy after each PR.
 
 # Improving Translation Quality
