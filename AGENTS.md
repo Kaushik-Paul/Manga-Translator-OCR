@@ -103,6 +103,11 @@ The web UI opens on a lock screen and stays hidden until `GRADIO_ACTION_PASSWORD
 - Do not add new tests while implementing fixes, features, refactors, or any other work in this repository.
 - Do not create test files or add test cases to existing files unless the user explicitly asks for tests in the current task.
 
+## Pull Requests and Releases
+- Split a task into several small PRs instead of one big one. Each PR covers one concern (for example a storage change, a backend feature, the UI on top of it) and works on its own, so it can be reviewed and merged by itself.
+- Branch every PR from `master` unless it needs another PR's code. Then stack it: branch from that PR's branch, set that branch as the PR's base, and say so in the PR description.
+- Deploy once, at the end: when every PR of the task is merged, update **both** Hugging Face Spaces from a clean, up-to-date `master` (see "Deploying to Hugging Face Spaces"). Do not deploy after each PR.
+
 # Improving Translation Quality
 
 Most requests are "these pages look wrong, fix it". A request can be as short as a test set, some page numbers and the symptom. These rules fill in the rest.
@@ -197,7 +202,7 @@ uv run python -m main.scripts.deploy_space
 ```
 
 ## Deploying to Hugging Face Spaces
-The app is deployed to **two** Spaces, and both must be updated on every release: `kaushikpaul/Manga-Translator-OCR` and `kaushikpaul/Manga-Translator-OCR_Copy`.
+The app is deployed to **two** Spaces, and both must be updated on every release, once all of a task's PRs are merged: `kaushikpaul/Manga-Translator-OCR` and `kaushikpaul/Manga-Translator-OCR_Copy`.
 
 `main/scripts/deploy_space.py` does the whole job:
 - `uv run python -m main.scripts.deploy_space --dry-run` lists, per Space, the files it would upload and the stale files it would delete.
