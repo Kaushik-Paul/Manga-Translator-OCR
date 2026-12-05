@@ -19,6 +19,7 @@ import zipfile
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import quote
 
 from google.cloud import storage
 from google.oauth2 import service_account
@@ -31,6 +32,8 @@ _TRANSLATED_PREFIX = "translated-manga"
 _IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tiff"}
 # Each translated folder gets one CBZ (CBZ is the popular manga archive format).
 _ARCHIVE_NAME = "Chapter.cbz"
+# The browser saves the CBZ as "<folder> - translated.cbz" (see archive_download_name).
+_DOWNLOAD_SUFFIX = " - translated"
 # Custom object metadata key set on the CBZ when the app hands out its link.
 _DOWNLOADED_AT_KEY = "downloaded-at"
 
@@ -301,6 +304,36 @@ def delete_manga_folder(folder_name: str) -> tuple[int, int]:
     return raw_deleted, translated_deleted
 
 
+def archive_download_name(folder_name: str) -> str:
+    """
+    File name the browser saves a folder's CBZ under, e.g.
+    `[Group] Title 01` -> `[Group] Title 01 - translated.cbz`.
+
+    Only the download name changes: the object stays
+    translated-manga/<folder>/Chapter.cbz.
+    """
+    return f"{folder_name}{_DOWNLOAD_SUFFIX}{Path(_ARCHIVE_NAME).suffix}"
+
+
+def _content_disposition(file_name: str) -> str:
+    """
+    `attachment` header that keeps the exact name in every browser (RFC 6266):
+    an ASCII fallback plus the UTF-8 `filename*` form modern browsers prefer.
+    """
+    fallback = "".join(c if 32 <= ord(c) < 127 and c not in '"\\' else "_" for c in file_name)
+    return f"attachment; filename=\"{fallback}\"; filename*=UTF-8''{quote(file_name, safe='')}"
+
+
+def _signed_archive_url(blob: storage.Blob, folder_name: str, ttl_hours: int) -> str:
+    """Signed GET URL for a folder's CBZ that downloads under its readable name."""
+    return blob.generate_signed_url(
+        version="v4",
+        expiration=timedelta(hours=ttl_hours),
+        method="GET",
+        response_disposition=_content_disposition(archive_download_name(folder_name)),
+    )
+
+
 def generate_download_url(folder_name: str, ttl_hours: int = 24) -> str:
     """
     Generate a presigned download URL for translated manga.
@@ -341,14 +374,7 @@ def generate_download_url(folder_name: str, ttl_hours: int = 24) -> str:
     zip_blob.upload_from_file(zip_buffer, content_type="application/zip")
     logger.info("Uploaded cbz: %s", zip_blob_path)
 
-    # Generate signed URL
-    url = zip_blob.generate_signed_url(
-        version="v4",
-        expiration=timedelta(hours=ttl_hours),
-        method="GET",
-    )
-
-    return url
+    return _signed_archive_url(zip_blob, folder_name, ttl_hours)
 
 
 def _natural_key(name: str) -> list[int | str]:
@@ -463,11 +489,7 @@ def archive_download_url(folder_name: str, ttl_hours: int = 24) -> str:
     blob = bucket.get_blob(f"{_TRANSLATED_PREFIX}/{folder_name}/{_ARCHIVE_NAME}")
     if blob is None:
         raise ValueError(f'No CBZ found for "{folder_name}" in translated-manga/.')
-    url = blob.generate_signed_url(
-        version="v4",
-        expiration=timedelta(hours=ttl_hours),
-        method="GET",
-    )
+    url = _signed_archive_url(blob, folder_name, ttl_hours)
     mark_archive_downloaded(folder_name)
     return url
 
