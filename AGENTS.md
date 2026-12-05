@@ -10,7 +10,7 @@ Manga Translator OCR is an end-to-end pipeline that translates Japanese manga/do
 5. **Rendering** — PIL renders translated English text into the cleaned bubble using comic fonts
 
 ## Entry Points
-- **Gradio Web UI** — `main/app.py` — translation with GCP Cloud Storage integration. Folders go into a translation queue that runs one job after another (see "Translation Queue" below). The whole UI sits behind a lock screen (see "Lock Screen" below). A "Library" tab lists every converted CBZ in the bucket with a page preview (see "Translated Library" below)
+- **Gradio Web UI** — `main/app.py` — translation with GCP Cloud Storage integration. Folders (or uploaded ZIPs) go into a translation queue that runs one job after another (see "Translation Queue" below). The whole UI sits behind a lock screen (see "Lock Screen" below). A "Library" tab lists every converted CBZ in the bucket with a page preview (see "Translated Library" below)
 - **CLI** — `main/cli.py` — batch translation of files or directories
 
 ## Deployment Targets
@@ -78,7 +78,7 @@ Use factory functions to get the right backend based on config:
 
 ### Translation Queue
 - `translation_queue.py` keeps an in-memory FIFO of jobs (folder + pages). One worker thread runs them one at a time, so the next job starts when the previous one finishes. The queue is lost on restart; raw pages stay in the bucket, so lost jobs are just added again.
-- "Translate" adds the loaded folder's picked pages to the queue. A folder can be in the queue only once at a time, and a queued or running folder cannot be deleted.
+- "Translate" adds the loaded folder's picked pages to the queue. The upload popup takes several ZIPs and can queue each one with all its pages. A folder can be in the queue only once at a time, and a queued or running folder cannot be deleted.
 - Stop ends a running job after its current batch and uploads nothing. Clear empties the workspace and drops finished jobs, never queued or running ones.
 - The timer render skips parts that did not change (`queue_render_keys`), so ticks don't redraw the table or log for nothing.
 
