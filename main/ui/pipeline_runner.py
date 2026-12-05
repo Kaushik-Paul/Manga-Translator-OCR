@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import logging
 import traceback
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -38,6 +39,8 @@ class TranslationResult:
     failed_images: list[str] = field(default_factory=list)
     download_url: str = ""
     error_message: str = ""
+    # True when `should_stop` ended the run early. Nothing is uploaded then.
+    stopped: bool = False
 
 
 def run_translation_pipeline(
@@ -45,12 +48,18 @@ def run_translation_pipeline(
     selected_images: list[str],
     output_dir: Path | None = None,
     config: Settings | None = None,
+    should_stop: Callable[[], bool] | None = None,
+    on_progress: Callable[[int], None] | None = None,
 ):
     """
     Generator that runs the translation pipeline for selected images.
 
     Yields progress strings like "Downloading images...", "2/20 images translated".
     The final yield is a TranslationResult.
+
+    `should_stop` is checked before each batch (or page): when it returns True
+    the remaining pages are skipped and nothing is uploaded. `on_progress`
+    receives the number of pages finished (translated or failed) so far.
     """
     cfg = config or settings
     out_dir = output_dir or cfg.output_dir
@@ -94,6 +103,15 @@ def run_translation_pipeline(
     translated_paths: list[Path] = []
     total = result.total
 
+    def _stop_requested() -> bool:
+        if should_stop is not None and should_stop():
+            result.stopped = True
+        return result.stopped
+
+    def _report_progress() -> None:
+        if on_progress is not None:
+            on_progress(result.succeeded + len(result.failed_images))
+
     def _translate_one(idx_path: tuple[int, Path]) -> tuple[int, Path, Path | None, Exception | None]:
         i, local_path = idx_path
         try:
@@ -111,6 +129,8 @@ def run_translation_pipeline(
         yield f"⚡ Using batched parallel processing ({max_workers} workers per batch)\n"
 
         for batch_idx, start in enumerate(range(0, total, max_workers), start=1):
+            if _stop_requested():
+                break
             batch_tasks = tasks[start : start + max_workers]
             batch_names = [p.name for _, p in batch_tasks]
             yield f"📦 Batch {batch_idx}/{total_batches}: {', '.join(batch_names)}"
@@ -132,9 +152,12 @@ def run_translation_pipeline(
                     tb = traceback.format_exc()
                     logger.error("Failed to translate %s: %s\n%s", image_name, error, tb)
                     yield f"❌ [{i}/{total}] {image_name} FAILED: {error}"
+                _report_progress()
     else:
         # Sequential processing
         for i, local_path in enumerate(local_paths, start=1):
+            if _stop_requested():
+                break
             image_name = local_path.name
             yield f"🔄 [{i}/{total}] Translating {image_name}..."
 
@@ -151,9 +174,13 @@ def run_translation_pipeline(
                 tb = traceback.format_exc()
                 logger.error("Failed to translate %s: %s\n%s", image_name, e, tb)
                 yield f"❌ [{i}/{total}] {image_name} FAILED: {e}"
+            _report_progress()
+
+    if result.stopped:
+        yield "⏹ Stopped. Nothing was uploaded."
 
     # ── Step 3: Upload translated images to GCS ────────
-    if translated_paths:
+    if translated_paths and not result.stopped:
         yield f"\n📤 Uploading {len(translated_paths)} translated image(s) to GCS..."
         try:
             upload_translated_images(folder_name, translated_paths)
