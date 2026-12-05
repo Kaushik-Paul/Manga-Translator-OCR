@@ -4,7 +4,7 @@ Gradio UI for the Manga Translator.
 Provides a web interface to:
 1. Load manga folders from GCP Cloud Storage
 2. Select images for translation
-3. Run the translation pipeline with live progress
+3. Queue translations; they run one after another with live progress
 4. Download translated results
 """
 
@@ -15,7 +15,6 @@ import hmac
 import html
 import inspect
 import logging
-import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -32,26 +31,28 @@ from ..gcp_storage import (
     folder_exists,
     list_images_in_folder,
     list_translated_archives,
-    mark_archive_downloaded,
     translated_page_urls,
     upload_raw_manga_zip,
 )
-from .pipeline_runner import TranslationResult, run_translation_pipeline
 from .styles import CUSTOM_CSS, build_theme
+from .translation_queue import (
+    ACTIVE,
+    DONE,
+    FAILED,
+    QUEUED,
+    RUNNING,
+    QueueJob,
+    translation_queue,
+)
 
 logger = logging.getLogger(__name__)
 
-# Global state to share pipeline status across all tabs/users
+# The workspace (loaded folder and picked pages), shared across all tabs/users.
+# Translation jobs and their logs live in `translation_queue`.
 GLOBAL_STATE = {
     "folder_name": "",
     "loaded_images": [],
     "selected_images": [],
-    "is_running": False,
-    "log_text": "",
-    "failed_text": "",
-    "download_url": "",
-    # Folder the current download_url belongs to.
-    "download_folder": "",
 }
 
 
@@ -204,36 +205,106 @@ def _card_header(step: str, title: str, subtitle: str) -> str:
     )
 
 
-# Run status shown next to the workspace title: (css modifier, label).
-_RUN_STATUSES = {
-    "idle": ("idle", "Ready"),
-    "running": ("running", "Translating…"),
-    "done": ("done", "Download ready"),
-    "finished": ("finished", "Finished"),
-}
-
-
-def _run_status() -> str:
-    """Pick the run status key from the shared global state."""
-    if GLOBAL_STATE.get("is_running"):
-        return "running"
-    if GLOBAL_STATE.get("download_url"):
-        return "done"
-    if GLOBAL_STATE.get("log_text"):
-        return "finished"
-    return "idle"
-
-
-def _workspace_header(status: str = "idle") -> str:
-    """HTML for the toolbar's title, description and run status badge."""
-    modifier, label = _RUN_STATUSES[status]
+def _workspace_header(jobs: list[QueueJob] | None = None) -> str:
+    """HTML for the toolbar's title, description and queue status badge."""
+    jobs = jobs or []
+    waiting = sum(1 for job in jobs if job.status == QUEUED)
+    if any(job.status == RUNNING for job in jobs):
+        modifier, label = "running", "Translating…"
+        if waiting:
+            label += f" · {waiting} waiting"
+    elif jobs:
+        modifier, label = "finished", "Queue finished"
+    else:
+        modifier, label = "idle", "Ready"
     return (
         '<div class="mt-toolbar-title">'
         '<div class="mt-toolbar-row"><h2>Workspace</h2>'
         f'<span class="mt-badge mt-badge-{modifier}" role="status">'
         f'<span class="mt-badge-dot"></span>{label}</span></div>'
-        "<p>Load a raw-manga folder, pick pages, translate.</p>"
+        "<p>Load a raw-manga folder, pick pages, add them to the queue.</p>"
         "</div>"
+    )
+
+
+# ── Translation queue ──────────────────────────────────
+_QUEUE_COLUMNS = ("Chapter", "Pages", "Status", "Added")
+# Badge per job status: (css modifier, label).
+_JOB_BADGES = {
+    QUEUED: ("idle", "Queued"),
+    RUNNING: ("running", "Translating"),
+    DONE: ("done", "Done"),
+    FAILED: ("failed", "Failed"),
+}
+_STOPPED_BADGE = ("finished", "Stopped")
+
+
+def _duration(seconds: float) -> str:
+    seconds = max(0, int(seconds))
+    if seconds < 60:
+        return f"{seconds} s"
+    if seconds < 3600:
+        return f"{seconds // 60} min {seconds % 60} s"
+    return f"{seconds // 3600} h {seconds % 3600 // 60} min"
+
+
+def _job_status_text(job: QueueJob, position: int) -> str:
+    """Short status for the queue table. `position` counts waiting jobs from 1."""
+    if job.status == QUEUED:
+        return f"⏳ Queued · #{position}"
+    if job.status == RUNNING:
+        return f"🔄 Translating {job.done_pages}/{job.total}"
+    if job.status == DONE:
+        return f"✅ Done · {len(job.failed_images)} failed" if job.failed_images else "✅ Done"
+    if job.status == FAILED:
+        return "❌ Failed"
+    return "⏹ Stopped"
+
+
+def _queue_frame(jobs: list[QueueJob]) -> pd.DataFrame:
+    rows = []
+    position = 0
+    for job in jobs:
+        if job.status == QUEUED:
+            position += 1
+        rows.append(
+            [job.folder_name, job.total, _job_status_text(job, position), _relative_time(job.added_at)]
+        )
+    return pd.DataFrame(rows, columns=list(_QUEUE_COLUMNS))
+
+
+def _shown_job(jobs: list[QueueJob], viewed_id: str) -> QueueJob | None:
+    """The job whose log is shown: the one picked, else the running one, else the latest."""
+    for job in jobs:
+        if job.id == viewed_id:
+            return job
+    running = next((job for job in jobs if job.status == RUNNING), None)
+    if running:
+        return running
+    finished = [job for job in jobs if job.finished_at]
+    if finished:
+        return max(finished, key=lambda job: job.finished_at)
+    return jobs[0] if jobs else None
+
+
+def _job_header(job: QueueJob) -> str:
+    """HTML for the picked job: name, facts and status badge."""
+    modifier, label = _JOB_BADGES.get(job.status, _STOPPED_BADGE)
+    facts = [f"{job.total} pages"]
+    if job.status == RUNNING and job.started_at:
+        elapsed = (datetime.now(timezone.utc) - job.started_at).total_seconds()
+        facts.append(f"{job.done_pages}/{job.total} finished · {_duration(elapsed)}")
+    elif job.started_at and job.finished_at:
+        facts.append(f"Took {_duration((job.finished_at - job.started_at).total_seconds())}")
+    else:
+        facts.append(f"Added {_relative_time(job.added_at)}")
+    return (
+        '<div class="mt-preview-head">'
+        f"<h3>{html.escape(job.folder_name)}</h3>"
+        '<div class="mt-meta">'
+        + "".join(f"<span>{html.escape(fact)}</span>" for fact in facts)
+        + f'<span class="mt-badge mt-badge-{modifier}"><span class="mt-badge-dot"></span>'
+        f"{label}</span></div></div>"
     )
 
 
@@ -345,6 +416,13 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
         # Library rows for this session, and the folder picked for preview.
         library_archives = gr.State([])
         library_selected = gr.State("")
+        # Queue view for this session: the job picked in the table ("" = follow the
+        # running one), the job actually shown, the table's job ids by row, and
+        # fingerprints of what was last rendered (so timer ticks skip unchanged parts).
+        viewed_job = gr.State("")
+        shown_job = gr.State("")
+        queue_job_ids = gr.State([])
+        queue_render_keys = gr.State({})
         remembered_token = gr.BrowserState(
             _stored_device(),
             storage_key=_DEVICE_TOKEN_STORAGE_KEY,
@@ -464,7 +542,8 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
                                     _card_header(
                                         "2",
                                         "Pick pages",
-                                        "Every page is selected. Untick the ones to skip.",
+                                        "Every page is selected. Untick the ones to skip, "
+                                        "then add them to the queue.",
                                     ),
                                     elem_classes=["mt-bare"],
                                 )
@@ -484,7 +563,7 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
                                     interactive=True,
                                 )
 
-                        # ── Step 3: Progress & results ─────────────────
+                        # ── Step 3: Queue, progress & results ──────────
                         with gr.Column(
                             scale=6,
                             min_width=320,
@@ -494,11 +573,48 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
                             gr.HTML(
                                 _card_header(
                                     "3",
-                                    "Progress & results",
-                                    "Live pipeline log. The download link appears when it finishes.",
+                                    "Queue & progress",
+                                    "Jobs run one after another. Click a job to see its log.",
                                 ),
                                 elem_classes=["mt-bare"],
                             )
+                            queue_table = gr.Dataframe(
+                                value=_queue_frame([]),
+                                headers=list(_QUEUE_COLUMNS),
+                                datatype=["str", "number", "str", "str"],
+                                interactive=False,
+                                show_label=False,
+                                wrap=True,
+                                max_height=260,
+                                column_widths=["46%", "12%", "24%", "18%"],
+                                elem_classes=["mt-library-table", "mt-queue-table"],
+                            )
+                            with gr.Row(elem_classes=["mt-preview-bar"], equal_height=True):
+                                job_header = gr.HTML(
+                                    elem_classes=["mt-bare", "mt-preview-headblock"],
+                                )
+                                job_download_btn = gr.Button(
+                                    "📥 Download CBZ",
+                                    variant="primary",
+                                    scale=0,
+                                    min_width=170,
+                                    visible=False,
+                                    elem_classes=["download-btn"],
+                                )
+                                job_stop_btn = gr.Button(
+                                    "⏹ Stop",
+                                    variant="stop",
+                                    scale=0,
+                                    min_width=110,
+                                    visible=False,
+                                )
+                                job_remove_btn = gr.Button(
+                                    "✖ Remove",
+                                    variant="secondary",
+                                    scale=0,
+                                    min_width=110,
+                                    visible=False,
+                                )
                             progress_log = gr.Textbox(
                                 label="Pipeline log",
                                 show_label=False,
@@ -514,14 +630,6 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
                                 interactive=False,
                                 visible=False,
                                 elem_classes=["failed-box"],
-                            )
-                            download_btn = gr.Button(
-                                "📥 Download translated manga (CBZ) · link valid 24 h",
-                                variant="primary",
-                                size="lg",
-                                elem_classes=["download-btn"],
-                                interactive=True,
-                                visible=False,
                             )
 
                 with gr.Tab("📚 Library", id="library", elem_classes=["mt-tab"]) as library_tab:
@@ -685,36 +793,88 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
                 gr.update(interactive=not is_busy),  # clear_btn
             )
 
-        def sync_state_from_global():
-            """Called by Timer or on page load to perfectly reflect global state."""
-            is_running = GLOBAL_STATE.get("is_running", False)
+        def sync_workspace():
+            """Reflect the shared workspace (folder and picked pages) in this session."""
             folder_name = GLOBAL_STATE.get("folder_name", "")
             loaded_imgs = GLOBAL_STATE.get("loaded_images", [])
             selected_imgs = GLOBAL_STATE.get("selected_images", [])
-            
-            show_results = bool(GLOBAL_STATE.get("log_text"))
-            failed_vis = bool(GLOBAL_STATE.get("failed_text"))
-            dl_vis = bool(GLOBAL_STATE.get("download_url"))
-            
             choices = ["All"] + loaded_imgs if loaded_imgs else []
-            show_image_sec = bool(choices)
-            
             return (
-                gr.update(interactive=not is_running, value=folder_name), # folder_input
-                gr.update(interactive=not is_running), # load_btn
-                gr.update(visible=show_image_sec), # image_section
-                gr.update(choices=choices, value=selected_imgs, interactive=not is_running), # image_selector
-                gr.update(interactive=not is_running), # translate_btn
-                gr.update(visible=show_results), # results_section
-                GLOBAL_STATE.get("log_text", ""), # progress_log
-                gr.update(visible=failed_vis, value=GLOBAL_STATE.get("failed_text", "")), # failed_images_box
-                gr.update(visible=dl_vis, interactive=not is_running), # download_btn
-                gr.update(interactive=not is_running), # upload_zip_btn
-                gr.update(interactive=not is_running), # delete_folder_btn
-                gr.update(interactive=not is_running), # clear_btn
-                gr.update(active=is_running), # timer active while running
-                _workspace_header(_run_status()), # workspace_header
+                gr.update(value=folder_name),  # folder_input
+                gr.update(visible=bool(choices)),  # image_section
+                gr.update(choices=choices, value=selected_imgs),  # image_selector
             )
+
+        def render_queue(viewed_id: str, last_keys: dict | None, fresh: bool = False):
+            """Render the queue card for this session.
+
+            Parts that did not change since `last_keys` are skipped, so timer
+            ticks don't redraw the table or the log for nothing. `fresh` redraws
+            the table and the shown job even when they look unchanged.
+
+            The card's visibility is only sent when it changes: in Gradio 6,
+            sending `visible=True` to an already visible column stops its child
+            buttons from hiding again.
+            """
+            last_keys = last_keys or {}
+            jobs = translation_queue.snapshot()
+            shown = _shown_job(jobs, viewed_id)
+            active = any(job.status in ACTIVE for job in jobs)
+            frame = _queue_frame(jobs)
+            header = _workspace_header(jobs)
+
+            has_jobs = bool(jobs)
+            results = gr.skip() if has_jobs == last_keys.get("results") else gr.update(visible=has_jobs)
+            overview_key = repr((frame.values.tolist(), active, header))
+            if overview_key == last_keys.get("overview") and not fresh:
+                overview = (results, *(gr.skip() for _ in range(5)))
+            else:
+                overview = (
+                    results,  # results_section
+                    frame,  # queue_table
+                    [job.id for job in jobs],  # queue_job_ids
+                    gr.update(value="➕ Add to queue" if active else "🚀 Translate selected pages"),
+                    gr.update(active=active),  # timer
+                    header,  # workspace_header
+                )
+
+            job_key = repr(
+                (shown.id, shown.status, shown.done_pages, len(shown.log_lines), shown.has_archive)
+                if shown
+                else None
+            )
+            if job_key == last_keys.get("job") and not fresh:
+                detail = tuple(gr.skip() for _ in range(7))
+            elif shown is None:
+                detail = (
+                    "",  # job_header
+                    "",  # progress_log
+                    gr.update(visible=False, value=""),  # failed_images_box
+                    gr.update(visible=False),  # job_download_btn
+                    gr.update(visible=False),  # job_stop_btn
+                    gr.update(visible=False),  # job_remove_btn
+                    "",  # shown_job
+                )
+            else:
+                failed = "\n".join(shown.failed_images)
+                detail = (
+                    _job_header(shown),
+                    shown.log_text,
+                    gr.update(visible=bool(failed), value=failed),
+                    gr.update(visible=shown.has_archive),
+                    gr.update(visible=shown.status == RUNNING),
+                    gr.update(visible=shown.status != RUNNING),
+                    shown.id,
+                )
+            keys = {"results": has_jobs, "overview": overview_key, "job": job_key}
+            return (*overview, *detail, keys)
+
+
+        def _queued_job(job_id: str) -> QueueJob:
+            job = next((j for j in translation_queue.snapshot() if j.id == job_id), None)
+            if job is None:
+                raise gr.Error("That job is no longer in the queue.")
+            return job
 
         def load_folder(folder_name: str):
             """Validate and load images from a GCS folder."""
@@ -813,74 +973,53 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
             GLOBAL_STATE["selected_images"] = selected
             return gr.update()
 
-        def run_pipeline():
-            """Launch translation pipeline in a background thread."""
-            folder_name = GLOBAL_STATE["folder_name"]
-            selected_images = [s for s in GLOBAL_STATE["selected_images"] if s != "All"]
-
-            if GLOBAL_STATE.get("is_running"):
-                return sync_state_from_global()
-
+        def queue_selection(viewed_id: str):
+            """Add the loaded folder's picked pages to the translation queue."""
+            folder_name = GLOBAL_STATE.get("folder_name", "")
+            selected_images = [s for s in GLOBAL_STATE.get("selected_images", []) if s != "All"]
+            if not folder_name:
+                raise gr.Error("Load a folder first.")
             if not selected_images:
-                GLOBAL_STATE["log_text"] = "⚠️ No images selected."
-                return sync_state_from_global()
+                raise gr.Error("No images selected.")
+            was_busy = translation_queue.has_active()
+            try:
+                job = translation_queue.enqueue(folder_name, selected_images)
+            except ValueError as e:
+                raise gr.Error(str(e)) from e
+            if not was_busy:
+                gr.Info(f"Translating {job.total} page(s) from \"{folder_name}\".")
+                return ""  # follow the running job, also when the next one starts
+            waiting = sum(1 for j in translation_queue.snapshot() if j.status == QUEUED)
+            gr.Info(f"Added \"{folder_name}\" to the queue (#{waiting} waiting). It starts on its own.")
+            return viewed_id
 
-            # Lock global state
-            GLOBAL_STATE["is_running"] = True
-            GLOBAL_STATE["log_text"] = f"🚀 Starting translation for {len(selected_images)} image(s) from '{folder_name}'...\n"
-            GLOBAL_STATE["failed_text"] = ""
-            GLOBAL_STATE["download_url"] = ""
-            GLOBAL_STATE["download_folder"] = ""
+        def select_queue_job(job_ids: list, evt: gr.SelectData):
+            """Show the clicked row's job."""
+            row = evt.index[0] if isinstance(evt.index, (list, tuple)) else evt.index
+            if isinstance(row, int) and 0 <= row < len(job_ids or []):
+                return job_ids[row]
+            return gr.skip()
 
-            def _background_task():
-                log_lines = [GLOBAL_STATE["log_text"]]
-                final_result = None
-                
-                try:
-                    for update in run_translation_pipeline(
-                        folder_name=folder_name,
-                        selected_images=selected_images,
-                        output_dir=settings.output_dir,
-                        config=settings,
-                    ):
-                        if isinstance(update, TranslationResult):
-                            final_result = update
-                            break
+        def download_job(job_id: str) -> str:
+            """Open the shown job's CBZ (marks it downloaded)."""
+            job = _queued_job(job_id)
+            try:
+                return archive_download_url(job.folder_name)
+            except Exception as e:
+                logger.error("Error creating download link for %s: %s", job.folder_name, e)
+                raise gr.Error(f"Could not create the download link: {e}") from e
 
-                        log_lines.append(update)
-                        GLOBAL_STATE["log_text"] = "\n".join(log_lines)
-                        
-                    if final_result is None:
-                        final_result = TranslationResult()
+        def stop_job(job_id: str) -> None:
+            translation_queue.stop(_queued_job(job_id).id)
+            gr.Info("Stopping after the pages being translated now. Nothing is uploaded.")
 
-                    # Summary line
-                    log_lines.append(
-                        f"\n{'═' * 40}\n"
-                        f"🏁 Pipeline complete: {final_result.succeeded}/{final_result.total} images translated\n"
-                        f"{'═' * 40}"
-                    )
-                    GLOBAL_STATE["log_text"] = "\n".join(log_lines)
-
-                    # Failed images
-                    failed_visible = len(final_result.failed_images) > 0
-                    GLOBAL_STATE["failed_text"] = "\n".join(final_result.failed_images) if failed_visible else ""
-
-                    # Download link
-                    if final_result.download_url:
-                        GLOBAL_STATE["download_url"] = final_result.download_url
-                        GLOBAL_STATE["download_folder"] = folder_name
-                except Exception as e:
-                    logger.error("Background task error: %s", e)
-                    log_lines.append(f"\n❌ Pipeline crashed: {e}")
-                    GLOBAL_STATE["log_text"] = "\n".join(log_lines)
-                finally:
-                    # Always unlock the global state when thread finishes
-                    GLOBAL_STATE["is_running"] = False
-
-            # Start thread and let Gradio handler exit, preventing websocket tie-up
-            thread = threading.Thread(target=_background_task, daemon=True)
-            thread.start()
-            return sync_state_from_global()
+        def remove_job(job_id: str) -> str:
+            job = _queued_job(job_id)
+            try:
+                translation_queue.remove(job.id)
+            except ValueError as e:
+                raise gr.Error(str(e)) from e
+            return ""  # back to following the running job
 
         def confirm_zip_upload(zip_file_path: str | None):
             # Disable upload/delete/clear actions while upload is in progress.
@@ -989,6 +1128,27 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
                 )
                 return
 
+            if translation_queue.is_folder_active(normalized):
+                yield (
+                    gr.update(visible=True),
+                    gr.update(),
+                    gr.update(visible=False, value=""),
+                    gr.update(
+                        visible=True,
+                        value=(
+                            '<span class="result-error">⚠️ '
+                            f'"<b>{html.escape(normalized)}</b>" is queued or being translated. '
+                            "Remove or stop its job first.</span>"
+                        ),
+                    ),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    *_operation_controls(False),
+                )
+                return
+
             try:
                 raw_deleted, translated_deleted = delete_manga_folder(normalized)
                 total_deleted = raw_deleted + translated_deleted
@@ -1061,18 +1221,6 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
                     gr.update(),
                     *_operation_controls(False),
                 )
-
-        def get_download_url() -> str:
-            download_url = GLOBAL_STATE.get("download_url", "")
-            if not download_url:
-                raise gr.Error("Download link is not ready yet.")
-            download_folder = GLOBAL_STATE.get("download_folder", "")
-            if download_folder:
-                # Marked in the background so the link opens straight away.
-                threading.Thread(
-                    target=mark_archive_downloaded, args=(download_folder,), daemon=True
-                ).start()
-            return download_url
 
         # ── Library handlers ───────────────────────────
 
@@ -1156,21 +1304,19 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
             return url, frame, summary, status, archives, header
 
         def clear_all_ui():
+            """Empty the workspace and drop finished jobs. Queued and running jobs stay."""
             GLOBAL_STATE["folder_name"] = ""
             GLOBAL_STATE["loaded_images"] = []
             GLOBAL_STATE["selected_images"] = []
-            GLOBAL_STATE["is_running"] = False
-            GLOBAL_STATE["log_text"] = ""
-            GLOBAL_STATE["failed_text"] = ""
-            GLOBAL_STATE["download_url"] = ""
-            GLOBAL_STATE["download_folder"] = ""
+            translation_queue.clear_finished()
 
             return (
                 gr.update(visible=False, value=""),  # folder_status
                 *_close_upload_modal(),
                 *_close_delete_modal(),
                 "",  # download_launch_url
-                *sync_state_from_global(),
+                *sync_workspace(),
+                "",  # viewed_job
             )
 
         # ── Lock screen handlers ───────────────────────
@@ -1219,11 +1365,23 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
                 *_close_delete_modal(),
             )
 
-        def sync_for_session(is_unlocked: bool):
-            """Sync the UI from global state, but only for unlocked sessions."""
+        # Syncs also run from page load and timer ticks, so a locked session
+        # is skipped quietly instead of raising.
+        def sync_workspace_for_session(is_unlocked: bool):
             if is_unlocked is not True:
-                return tuple(gr.update() for _ in sync_outputs)
-            return sync_state_from_global()
+                return gr.skip()
+            return sync_workspace()
+
+        def render_queue_for_session(is_unlocked: bool, viewed_id: str, last_keys: dict):
+            if is_unlocked is not True:
+                return gr.skip()
+            return render_queue(viewed_id, last_keys)
+
+        def render_queue_fresh_for_session(is_unlocked: bool, viewed_id: str, last_keys: dict):
+            """Redraw the queue card after an action changed it."""
+            if is_unlocked is not True:
+                return gr.skip()
+            return render_queue(viewed_id, last_keys, fresh=True)
 
         def select_images_for_session(is_unlocked: bool, selected: list[str]):
             # Value changes made by syncs also fire `.change`, so a locked
@@ -1234,23 +1392,30 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
 
         # ── Wire Events ────────────────────────────────
 
-        # When the app loads or the timer ticks, sync the UI to the global state.
-        sync_outputs = [
-            folder_input,
-            load_btn,
-            image_section,
-            image_selector,
-            translate_btn,
+        workspace_outputs = [folder_input, image_section, image_selector]
+        # Order matches render_queue's return value.
+        queue_outputs = [
             results_section,
-            progress_log,
-            failed_images_box,
-            download_btn,
-            upload_zip_btn,
-            delete_folder_btn,
-            clear_btn,
+            queue_table,
+            queue_job_ids,
+            translate_btn,
             timer,
             workspace_header,
+            job_header,
+            progress_log,
+            failed_images_box,
+            job_download_btn,
+            job_stop_btn,
+            job_remove_btn,
+            shown_job,
+            queue_render_keys,
         ]
+        refresh_queue = dict(
+            fn=render_queue_fresh_for_session,
+            inputs=[unlocked, viewed_job, queue_render_keys],
+            outputs=queue_outputs,
+            show_progress="hidden",
+        )
         upload_modal_outputs = [
             upload_modal,
             upload_zip_file,
@@ -1274,7 +1439,8 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
             *upload_modal_outputs,
             *delete_modal_outputs,
             download_launch_url,
-            *sync_outputs,
+            *workspace_outputs,
+            viewed_job,
         ]
         folder_load_outputs = [
             folder_status,
@@ -1288,14 +1454,16 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
             outputs=[unlocked, *access_view_outputs],
             queue=False,
         ).then(
-            fn=sync_for_session,
+            fn=sync_workspace_for_session,
             inputs=[unlocked],
-            outputs=sync_outputs,
-        )
+            outputs=workspace_outputs,
+        ).then(**refresh_queue)
+        # While jobs are queued or running, the timer redraws the parts that changed.
         timer.tick(
-            fn=sync_for_session,
-            inputs=[unlocked],
-            outputs=sync_outputs,
+            fn=render_queue_for_session,
+            inputs=[unlocked, viewed_job, queue_render_keys],
+            outputs=queue_outputs,
+            show_progress="hidden",
         )
 
         unlock_outputs = [
@@ -1310,10 +1478,10 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
                 inputs=[unlock_password],
                 outputs=unlock_outputs,
             ).then(
-                fn=sync_for_session,
+                fn=sync_workspace_for_session,
                 inputs=[unlocked],
-                outputs=sync_outputs,
-            )
+                outputs=workspace_outputs,
+            ).then(**refresh_queue)
 
         lock_btn.click(
             fn=lock,
@@ -1337,10 +1505,34 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
         )
 
         translate_btn.click(
-            fn=_require_unlocked(run_pipeline),
-            inputs=[unlocked],
-            outputs=sync_outputs,
+            fn=_require_unlocked(queue_selection),
+            inputs=[unlocked, viewed_job],
+            outputs=[viewed_job],
+        ).then(**refresh_queue)
+
+        queue_table.select(
+            fn=_require_unlocked(select_queue_job),
+            inputs=[unlocked, queue_job_ids],
+            outputs=[viewed_job],
+        ).then(**refresh_queue)
+
+        job_download_btn.click(
+            fn=_require_unlocked(download_job),
+            inputs=[unlocked, shown_job],
+            outputs=[download_launch_url],
         )
+
+        job_stop_btn.click(
+            fn=_require_unlocked(stop_job),
+            inputs=[unlocked, shown_job],
+            outputs=[],
+        ).then(**refresh_queue)
+
+        job_remove_btn.click(
+            fn=_require_unlocked(remove_job),
+            inputs=[unlocked, shown_job],
+            outputs=[viewed_job],
+        ).then(**refresh_queue)
 
         upload_zip_btn.click(
             fn=_require_unlocked(_open_upload_modal),
@@ -1386,13 +1578,6 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
             fn=_require_unlocked(download_archive),
             inputs=[unlocked, library_selected],
             outputs=[download_launch_url, *library_outputs, preview_header],
-        )
-
-        download_btn.click(
-            fn=_require_unlocked(get_download_url),
-            inputs=[unlocked],
-            outputs=[download_launch_url],
-            queue=False,
         )
 
         upload_close_btn.click(
@@ -1448,7 +1633,7 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
             inputs=[unlocked],
             outputs=clear_outputs,
             queue=False,
-        )
+        ).then(**refresh_queue)
 
         download_launch_url.change(
             fn=lambda _url: "",
