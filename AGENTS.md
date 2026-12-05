@@ -10,7 +10,7 @@ Manga Translator OCR is an end-to-end pipeline that translates Japanese manga/do
 5. **Rendering** — PIL renders translated English text into the cleaned bubble using comic fonts
 
 ## Entry Points
-- **Gradio Web UI** — `main/app.py` — interactive single-page translation with GCP Cloud Storage integration. The whole UI sits behind a lock screen (see "Lock Screen" below). A "Library" tab lists every converted CBZ in the bucket with a page preview (see "Translated Library" below)
+- **Gradio Web UI** — `main/app.py` — translation with GCP Cloud Storage integration. Folders go into a translation queue that runs one job after another (see "Translation Queue" below). The whole UI sits behind a lock screen (see "Lock Screen" below). A "Library" tab lists every converted CBZ in the bucket with a page preview (see "Translated Library" below)
 - **CLI** — `main/cli.py` — batch translation of files or directories
 
 ## Deployment Targets
@@ -46,6 +46,7 @@ manga-translator-ocr/
 │   └── ui/                      # Gradio UI components
 │       ├── gradio_app.py        # Full Gradio Blocks app, event handlers, global state
 │       ├── pipeline_runner.py   # Generator-based pipeline wrapper for UI progress reporting
+│       ├── translation_queue.py # In-memory FIFO of translation jobs with one worker thread
 │       └── styles.py            # Custom CSS
 ├── manga_testing/               # Test images (gitignored)
 ├── AGENTS.md                    # Agent instructions (this file, the single source of truth)
@@ -72,19 +73,26 @@ Use factory functions to get the right backend based on config:
 `pipeline.py` is the single orchestrator. It uses `RenderTextUnit` dataclass to carry per-region state (source text, translated text, style hint, text color, context region) through the pipeline stages.
 
 ### Gradio Global State
-`GLOBAL_STATE` dict in `gradio_app.py` is the shared mutable state across Gradio event handlers. The translation pipeline runs in a background `threading.Thread`; the UI polls via a `gr.Timer`. Do not block Gradio event handlers with long-running work.
+`GLOBAL_STATE` dict in `gradio_app.py` holds the workspace (loaded folder, picked pages), shared by every session. Translation jobs live in `translation_queue` (see below); the UI polls it via a `gr.Timer` while jobs are queued or running. Do not block Gradio event handlers with long-running work.
+- Gradio 6 quirk: sending `visible=True` to an already visible Column stops its child buttons from hiding again. Only send a container's visibility when it changes (see the `results` key in `render_queue`).
+
+### Translation Queue
+- `translation_queue.py` keeps an in-memory FIFO of jobs (folder + pages). One worker thread runs them one at a time, so the next job starts when the previous one finishes. The queue is lost on restart; raw pages stay in the bucket, so lost jobs are just added again.
+- "Translate" adds the loaded folder's picked pages to the queue. A folder can be in the queue only once at a time, and a queued or running folder cannot be deleted.
+- Stop ends a running job after its current batch and uploads nothing. Clear empties the workspace and drops finished jobs, never queued or running ones.
+- The timer render skips parts that did not change (`queue_render_keys`), so ticks don't redraw the table or log for nothing.
 
 ### Lock Screen
 The web UI opens on a lock screen and stays hidden until `GRADIO_ACTION_PASSWORD` is entered. After that no action asks for the password again.
 - Unlock state is a per-session `gr.State` (`unlocked`), which lives on the server. Every handler that reads or changes data must be wired as `fn=_require_unlocked(handler)` with `unlocked` as its **first** input. Hiding the UI is not protection, because Gradio endpoints can be called directly.
-- Handlers that also fire from programmatic value changes (`.change`, timer syncs) should skip locked sessions quietly instead of raising (see `select_images_for_session`, `sync_for_session`).
+- Handlers that also fire from programmatic value changes (`.change`, timer syncs) should skip locked sessions quietly instead of raising (see `select_images_for_session`, `render_queue_for_session`).
 - The browser remembers a device by storing `{"token": HMAC(password)}` in localStorage via `gr.BrowserState`, never the plaintext password. BrowserState does not save falsy values, so clearing it means writing `{"token": ""}`.
 - `_require_unlocked` copies the handler's signature and annotations (with `is_unlocked` in front), so special arguments such as `evt: gr.SelectData` still reach a guarded handler. Keep handler annotations resolvable from `gradio_app`'s module globals.
 
 ### Translated Library
 - Every run writes `translated-manga/<folder>/Chapter.cbz`. Signed links set `Content-Disposition`, so the browser saves it as `<folder> - translated.cbz` (`archive_download_name`). `list_translated_archives()` lists the folders that have one, using a single listing of the prefix.
 - The preview loads pages through short-lived signed URLs (`translated_page_urls`), so the browser fetches them straight from the bucket instead of through the app.
-- "Downloaded" is a `downloaded-at` custom metadata key on the CBZ. The app sets it whenever it hands out the CBZ's link, from the Library tab or from the post-run download button. A new run replaces the CBZ, which clears the mark. Patching metadata moves the object's `updated` time, so the translated time shown is `time_created`.
+- "Downloaded" is a `downloaded-at` custom metadata key on the CBZ. The app sets it whenever it hands out the CBZ's link, from the Library tab or from a job's download button in the queue. A new run replaces the CBZ, which clears the mark. Patching metadata moves the object's `updated` time, so the translated time shown is `time_created`.
 
 ### Parallelism
 - Multiple pages: `ThreadPoolExecutor` with batch processing (configurable via `MODAL_MAX_PARALLEL_PAGES`)
