@@ -90,7 +90,7 @@ The web UI opens on a lock screen and stays hidden until `GRADIO_ACTION_PASSWORD
 - `_require_unlocked` copies the handler's signature and annotations (with `is_unlocked` in front), so special arguments such as `evt: gr.SelectData` still reach a guarded handler. Keep handler annotations resolvable from `gradio_app`'s module globals.
 
 ### Translated Library
-- Every run writes `translated-manga/<folder>/Chapter.cbz`. Signed links set `Content-Disposition`, so the browser saves it as `<folder> - translated.cbz` (`archive_download_name`). `list_translated_archives()` lists the folders that have one, using a single listing of the prefix.
+- Every run writes `translated-manga/<folder>/Chapter.cbz`. Signed links set `Content-Disposition`, so the browser saves it as `<folder> - translated.zip` (`archive_download_name`). The name ends in `.zip`, not `.cbz`: the object is served as `application/zip`, and browsers append `.zip` to a `.cbz` name. `list_translated_archives()` lists the folders that have one, using a single listing of the prefix.
 - The preview loads pages through short-lived signed URLs (`translated_page_urls`), so the browser fetches them straight from the bucket instead of through the app.
 - "Downloaded" is a `downloaded-at` custom metadata key on the CBZ. The app sets it whenever it hands out the CBZ's link, from the Library tab or from a job's download button in the queue. A new run replaces the CBZ, which clears the mark. Patching metadata moves the object's `updated` time, so the translated time shown is `time_created`.
 
