@@ -91,6 +91,7 @@ The web UI opens on a lock screen and stays hidden until `GRADIO_ACTION_PASSWORD
 
 ### Translated Library
 - Every run writes `translated-manga/<folder>/Chapter.cbz`. Signed links set `Content-Disposition`, so the browser saves it as `<folder> - translated.zip` (`archive_download_name`). The name ends in `.zip`, not `.cbz`: the object is served as `application/zip`, and browsers append `.zip` to a `.cbz` name. `list_translated_archives()` lists the folders that have one, using a single listing of the prefix.
+- The table's last column holds a row's actions. Gradio dataframes can't hold buttons, so `click_library_cell` checks the clicked column: an action cell runs that action, any other cell opens the preview. Action cells are styled as pills in `styles.py` by column position, so keep the CSS `nth-child` in step with `_LIBRARY_COLUMNS`.
 - The preview loads pages through short-lived signed URLs (`translated_page_urls`), so the browser fetches them straight from the bucket instead of through the app.
 - "Downloaded" is a `downloaded-at` custom metadata key on the CBZ. The app sets it whenever it hands out the CBZ's link, from the Library tab or from a job's download button in the queue. A new run replaces the CBZ, which clears the mark. Patching metadata moves the object's `updated` time, so the translated time shown is `time_created`.
 
