@@ -28,6 +28,7 @@ from ..gcp_storage import (
     TranslatedArchive,
     archive_download_url,
     delete_manga_folder,
+    delete_translated_folder,
     folder_exists,
     list_images_in_folder,
     list_translated_archives,
@@ -312,9 +313,13 @@ def _job_header(job: QueueJob) -> str:
 
 
 # ── Translated library ─────────────────────────────────
-_LIBRARY_COLUMNS = ("Chapter", "Pages", "Size", "Translated", "Downloaded", "Download")
-# Clicking a cell in this column downloads the row's CBZ; other cells open the preview.
+_LIBRARY_COLUMNS = (
+    "Chapter", "Pages", "Size", "Translated", "Downloaded", "Download", "Delete"
+)
+# Clicking a cell in these columns downloads the row's CBZ or asks to delete it;
+# other cells open the preview.
 _LIBRARY_DOWNLOAD_COLUMN = _LIBRARY_COLUMNS.index("Download")
+_LIBRARY_DELETE_COLUMN = _LIBRARY_COLUMNS.index("Delete")
 
 
 def _human_size(num_bytes: int) -> str:
@@ -352,6 +357,7 @@ def _library_frame(archives: list[TranslatedArchive]) -> pd.DataFrame:
             _relative_time(archive.translated_at),
             f"✅ {_relative_time(archive.downloaded_at)}" if archive.downloaded_at else "Not yet",
             "📥 Download",
+            "🗑️ Delete",
         ]
         for archive in archives
     ]
@@ -665,13 +671,13 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
                             library_table = gr.Dataframe(
                                 value=_library_frame([]),
                                 headers=list(_LIBRARY_COLUMNS),
-                                datatype=["str", "number", "str", "str", "str", "str"],
+                                datatype=["str", "number", "str", "str", "str", "str", "str"],
                                 interactive=False,
                                 show_label=False,
                                 show_search="search",
                                 wrap=True,
                                 max_height=440,
-                                column_widths=["37%", "8%", "11%", "14%", "15%", "15%"],
+                                column_widths=["30%", "7%", "10%", "13%", "14%", "14%", "12%"],
                                 elem_classes=["mt-library-table", "mt-library-actions"],
                             )
                             library_status = gr.HTML(visible=False, elem_classes=["mt-status"])
@@ -690,6 +696,12 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
                                     scale=0,
                                     min_width=190,
                                     elem_classes=["download-btn"],
+                                )
+                                preview_delete_btn = gr.Button(
+                                    "🗑️ Delete",
+                                    variant="stop",
+                                    scale=0,
+                                    min_width=130,
                                 )
                             preview_gallery = gr.Gallery(
                                 label="Pages",
@@ -765,6 +777,22 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
                         delete_close_btn = gr.Button("Close", variant="secondary")
                         delete_confirm_btn = gr.Button("Delete", variant="stop")
 
+            # Library delete confirmation popup.
+            library_delete_target = gr.State("")
+            with gr.Column(
+                visible=False, elem_classes=["auth-modal-overlay"]
+            ) as library_delete_modal:
+                with gr.Column(elem_classes=["auth-modal-card"]):
+                    library_delete_header = gr.HTML(elem_classes=["mt-bare"])
+                    library_delete_raw = gr.Checkbox(
+                        label="Also delete the raw pages",
+                        value=False,
+                    )
+                    library_delete_error = gr.HTML(visible=False, elem_classes=["mt-status"])
+                    with gr.Row(elem_classes=["mt-modal-actions"]):
+                        library_delete_cancel_btn = gr.Button("Cancel", variant="secondary")
+                        library_delete_confirm_btn = gr.Button("Delete", variant="stop")
+
 
         def _close_upload_modal():
             return (
@@ -797,6 +825,34 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
                 gr.update(value=default_folder),
                 gr.update(visible=False, value=""),
                 gr.update(visible=False, value=""),
+            )
+
+        def _library_delete_modal(folder_name: str = ""):
+            """Open the library delete popup for `folder_name`, or close it when empty."""
+            if not folder_name:
+                return (
+                    gr.update(visible=False),  # library_delete_modal
+                    gr.skip(),  # library_delete_header
+                    gr.skip(),  # library_delete_raw
+                    gr.update(visible=False, value=""),  # library_delete_error
+                    "",  # library_delete_target
+                )
+            name = html.escape(folder_name)
+            return (
+                gr.update(visible=True),
+                _modal_header(
+                    "🗑️",
+                    f"Delete “{name}”?",
+                    "Removes its translated pages and CBZ from translated-manga/. "
+                    "This cannot be undone.",
+                    danger=True,
+                ),
+                gr.update(
+                    value=False,
+                    info=f"Off: raw-manga/{folder_name}/ stays, so it can be translated again.",
+                ),
+                gr.update(visible=False, value=""),
+                folder_name,
             )
 
         def _operation_controls(is_busy: bool):
@@ -1340,12 +1396,17 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
             return download_archive(folder_name, folder_name)
 
         def click_library_cell(archives: list, previewed: str, evt: gr.SelectData):
-            """A click in the Download column downloads that row; any other cell previews it."""
+            """
+            A click in an action column downloads that row or asks to delete it;
+            any other cell previews it. Order matches library_click_outputs.
+            """
             row = evt.row_value or []
             folder_name = str(row[0]) if row else ""
             column = evt.index[1] if isinstance(evt.index, (list, tuple)) else None
+            if column == _LIBRARY_DELETE_COLUMN:
+                return (*[gr.skip()] * 10, *_library_delete_modal(folder_name))
             if column != _LIBRARY_DOWNLOAD_COLUMN:
-                return preview_archive(archives, folder_name)
+                return (*preview_archive(archives, folder_name), *[gr.skip()] * 5)
 
             url, frame, summary, status, archives, header = download_archive(
                 folder_name, previewed
@@ -1361,6 +1422,93 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
                 summary,
                 archives,
                 "",  # preview_scroll_target
+                *[gr.skip()] * 5,  # library delete popup
+            )
+
+        def open_previewed_delete(folder_name: str):
+            if not folder_name:
+                raise gr.Error("Select an archive first.")
+            return _library_delete_modal(folder_name)
+
+        def confirm_library_delete(folder_name: str, delete_raw: bool, previewed: str):
+            """
+            Delete a library entry: its translated output, plus its raw pages if asked.
+
+            Order matches library_delete_outputs.
+            """
+            def view(
+                *,
+                busy: bool = False,
+                error: str = "",
+                close: bool = False,
+                library: tuple = (),
+                preview: tuple = (),
+                workspace: tuple = (),
+            ):
+                if error:
+                    error_update = gr.update(
+                        visible=True,
+                        value=f'<span class="result-error">{error}</span>',
+                    )
+                else:
+                    error_update = gr.update(visible=False, value="")
+                return (
+                    gr.update(visible=False) if close else gr.skip(),  # library_delete_modal
+                    error_update,  # library_delete_error
+                    gr.update(
+                        interactive=not busy,
+                        value="⏳ Deleting..." if busy else "Delete",
+                    ),  # library_delete_confirm_btn
+                    gr.update(interactive=not busy),  # library_delete_cancel_btn
+                    *(library or [gr.skip()] * 4),  # library_outputs
+                    *(preview or [gr.skip()] * 2),  # library_selected, preview_section
+                    *(workspace or [gr.skip()] * 4),  # folder_status, workspace_outputs
+                )
+
+            normalized = (folder_name or "").strip().strip("/")
+            if not normalized:
+                yield view(error="⚠️ No archive picked. Close this and pick one again.")
+                return
+            if translation_queue.is_folder_active(normalized):
+                yield view(
+                    error=(
+                        f'⚠️ "<b>{html.escape(normalized)}</b>" is queued or being '
+                        "translated. Remove or stop its job first."
+                    )
+                )
+                return
+
+            yield view(busy=True)
+            try:
+                if delete_raw:
+                    raw_deleted, translated_deleted = delete_manga_folder(normalized)
+                else:
+                    raw_deleted, translated_deleted = 0, delete_translated_folder(normalized)
+            except Exception as e:
+                logger.error("Error deleting %s from the library: %s", normalized, e)
+                yield view(error=f"❌ Delete failed: {html.escape(str(e))}")
+                return
+
+            workspace: tuple = ()
+            if raw_deleted and GLOBAL_STATE.get("folder_name") == normalized:
+                GLOBAL_STATE["folder_name"] = ""
+                GLOBAL_STATE["loaded_images"] = []
+                GLOBAL_STATE["selected_images"] = []
+                workspace = (gr.update(visible=False, value=""), *sync_workspace())
+            preview: tuple = ()
+            if previewed == normalized:
+                preview = ("", gr.update(visible=False))
+
+            library = load_library()
+            message = f'Deleted "{normalized}": {translated_deleted} translated file(s)'
+            if delete_raw:
+                message += f" and {raw_deleted} raw page(s)"
+            gr.Info(message + ".")
+            yield view(
+                close=True,
+                library=library,
+                preview=preview,
+                workspace=workspace,
             )
 
         def clear_all_ui():
@@ -1423,6 +1571,7 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
                 gr.update(value=""),
                 *_close_upload_modal(),
                 *_close_delete_modal(),
+                *_library_delete_modal(),
             )
 
         # Syncs also run from page load and timer ticks, so a locked session
@@ -1488,6 +1637,13 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
             delete_status,
             delete_error,
         ]
+        library_delete_modal_outputs = [
+            library_delete_modal,
+            library_delete_header,
+            library_delete_raw,
+            library_delete_error,
+            library_delete_target,
+        ]
         access_view_outputs = [
             checking_access,
             lock_screen,
@@ -1546,7 +1702,12 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
         lock_btn.click(
             fn=lock,
             inputs=[],
-            outputs=[*unlock_outputs, *upload_modal_outputs, *delete_modal_outputs],
+            outputs=[
+                *unlock_outputs,
+                *upload_modal_outputs,
+                *delete_modal_outputs,
+                *library_delete_modal_outputs,
+            ],
             queue=False,
         )
 
@@ -1609,6 +1770,18 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
         )
 
         library_outputs = [library_table, library_summary, library_status, library_archives]
+        # Order matches confirm_library_delete's view().
+        library_delete_outputs = [
+            library_delete_modal,
+            library_delete_error,
+            library_delete_confirm_btn,
+            library_delete_cancel_btn,
+            *library_outputs,
+            library_selected,
+            preview_section,
+            folder_status,
+            *workspace_outputs,
+        ]
         for library_trigger in (library_tab.select, library_refresh_btn.click):
             library_trigger(
                 fn=_require_unlocked(load_library),
@@ -1628,6 +1801,7 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
             library_summary,
             library_archives,
             preview_scroll_target,
+            *library_delete_modal_outputs,
         ]
         library_table.select(
             fn=_require_unlocked(click_library_cell),
@@ -1658,6 +1832,28 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
             fn=_require_unlocked(download_previewed_archive),
             inputs=[unlocked, library_selected],
             outputs=[download_launch_url, *library_outputs, preview_header],
+        )
+
+        preview_delete_btn.click(
+            fn=_require_unlocked(open_previewed_delete),
+            inputs=[unlocked, library_selected],
+            outputs=library_delete_modal_outputs,
+            queue=False,
+        )
+
+        library_delete_cancel_btn.click(
+            fn=_library_delete_modal,
+            inputs=[],
+            outputs=library_delete_modal_outputs,
+            queue=False,
+        )
+
+        library_delete_confirm_btn.click(
+            fn=_require_unlocked(confirm_library_delete),
+            inputs=[unlocked, library_delete_target, library_delete_raw, library_selected],
+            outputs=library_delete_outputs,
+            # The Delete button shows the progress.
+            show_progress="hidden",
         )
 
         upload_close_btn.click(
