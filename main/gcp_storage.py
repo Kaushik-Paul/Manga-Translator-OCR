@@ -32,8 +32,11 @@ _TRANSLATED_PREFIX = "translated-manga"
 _IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tiff"}
 # Each translated folder gets one CBZ (CBZ is the popular manga archive format).
 _ARCHIVE_NAME = "Chapter.cbz"
-# The browser saves the CBZ as "<folder> - translated.cbz" (see archive_download_name).
+# The browser saves the CBZ as "<folder> - translated.zip" (see archive_download_name).
 _DOWNLOAD_SUFFIX = " - translated"
+# The CBZ is served as application/zip, so browsers add ".zip" to a ".cbz"
+# name ("x.cbz.zip"). Downloading it as ".zip" gives one clean extension.
+_DOWNLOAD_EXTENSION = ".zip"
 # Custom object metadata key set on the CBZ when the app hands out its link.
 _DOWNLOADED_AT_KEY = "downloaded-at"
 
@@ -307,12 +310,12 @@ def delete_manga_folder(folder_name: str) -> tuple[int, int]:
 def archive_download_name(folder_name: str) -> str:
     """
     File name the browser saves a folder's CBZ under, e.g.
-    `[Group] Title 01` -> `[Group] Title 01 - translated.cbz`.
+    `[Group] Title 01` -> `[Group] Title 01 - translated.zip`.
 
     Only the download name changes: the object stays
     translated-manga/<folder>/Chapter.cbz.
     """
-    return f"{folder_name}{_DOWNLOAD_SUFFIX}{Path(_ARCHIVE_NAME).suffix}"
+    return f"{folder_name}{_DOWNLOAD_SUFFIX}{_DOWNLOAD_EXTENSION}"
 
 
 def _content_disposition(file_name: str) -> str:
