@@ -901,13 +901,41 @@ button:disabled {
     background: var(--color-accent-soft) !important;
 }
 
-/* Action cells in the library table look like small pill buttons. */
+/* Clicked cells get no selection ring or row/column arrows: rows are picked
+   by their action pills (library) or by a plain click (queue). */
+.mt-library-table td.cell-selected {
+    box-shadow: none !important;
+    animation: none !important;
+}
+
+.mt-library-table .selection-button,
+.mt-library-table td .cell-menu-button {
+    display: none !important;
+}
+
+/* Library rows aren't clickable as a whole, only their action pills. */
+.mt-library-actions tbody tr {
+    cursor: default;
+}
+
+.mt-library-actions tbody tr:hover td {
+    background: transparent !important;
+}
+
+/* Action cells (Preview, Download, Delete) look like small pill buttons. */
+.mt-library-actions td:nth-child(6),
+.mt-library-actions td:nth-child(7),
+.mt-library-actions td:nth-child(8) {
+    cursor: pointer;
+}
+
 .mt-library-actions td:nth-child(6) span,
-.mt-library-actions td:nth-child(7) span {
-    --mt-action-color: var(--mt-success);
+.mt-library-actions td:nth-child(7) span,
+.mt-library-actions td:nth-child(8) span {
+    --mt-action-color: var(--mt-indigo);
     display: inline-flex;
     align-items: center;
-    padding: 0.25rem 0.7rem;
+    padding: 0.25rem 0.65rem;
     border-radius: 999px;
     border: 1px solid color-mix(in srgb, var(--mt-action-color) 35%, transparent);
     background: color-mix(in srgb, var(--mt-action-color) 12%, transparent);
@@ -918,11 +946,16 @@ button:disabled {
 }
 
 .mt-library-actions td:nth-child(7) span {
+    --mt-action-color: var(--mt-success);
+}
+
+.mt-library-actions td:nth-child(8) span {
     --mt-action-color: var(--mt-danger);
 }
 
 .mt-library-actions td:nth-child(6):hover span,
-.mt-library-actions td:nth-child(7):hover span {
+.mt-library-actions td:nth-child(7):hover span,
+.mt-library-actions td:nth-child(8):hover span {
     background: color-mix(in srgb, var(--mt-action-color) 24%, transparent);
 }
 
@@ -1214,17 +1247,23 @@ button:focus-visible,
     }
 
     .mt-library-actions td:nth-child(6) span,
-    .mt-library-actions td:nth-child(7) span {
+    .mt-library-actions td:nth-child(7) span,
+    .mt-library-actions td:nth-child(8) span {
         font-size: 0 !important;
         padding: 0.3rem 0.55rem;
     }
 
     .mt-library-actions td:nth-child(6) span::before {
-        content: "📥";
+        content: "👁️";
         font-size: 1rem;
     }
 
     .mt-library-actions td:nth-child(7) span::before {
+        content: "📥";
+        font-size: 1rem;
+    }
+
+    .mt-library-actions td:nth-child(8) span::before {
         content: "🗑️";
         font-size: 1rem;
     }
