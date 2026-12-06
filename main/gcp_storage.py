@@ -291,6 +291,13 @@ def _delete_prefix(folder_name: str, prefix_root: str) -> int:
     return deleted_count
 
 
+def _normalize_folder_name(folder_name: str) -> str:
+    normalized = folder_name.strip().strip("/")
+    if not normalized:
+        raise ValueError("Folder name is required.")
+    return normalized
+
+
 def delete_manga_folder(folder_name: str) -> tuple[int, int]:
     """
     Delete manga folder from both raw-manga/ and translated-manga/ prefixes.
@@ -298,13 +305,20 @@ def delete_manga_folder(folder_name: str) -> tuple[int, int]:
     Returns:
         tuple[int, int]: (raw_deleted_count, translated_deleted_count)
     """
-    normalized = folder_name.strip().strip("/")
-    if not normalized:
-        raise ValueError("Folder name is required.")
-
+    normalized = _normalize_folder_name(folder_name)
     raw_deleted = _delete_prefix(normalized, _RAW_PREFIX)
     translated_deleted = _delete_prefix(normalized, _TRANSLATED_PREFIX)
     return raw_deleted, translated_deleted
+
+
+def delete_translated_folder(folder_name: str) -> int:
+    """
+    Delete a folder's translated pages and CBZ from translated-manga/.
+
+    The raw pages stay, so the folder can be translated again.
+    Returns the number of deleted files.
+    """
+    return _delete_prefix(_normalize_folder_name(folder_name), _TRANSLATED_PREFIX)
 
 
 def archive_download_name(folder_name: str) -> str:
