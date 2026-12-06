@@ -902,7 +902,8 @@ button:disabled {
 }
 
 /* Action cells in the library table look like small pill buttons. */
-.mt-library-actions td:nth-child(6) span {
+.mt-library-actions td:nth-child(6) span,
+.mt-library-actions td:nth-child(7) span {
     --mt-action-color: var(--mt-success);
     display: inline-flex;
     align-items: center;
@@ -916,7 +917,12 @@ button:disabled {
     transition: background 0.15s ease;
 }
 
-.mt-library-actions td:nth-child(6):hover span {
+.mt-library-actions td:nth-child(7) span {
+    --mt-action-color: var(--mt-danger);
+}
+
+.mt-library-actions td:nth-child(6):hover span,
+.mt-library-actions td:nth-child(7):hover span {
     background: color-mix(in srgb, var(--mt-action-color) 24%, transparent);
 }
 
@@ -1199,6 +1205,28 @@ button:focus-visible,
     .mt-library-table th:nth-child(4),
     .mt-library-table td:nth-child(4) {
         display: none !important;
+    }
+
+    /* The library also drops Pages, and its action pills show only their icon. */
+    .mt-library-actions th:nth-child(2),
+    .mt-library-actions td:nth-child(2) {
+        display: none !important;
+    }
+
+    .mt-library-actions td:nth-child(6) span,
+    .mt-library-actions td:nth-child(7) span {
+        font-size: 0 !important;
+        padding: 0.3rem 0.55rem;
+    }
+
+    .mt-library-actions td:nth-child(6) span::before {
+        content: "📥";
+        font-size: 1rem;
+    }
+
+    .mt-library-actions td:nth-child(7) span::before {
+        content: "🗑️";
+        font-size: 1rem;
     }
 
     .mt-preview-bar > button {
