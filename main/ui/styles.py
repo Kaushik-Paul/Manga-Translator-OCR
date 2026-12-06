@@ -923,10 +923,14 @@ button:disabled {
 }
 
 /* Action cells (Preview, Download, Delete) look like small pill buttons. */
+/* Gradio gives the cell text a text cursor, so the pill spans need it too. */
 .mt-library-actions td:nth-child(6),
 .mt-library-actions td:nth-child(7),
-.mt-library-actions td:nth-child(8) {
-    cursor: pointer;
+.mt-library-actions td:nth-child(8),
+.mt-library-actions td:nth-child(6) *,
+.mt-library-actions td:nth-child(7) *,
+.mt-library-actions td:nth-child(8) * {
+    cursor: pointer !important;
 }
 
 .mt-library-actions td:nth-child(6) span,
