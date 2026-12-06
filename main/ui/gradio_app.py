@@ -314,10 +314,11 @@ def _job_header(job: QueueJob) -> str:
 
 # ── Translated library ─────────────────────────────────
 _LIBRARY_COLUMNS = (
-    "Chapter", "Pages", "Size", "Translated", "Downloaded", "Download", "Delete"
+    "Chapter", "Pages", "Size", "Translated", "Downloaded", "Preview", "Download", "Delete"
 )
-# Clicking a cell in these columns downloads the row's CBZ or asks to delete it;
-# other cells open the preview.
+# The last three columns hold each row's actions, drawn as pill buttons.
+# Clicking one runs that action; clicks on other cells do nothing.
+_LIBRARY_PREVIEW_COLUMN = _LIBRARY_COLUMNS.index("Preview")
 _LIBRARY_DOWNLOAD_COLUMN = _LIBRARY_COLUMNS.index("Download")
 _LIBRARY_DELETE_COLUMN = _LIBRARY_COLUMNS.index("Delete")
 
@@ -356,6 +357,7 @@ def _library_frame(archives: list[TranslatedArchive]) -> pd.DataFrame:
             _human_size(archive.archive_size),
             _relative_time(archive.translated_at),
             f"✅ {_relative_time(archive.downloaded_at)}" if archive.downloaded_at else "Not yet",
+            "👁️ Preview",
             "📥 Download",
             "🗑️ Delete",
         ]
@@ -653,7 +655,7 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
                                         "📚",
                                         "Translated library",
                                         "Every converted CBZ in translated-manga/. "
-                                        "Click a row to preview it.",
+                                        "Preview, download or delete one from its row.",
                                     ),
                                     elem_classes=["mt-bare", "mt-library-head"],
                                 )
@@ -671,13 +673,13 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
                             library_table = gr.Dataframe(
                                 value=_library_frame([]),
                                 headers=list(_LIBRARY_COLUMNS),
-                                datatype=["str", "number", "str", "str", "str", "str", "str"],
+                                datatype=["str", "number", "str", "str", "str", "str", "str", "str"],
                                 interactive=False,
                                 show_label=False,
                                 show_search="search",
                                 wrap=True,
                                 max_height=440,
-                                column_widths=["30%", "7%", "10%", "13%", "14%", "14%", "12%"],
+                                column_widths=["27%", "7%", "9%", "11%", "12%", "11%", "12%", "11%"],
                                 elem_classes=["mt-library-table", "mt-library-actions"],
                             )
                             library_status = gr.HTML(visible=False, elem_classes=["mt-status"])
@@ -1397,16 +1399,18 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
 
         def click_library_cell(archives: list, previewed: str, evt: gr.SelectData):
             """
-            A click in an action column downloads that row or asks to delete it;
-            any other cell previews it. Order matches library_click_outputs.
+            A click on a row's Preview, Download or Delete cell runs that action.
+            Clicks on other cells do nothing. Order matches library_click_outputs.
             """
             row = evt.row_value or []
             folder_name = str(row[0]) if row else ""
             column = evt.index[1] if isinstance(evt.index, (list, tuple)) else None
+            if column == _LIBRARY_PREVIEW_COLUMN:
+                return (*preview_archive(archives, folder_name), *[gr.skip()] * 5)
             if column == _LIBRARY_DELETE_COLUMN:
                 return (*[gr.skip()] * 10, *_library_delete_modal(folder_name))
             if column != _LIBRARY_DOWNLOAD_COLUMN:
-                return (*preview_archive(archives, folder_name), *[gr.skip()] * 5)
+                return tuple(gr.skip() for _ in range(15))
 
             url, frame, summary, status, archives, header = download_archive(
                 folder_name, previewed
