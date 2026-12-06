@@ -312,7 +312,9 @@ def _job_header(job: QueueJob) -> str:
 
 
 # ── Translated library ─────────────────────────────────
-_LIBRARY_COLUMNS = ("Chapter", "Pages", "Size", "Translated", "Downloaded")
+_LIBRARY_COLUMNS = ("Chapter", "Pages", "Size", "Translated", "Downloaded", "Download")
+# Clicking a cell in this column downloads the row's CBZ; other cells open the preview.
+_LIBRARY_DOWNLOAD_COLUMN = _LIBRARY_COLUMNS.index("Download")
 
 
 def _human_size(num_bytes: int) -> str:
@@ -349,6 +351,7 @@ def _library_frame(archives: list[TranslatedArchive]) -> pd.DataFrame:
             _human_size(archive.archive_size),
             _relative_time(archive.translated_at),
             f"✅ {_relative_time(archive.downloaded_at)}" if archive.downloaded_at else "Not yet",
+            "📥 Download",
         ]
         for archive in archives
     ]
@@ -662,14 +665,14 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
                             library_table = gr.Dataframe(
                                 value=_library_frame([]),
                                 headers=list(_LIBRARY_COLUMNS),
-                                datatype=["str", "number", "str", "str", "str"],
+                                datatype=["str", "number", "str", "str", "str", "str"],
                                 interactive=False,
                                 show_label=False,
                                 show_search="search",
                                 wrap=True,
                                 max_height=440,
-                                column_widths=["44%", "10%", "13%", "16%", "17%"],
-                                elem_classes=["mt-library-table"],
+                                column_widths=["37%", "8%", "11%", "14%", "15%", "15%"],
+                                elem_classes=["mt-library-table", "mt-library-actions"],
                             )
                             library_status = gr.HTML(visible=False, elem_classes=["mt-status"])
 
@@ -701,6 +704,9 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
 
             # Hidden trigger value. JS listener opens this URL in a new tab.
             download_launch_url = gr.Textbox(value="", visible=False, interactive=False)
+            # Hidden trigger value. Set to a folder name when a row click opened
+            # its preview, so the page scrolls to it (action clicks don't scroll).
+            preview_scroll_target = gr.Textbox(value="", visible=False, interactive=False)
 
             # ZIP upload popup.
             with gr.Column(visible=False, elem_classes=["auth-modal-overlay"]) as upload_modal:
@@ -1263,29 +1269,37 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
                 )
             return _library_frame(archives), _library_summary(archives), status, archives
 
-        def select_archive(archives: list, evt: gr.SelectData):
-            """Show the preview of the clicked row's archive."""
-            row = evt.row_value or []
-            folder_name = str(row[0]) if row else ""
+        def preview_archive(archives: list, folder_name: str):
+            """Show the preview of one archive. Order matches library_click_outputs."""
             archive = next((a for a in archives or [] if a.folder_name == folder_name), None)
             if archive is None:
                 return (
-                    gr.update(),
-                    gr.update(),
-                    gr.update(),
-                    gr.update(),
+                    gr.skip(),
+                    gr.skip(),
+                    gr.skip(),
+                    gr.skip(),
                     _library_error("⚠️ That archive is gone. Refresh the library."),
+                    gr.skip(),
+                    gr.skip(),
+                    gr.skip(),
+                    gr.skip(),
+                    gr.skip(),
                 )
             try:
                 pages = translated_page_urls(folder_name)
             except Exception as e:
                 logger.error("Error loading preview for %s: %s", folder_name, e)
                 return (
-                    gr.update(),
-                    gr.update(),
-                    gr.update(),
-                    gr.update(),
+                    gr.skip(),
+                    gr.skip(),
+                    gr.skip(),
+                    gr.skip(),
                     _library_error(f"❌ Could not load the preview: {e}"),
+                    gr.skip(),
+                    gr.skip(),
+                    gr.skip(),
+                    gr.skip(),
+                    gr.skip(),
                 )
             return (
                 folder_name,
@@ -1293,10 +1307,20 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
                 _preview_header(archive),
                 [(url, name) for name, url in pages],
                 gr.update(visible=False, value=""),
+                gr.skip(),
+                gr.skip(),
+                gr.skip(),
+                gr.skip(),
+                folder_name,  # preview_scroll_target
             )
 
-        def download_archive(folder_name: str):
-            """Open the selected CBZ and refresh the library's downloaded marks."""
+        def download_archive(folder_name: str, previewed: str):
+            """
+            Open a folder's CBZ and refresh the library's downloaded marks.
+
+            Returns the URL, the library outputs and the preview header, which
+            only changes when `folder_name` is the previewed archive.
+            """
             if not folder_name:
                 raise gr.Error("Select an archive first.")
             try:
@@ -1307,10 +1331,37 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
 
             frame, summary, status, archives = load_library()
             archive = next(
-                (a for a in archives if a.folder_name == folder_name), None
-            ) if isinstance(archives, list) else None
-            header = _preview_header(archive) if archive else gr.update()
+                (a for a in archives if a.folder_name == previewed), None
+            ) if previewed == folder_name and isinstance(archives, list) else None
+            header = _preview_header(archive) if archive else gr.skip()
             return url, frame, summary, status, archives, header
+
+        def download_previewed_archive(folder_name: str):
+            return download_archive(folder_name, folder_name)
+
+        def click_library_cell(archives: list, previewed: str, evt: gr.SelectData):
+            """A click in the Download column downloads that row; any other cell previews it."""
+            row = evt.row_value or []
+            folder_name = str(row[0]) if row else ""
+            column = evt.index[1] if isinstance(evt.index, (list, tuple)) else None
+            if column != _LIBRARY_DOWNLOAD_COLUMN:
+                return preview_archive(archives, folder_name)
+
+            url, frame, summary, status, archives, header = download_archive(
+                folder_name, previewed
+            )
+            return (
+                gr.skip(),  # library_selected
+                gr.skip(),  # preview_section
+                header,
+                gr.skip(),  # preview_gallery
+                status,
+                url,
+                frame,
+                summary,
+                archives,
+                "",  # preview_scroll_target
+            )
 
         def clear_all_ui():
             """Empty the workspace and drop finished jobs. Queued and running jobs stay."""
@@ -1565,26 +1616,46 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
                 outputs=library_outputs,
             )
 
+        # Order matches preview_archive's and click_library_cell's return values.
+        library_click_outputs = [
+            library_selected,
+            preview_section,
+            preview_header,
+            preview_gallery,
+            library_status,
+            download_launch_url,
+            library_table,
+            library_summary,
+            library_archives,
+            preview_scroll_target,
+        ]
         library_table.select(
-            fn=_require_unlocked(select_archive),
-            inputs=[unlocked, library_archives],
-            outputs=[
-                library_selected,
-                preview_section,
-                preview_header,
-                preview_gallery,
-                library_status,
-            ],
-        ).then(
-            fn=None,
+            fn=_require_unlocked(click_library_cell),
+            inputs=[unlocked, library_archives, library_selected],
+            outputs=library_click_outputs,
+            # The table is an output only for downloads; a full overlay on
+            # every row click would hide it while the preview loads.
+            show_progress="minimal",
+        )
+
+        preview_scroll_target.change(
+            fn=lambda _folder: "",
+            inputs=[preview_scroll_target],
+            outputs=[preview_scroll_target],
             js="""
-                () => document.querySelector(".mt-preview")
-                    ?.scrollIntoView({ behavior: "smooth", block: "start" })
+                (folder) => {
+                    if (folder) {
+                        document.querySelector(".mt-preview")
+                            ?.scrollIntoView({ behavior: "smooth", block: "start" });
+                    }
+                    return "";
+                }
             """,
+            queue=False,
         )
 
         preview_download_btn.click(
-            fn=_require_unlocked(download_archive),
+            fn=_require_unlocked(download_previewed_archive),
             inputs=[unlocked, library_selected],
             outputs=[download_launch_url, *library_outputs, preview_header],
         )
