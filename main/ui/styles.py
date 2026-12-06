@@ -901,6 +901,25 @@ button:disabled {
     background: var(--color-accent-soft) !important;
 }
 
+/* Action cells in the library table look like small pill buttons. */
+.mt-library-actions td:nth-child(6) span {
+    --mt-action-color: var(--mt-success);
+    display: inline-flex;
+    align-items: center;
+    padding: 0.25rem 0.7rem;
+    border-radius: 999px;
+    border: 1px solid color-mix(in srgb, var(--mt-action-color) 35%, transparent);
+    background: color-mix(in srgb, var(--mt-action-color) 12%, transparent);
+    color: var(--mt-action-color) !important;
+    font-weight: 700 !important;
+    white-space: nowrap;
+    transition: background 0.15s ease;
+}
+
+.mt-library-actions td:nth-child(6):hover span {
+    background: color-mix(in srgb, var(--mt-action-color) 24%, transparent);
+}
+
 .mt-preview-head h3 {
     margin: 0 0 0.45rem 0 !important;
     font-size: 1.1rem !important;
