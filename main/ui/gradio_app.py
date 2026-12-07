@@ -15,6 +15,7 @@ import hmac
 import html
 import inspect
 import logging
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -25,6 +26,7 @@ from gradio.data_classes import FileData, ListFiles
 
 from ..config import settings
 from ..gcp_storage import (
+    FolderExistsError,
     TranslatedArchive,
     archive_download_url,
     delete_manga_folder,
@@ -34,6 +36,7 @@ from ..gcp_storage import (
     search_raw_folders,
     translated_page_urls,
     upload_raw_manga_zip,
+    zip_folder_name,
 )
 from .styles import CUSTOM_CSS, build_theme
 from .translation_queue import (
@@ -55,6 +58,26 @@ GLOBAL_STATE = {
     "loaded_images": [],
     "selected_images": [],
 }
+
+
+# Folders being uploaded right now, across every session, so two uploads of
+# the same ZIP never write into one folder at the same time.
+_UPLOADING_FOLDERS: set[str] = set()
+_UPLOADING_LOCK = threading.Lock()
+
+
+def _claim_upload(folder_name: str) -> bool:
+    """Mark a folder as being uploaded. False if another upload holds it."""
+    with _UPLOADING_LOCK:
+        if folder_name in _UPLOADING_FOLDERS:
+            return False
+        _UPLOADING_FOLDERS.add(folder_name)
+        return True
+
+
+def _release_upload(folder_name: str) -> None:
+    with _UPLOADING_LOCK:
+        _UPLOADING_FOLDERS.discard(folder_name)
 
 
 def _keep_original_filename(component: gr.File) -> gr.File:
@@ -741,6 +764,16 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
             # its preview, so the page scrolls to it (action clicks don't scroll).
             preview_scroll_target = gr.Textbox(value="", visible=False, interactive=False)
 
+            # Popup for dropped ZIPs whose raw-manga/ folder already exists.
+            # `replace_pending` holds {"files": [[temp path, ZIP name]], "queue": bool}.
+            replace_pending = gr.State(None)
+            with gr.Column(visible=False, elem_classes=["auth-modal-overlay"]) as replace_modal:
+                with gr.Column(elem_classes=["auth-modal-card"]):
+                    replace_header = gr.HTML(elem_classes=["mt-bare"])
+                    with gr.Row(elem_classes=["mt-modal-actions"]):
+                        replace_cancel_btn = gr.Button("Keep existing", variant="secondary")
+                        replace_confirm_btn = gr.Button("Replace", variant="stop")
+
             # Library delete confirmation popup.
             library_delete_target = gr.State("")
             with gr.Column(
@@ -1044,15 +1077,43 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
                 raise gr.Error(str(e)) from e
             return ""  # back to following the running job
 
+        def _replace_popup(pending: dict | None = None):
+            """Outputs for replace_outputs: open the popup for `pending`, or close it."""
+            if not pending:
+                return gr.update(visible=False), gr.skip(), None
+            names = [folder for _path, _zip, folder in pending["files"]]
+            if len(names) == 1:
+                title = f"Replace “{html.escape(names[0])}”?"
+                message = (
+                    f"raw-manga/<b>{html.escape(names[0])}</b>/ already exists. Replacing deletes "
+                    "its raw pages and its translated output in the Library, then uploads "
+                    "this ZIP. This cannot be undone."
+                )
+            else:
+                title = f"Replace {len(names)} existing folders?"
+                message = (
+                    "These folders already exist in raw-manga/: "
+                    + ", ".join(f"<b>{html.escape(name)}</b>" for name in names)
+                    + ". Replacing deletes their raw pages and translated output in the "
+                    "Library, then uploads these ZIPs. This cannot be undone."
+                )
+            return (
+                gr.update(visible=True),
+                _modal_header("📦", title, message, danger=True),
+                pending,
+            )
+
         def _upload_view(
             status: str = "",
             error: str = "",
             busy: bool = False,
             reset_files: bool = False,
             workspace: tuple = (),
+            pending: dict | None = None,
         ):
             """
-            Outputs of upload_zips; `workspace` loads a folder into the workspace.
+            Outputs of an upload, in upload_outputs order. `workspace` loads a
+            folder into the workspace, `pending` opens the replace popup.
 
             While `busy`, the dropzone, its checkbox and Clear are locked, so a
             second drop can't start another upload next to the running one.
@@ -1068,33 +1129,60 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
                 gr.update(interactive=not busy),  # upload_queue_checkbox
                 gr.update(interactive=not busy),  # clear_btn
                 *(workspace or (gr.update(),) * 5),  # folder_load_outputs
+                *_replace_popup(pending),  # replace_outputs
             )
 
-        def upload_zips(zip_file_paths: list[str] | None, add_to_queue: bool):
-            """Upload the dropped ZIPs one by one, then queue or load them."""
-            paths = list(zip_file_paths or [])
-            if not paths:
-                return
+        def _upload_batch(files: list[tuple[str, str]], add_to_queue: bool, replace: bool):
+            """
+            Upload ZIPs given as (temp path, ZIP name) one by one, then queue or load them.
 
+            Without `replace`, a ZIP whose folder already exists is held back
+            and the replace popup asks about it at the end.
+            """
             uploaded: list[tuple[str, int]] = []
             queued: list[str] = []
             problems: list[str] = []
-            for index, path in enumerate(paths, start=1):
-                display_name = getattr(path, "orig_name", None) or Path(path).name
+            conflicts: list[list[str]] = []
+            verb = "Replacing" if replace else "Uploading"
+            for index, (path, zip_name) in enumerate(files, start=1):
+                shown_name = html.escape(zip_name)
                 yield _upload_view(
-                    status=f"⏳ Uploading {index}/{len(paths)}: {html.escape(display_name)}…",
+                    status=f"⏳ {verb} {index}/{len(files)}: {shown_name}…",
                     busy=True,
                 )
+                try:
+                    folder_name = zip_folder_name(zip_name)
+                except ValueError as e:
+                    problems.append(f"{shown_name}: {html.escape(str(e))}")
+                    continue
+                if translation_queue.is_folder_active(folder_name):
+                    problems.append(
+                        f"{shown_name}: <b>{html.escape(folder_name)}</b> is queued or being "
+                        "translated. Stop or remove its job before uploading it again."
+                    )
+                    continue
+                if not _claim_upload(folder_name):
+                    problems.append(
+                        f"{shown_name}: <b>{html.escape(folder_name)}</b> is being uploaded "
+                        "right now. Try again when that upload finishes."
+                    )
+                    continue
                 try:
                     folder_name, uploaded_count = upload_raw_manga_zip(
                         zip_path=Path(path),
                         local_dir=settings.output_dir,
-                        original_filename=display_name,
+                        original_filename=zip_name,
+                        replace=replace,
                     )
-                except Exception as e:
-                    logger.error("Error uploading ZIP %s to raw-manga: %s", display_name, e)
-                    problems.append(f"{html.escape(display_name)}: {html.escape(str(e))}")
+                except FolderExistsError:
+                    conflicts.append([path, zip_name, folder_name])
                     continue
+                except Exception as e:
+                    logger.error("Error uploading ZIP %s to raw-manga: %s", zip_name, e)
+                    problems.append(f"{shown_name}: {html.escape(str(e))}")
+                    continue
+                finally:
+                    _release_upload(folder_name)
                 uploaded.append((folder_name, uploaded_count))
                 if not add_to_queue:
                     continue
@@ -1107,8 +1195,13 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
                         f"{html.escape(folder_name)}: uploaded, but not queued: {html.escape(str(e))}"
                     )
 
+            done = "Replaced raw-manga/<b>{name}</b>/ with {count}" if replace else (
+                "Uploaded {count} file(s) to raw-manga/<b>{name}</b>/"
+            )
             lines = [
-                f"✅ Uploaded {count} file(s) to raw-manga/<b>{html.escape(name)}</b>/"
+                "✅ "
+                + done.format(name=html.escape(name), count=count)
+                + (" file(s)" if replace else "")
                 + (" and queued it." if name in queued else ".")
                 for name, count in uploaded
             ]
@@ -1122,9 +1215,32 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
             )
             workspace: tuple = ()
             if uploaded and not add_to_queue:
-                folder_name = uploaded[-1][0]
-                workspace = open_folder(folder_name)
-            yield _upload_view(status=status, error=error, reset_files=True, workspace=workspace)
+                workspace = open_folder(uploaded[-1][0])
+            pending = {"files": conflicts, "queue": add_to_queue} if conflicts else None
+            yield _upload_view(
+                status=status,
+                error=error,
+                reset_files=True,
+                workspace=workspace,
+                pending=pending,
+            )
+
+        def upload_zips(zip_file_paths: list[str] | None, add_to_queue: bool):
+            """Upload the dropped ZIPs; ask before replacing folders that exist."""
+            files = [
+                (str(path), getattr(path, "orig_name", None) or Path(path).name)
+                for path in zip_file_paths or []
+            ]
+            if files:
+                yield from _upload_batch(files, add_to_queue, replace=False)
+
+        def confirm_replace(pending: dict | None):
+            """Replace the folders the popup asked about with their new ZIPs."""
+            if not pending or not pending.get("files"):
+                yield _upload_view()
+                return
+            files = [(path, zip_name) for path, zip_name, _folder in pending["files"]]
+            yield from _upload_batch(files, bool(pending.get("queue")), replace=True)
 
         # ── Library handlers ───────────────────────────
 
@@ -1405,6 +1521,7 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
                 *_access_views(False),
                 gr.update(value=""),
                 *_reset_upload(),
+                *_replace_popup(),
                 *_library_delete_modal(),
             )
 
@@ -1460,6 +1577,7 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
             show_progress="hidden",
         )
         upload_reset_outputs = [upload_zip_file, upload_status, upload_error]
+        replace_outputs = [replace_modal, replace_header, replace_pending]
         library_delete_modal_outputs = [
             library_delete_modal,
             library_delete_header,
@@ -1487,6 +1605,16 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
             folder_matches,
             image_section,
             image_selector,
+        ]
+        # Order matches _upload_view's return value.
+        upload_outputs = [
+            upload_zip_file,
+            upload_status,
+            upload_error,
+            upload_queue_checkbox,
+            clear_btn,
+            *folder_load_outputs,
+            *replace_outputs,
         ]
 
         app.load(
@@ -1530,6 +1658,7 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
             outputs=[
                 *unlock_outputs,
                 *upload_reset_outputs,
+                *replace_outputs,
                 *library_delete_modal_outputs,
             ],
             queue=False,
@@ -1676,15 +1805,21 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
         upload_zip_file.upload(
             fn=_require_unlocked(upload_zips),
             inputs=[unlocked, upload_zip_file, upload_queue_checkbox],
-            outputs=[
-                upload_zip_file,
-                upload_status,
-                upload_error,
-                upload_queue_checkbox,
-                clear_btn,
-                *folder_load_outputs,
-            ],
+            outputs=upload_outputs,
         ).then(**refresh_queue)
+
+        replace_confirm_btn.click(
+            fn=_require_unlocked(confirm_replace),
+            inputs=[unlocked, replace_pending],
+            outputs=upload_outputs,
+        ).then(**refresh_queue)
+
+        replace_cancel_btn.click(
+            fn=_replace_popup,
+            inputs=[],
+            outputs=replace_outputs,
+            queue=False,
+        )
 
         clear_btn.click(
             fn=_require_unlocked(clear_all_ui),
