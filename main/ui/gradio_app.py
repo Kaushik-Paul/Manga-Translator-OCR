@@ -29,9 +29,9 @@ from ..gcp_storage import (
     archive_download_url,
     delete_manga_folder,
     delete_translated_folder,
-    folder_exists,
     list_images_in_folder,
     list_translated_archives,
+    search_raw_folders,
     translated_page_urls,
     upload_raw_manga_zip,
 )
@@ -520,7 +520,7 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
                                     _card_header(
                                         "1",
                                         "Choose a folder",
-                                        "Name of a folder in the raw-manga bucket.",
+                                        "Type any part of a folder name in raw-manga/.",
                                     ),
                                     elem_classes=["mt-bare"],
                                 )
@@ -528,7 +528,7 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
                                     folder_input = gr.Textbox(
                                         label="Folder name",
                                         show_label=False,
-                                        placeholder="e.g. my-manga-chapter-01",
+                                        placeholder="e.g. chapter-01",
                                         scale=4,
                                         min_width=180,
                                         interactive=True,
@@ -542,6 +542,13 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
                                         interactive=True,
                                     )
                                 folder_status = gr.HTML(visible=False, elem_classes=["mt-status"])
+                                folder_matches = gr.Radio(
+                                    label="Matching folders",
+                                    show_label=False,
+                                    choices=[],
+                                    visible=False,
+                                    elem_classes=["mt-folder-matches"],
+                                )
 
                             # ── Step 2: Pages ──────────────────────────────
                             with gr.Column(elem_classes=["mt-card"], visible=False) as image_section:
@@ -899,63 +906,85 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
                 raise gr.Error("That job is no longer in the queue.")
             return job
 
-        def load_folder(folder_name: str):
-            """Validate and load images from a GCS folder."""
-            folder_name = folder_name.strip()
-            if not folder_name:
-                return (
-                    gr.update(visible=True, value='<span class="result-error">⚠️ Please enter a folder name.</span>'),
-                    gr.update(visible=False),
-                    gr.update(choices=[], value=[]),
-                )
+        def _folder_view(
+            status: str = "",
+            error: str = "",
+            folder_name: str | None = None,
+            matches: list[str] | None = None,
+            images: list[str] | None = None,
+        ):
+            """Outputs for folder_load_outputs. `images` shows the page picker."""
+            message = (
+                f'<span class="result-success">{status}</span>' if status
+                else f'<span class="result-error">{error}</span>' if error
+                else ""
+            )
+            if images:
+                choices = ["All", *images]
+                picker = (gr.update(visible=True), gr.update(choices=choices, value=choices))
+            else:
+                picker = (gr.update(visible=False), gr.update(choices=[], value=[]))
+            return (
+                gr.skip() if folder_name is None else gr.update(value=folder_name),  # folder_input
+                gr.update(visible=bool(message), value=message),  # folder_status
+                gr.update(visible=bool(matches), choices=matches or [], value=None),  # folder_matches
+                *picker,  # image_section, image_selector
+            )
 
+        def open_folder(folder_name: str):
+            """Load the pages of one raw-manga folder (exact name) into the workspace."""
+            name = html.escape(folder_name)
             try:
-                if not folder_exists(folder_name):
-                    return (
-                        gr.update(
-                            visible=True,
-                            value=f'<span class="result-error">❌ Folder "<b>{html.escape(folder_name)}</b>" not found in raw-manga/.</span>',
-                        ),
-                        gr.update(visible=False),
-                        gr.update(choices=[], value=[]),
-                    )
-
                 images = list_images_in_folder(folder_name)
-                if not images:
-                    return (
-                        gr.update(
-                            visible=True,
-                            value=f'<span class="result-error">⚠️ Folder "<b>{html.escape(folder_name)}</b>" has no images.</span>',
-                        ),
-                        gr.update(visible=False),
-                        gr.update(choices=[], value=[]),
-                    )
-
-                # Build choices: "All" + numbered image names
-                choices = ["All"] + images
-                
-                GLOBAL_STATE["folder_name"] = folder_name
-                GLOBAL_STATE["loaded_images"] = images
-                GLOBAL_STATE["selected_images"] = choices  # Select all by default
-                
-                return (
-                    gr.update(
-                        visible=True,
-                        value=f'<span class="result-success">✅ Found {len(images)} image(s) in "<b>{html.escape(folder_name)}</b>"</span>',
-                    ),
-                    gr.update(visible=True),
-                    gr.update(choices=choices, value=GLOBAL_STATE["selected_images"]),
-                )
             except Exception as e:
-                logger.error("Error loading folder: %s", e)
-                return (
-                    gr.update(
-                        visible=True,
-                        value=f'<span class="result-error">❌ Error: {e}</span>',
-                    ),
-                    gr.update(visible=False),
-                    gr.update(choices=[], value=[]),
+                logger.error("Error loading folder %s: %s", folder_name, e)
+                return _folder_view(error=f"❌ Error: {html.escape(str(e))}")
+            if not images:
+                return _folder_view(
+                    error=f'⚠️ Folder "<b>{name}</b>" has no images.', folder_name=folder_name
                 )
+            GLOBAL_STATE["folder_name"] = folder_name
+            GLOBAL_STATE["loaded_images"] = images
+            GLOBAL_STATE["selected_images"] = ["All", *images]  # every page by default
+            return _folder_view(
+                status=f'✅ Found {len(images)} image(s) in "<b>{name}</b>"',
+                folder_name=folder_name,
+                images=images,
+            )
+
+        def load_folder(query: str):
+            """
+            Find raw-manga folders whose name contains `query` (ignoring case).
+
+            An exact name or a single match loads straight away. Several matches
+            are listed to pick one.
+            """
+            query = (query or "").strip()
+            if not query:
+                return _folder_view(error="⚠️ Please enter a folder name.")
+            try:
+                matches = search_raw_folders(query)
+            except Exception as e:
+                logger.error("Error searching folders for %r: %s", query, e)
+                return _folder_view(error=f"❌ Error: {html.escape(str(e))}")
+            if not matches:
+                return _folder_view(
+                    error=f'❌ No folder in raw-manga/ contains "<b>{html.escape(query)}</b>".'
+                )
+            if matches[0] == query or len(matches) == 1:
+                return open_folder(matches[0])
+            return _folder_view(
+                status=(
+                    f'🔎 {len(matches)} folders contain "<b>{html.escape(query)}</b>". '
+                    "Pick one."
+                ),
+                matches=matches,
+            )
+
+        def pick_folder_match(folder_name: str | None):
+            if not folder_name:
+                return tuple(gr.skip() for _ in range(5))
+            return open_folder(folder_name)
 
         def on_image_selection_change(selected: list[str]):
             """Handle 'All' toggle logic in the checkbox group."""
@@ -1057,7 +1086,7 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
                 gr.update(value=None) if reset_files else gr.update(),  # upload_zip_file
                 gr.update(visible=bool(status), value=status),  # upload_status
                 gr.update(visible=bool(error), value=error),  # upload_error
-                *(workspace or (gr.update(),) * 4),  # folder_input + folder_load_outputs
+                *(workspace or (gr.update(),) * 5),  # folder_load_outputs
                 *_operation_controls(busy),
             )
 
@@ -1116,7 +1145,7 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
             workspace: tuple = ()
             if uploaded and not add_to_queue:
                 folder_name = uploaded[-1][0]
-                workspace = (gr.update(value=folder_name), *load_folder(folder_name))
+                workspace = open_folder(folder_name)
             yield _upload_view(status=status, error=error, reset_files=True, workspace=workspace)
 
         # ── Library handlers ───────────────────────────
@@ -1348,6 +1377,7 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
 
             return (
                 gr.update(visible=False, value=""),  # folder_status
+                gr.update(visible=False, choices=[], value=None),  # folder_matches
                 *_close_upload_modal(),
                 "",  # download_launch_url
                 *sync_workspace(),
@@ -1472,13 +1502,16 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
         ]
         clear_outputs = [
             folder_status,
+            folder_matches,
             *upload_modal_outputs,
             download_launch_url,
             *workspace_outputs,
             viewed_job,
         ]
         folder_load_outputs = [
+            folder_input,
             folder_status,
+            folder_matches,
             image_section,
             image_selector,
         ]
@@ -1536,6 +1569,12 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
                 inputs=[unlocked, folder_input],
                 outputs=folder_load_outputs,
             )
+
+        folder_matches.input(
+            fn=_require_unlocked(pick_folder_match),
+            inputs=[unlocked, folder_matches],
+            outputs=folder_load_outputs,
+        )
 
         image_selector.change(
             fn=select_images_for_session,
@@ -1679,10 +1718,7 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
             inputs=[unlocked, upload_zip_file, upload_queue_checkbox],
             outputs=[
                 *upload_modal_outputs,
-                folder_input,
-                folder_status,
-                image_section,
-                image_selector,
+                *folder_load_outputs,
                 upload_zip_btn,
                 upload_confirm_btn,
                 clear_btn,
