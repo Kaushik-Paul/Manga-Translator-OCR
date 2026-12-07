@@ -488,6 +488,38 @@ CUSTOM_CSS = """
     font-size: 0.88rem;
 }
 
+/* "or upload ZIPs" between the folder search and the dropzone. */
+.mt-divider {
+    display: flex;
+    align-items: center;
+    gap: 0.75rem;
+    font-size: 0.78rem;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    color: var(--body-text-color-subdued);
+}
+
+.mt-divider::before,
+.mt-divider::after {
+    content: "";
+    flex: 1;
+    border-top: 1px solid var(--border-color-primary);
+}
+
+/* The :not() matches the card rule that flattens blocks, so this one wins. */
+.mt-card .block.mt-dropzone:not(.image-selector .block) {
+    padding: 0.5rem !important;
+    border: 1.5px dashed color-mix(in srgb, var(--body-text-color-subdued) 45%, transparent) !important;
+    border-radius: 14px !important;
+    background: var(--background-fill-secondary) !important;
+    transition: border-color 0.15s ease;
+}
+
+.mt-card .block.mt-dropzone:not(.image-selector .block):hover {
+    border-color: var(--mt-accent) !important;
+}
+
 @keyframes mt-rise {
     from { opacity: 0; transform: translateY(6px); }
     to { opacity: 1; transform: none; }
@@ -609,7 +641,7 @@ button:disabled {
     color: var(--mt-danger) !important;
 }
 
-/* ── Upload / delete modals ────────────────────────── */
+/* ── Popups ─────────────────────────────────────────── */
 .auth-modal-overlay {
     position: fixed !important;
     inset: 0 !important;
@@ -655,18 +687,6 @@ button:disabled {
     padding: 0 !important;
     border: none !important;
     background: transparent !important;
-}
-
-.auth-modal-card > .block.mt-dropzone {
-    padding: 0.5rem !important;
-    border: 1.5px dashed color-mix(in srgb, var(--body-text-color-subdued) 45%, transparent) !important;
-    border-radius: 14px !important;
-    background: var(--background-fill-secondary) !important;
-    transition: border-color 0.15s ease;
-}
-
-.auth-modal-card > .block.mt-dropzone:hover {
-    border-color: var(--mt-accent) !important;
 }
 
 .mt-modal-head {
