@@ -493,13 +493,6 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
                         scale=0,
                         min_width=0,
                     )
-                    delete_folder_btn = gr.Button(
-                        "🗑️ Delete folder",
-                        variant="stop",
-                        size="md",
-                        scale=0,
-                        min_width=0,
-                    )
                     clear_btn = gr.Button(
                         "🧹 Clear",
                         variant="secondary",
@@ -755,30 +748,6 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
                         upload_close_btn = gr.Button("Close", variant="secondary")
                         upload_confirm_btn = gr.Button("Upload", variant="primary")
 
-            # Folder deletion popup.
-            with gr.Column(visible=False, elem_classes=["auth-modal-overlay"]) as delete_modal:
-                with gr.Column(elem_classes=["auth-modal-card"]):
-                    gr.HTML(
-                        _modal_header(
-                            "🗑️",
-                            "Delete a manga folder",
-                            "Removes the folder from both raw-manga/ and "
-                            "translated-manga/. This cannot be undone.",
-                            danger=True,
-                        ),
-                        elem_classes=["mt-bare"],
-                    )
-                    delete_folder_name = gr.Textbox(
-                        label="Folder name",
-                        placeholder="Enter folder name to delete",
-                        interactive=True,
-                    )
-                    delete_status = gr.HTML(visible=False, elem_classes=["mt-status"])
-                    delete_error = gr.HTML(visible=False, elem_classes=["mt-status"])
-                    with gr.Row(elem_classes=["mt-modal-actions"]):
-                        delete_close_btn = gr.Button("Close", variant="secondary")
-                        delete_confirm_btn = gr.Button("Delete", variant="stop")
-
             # Library delete confirmation popup.
             library_delete_target = gr.State("")
             with gr.Column(
@@ -808,23 +777,6 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
             return (
                 gr.update(visible=True),
                 gr.update(value=None),
-                gr.update(visible=False, value=""),
-                gr.update(visible=False, value=""),
-            )
-
-        def _close_delete_modal():
-            return (
-                gr.update(visible=False),
-                gr.update(value=""),
-                gr.update(visible=False, value=""),
-                gr.update(visible=False, value=""),
-            )
-
-        def _open_delete_modal():
-            default_folder = GLOBAL_STATE.get("folder_name", "")
-            return (
-                gr.update(visible=True),
-                gr.update(value=default_folder),
                 gr.update(visible=False, value=""),
                 gr.update(visible=False, value=""),
             )
@@ -860,9 +812,7 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
         def _operation_controls(is_busy: bool):
             return (
                 gr.update(interactive=not is_busy),  # upload_zip_btn
-                gr.update(interactive=not is_busy),  # delete_folder_btn
                 gr.update(interactive=not is_busy),  # upload_confirm_btn
-                gr.update(interactive=not is_busy),  # delete_confirm_btn
                 gr.update(interactive=not is_busy),  # clear_btn
             )
 
@@ -1169,132 +1119,6 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
                 workspace = (gr.update(value=folder_name), *load_folder(folder_name))
             yield _upload_view(status=status, error=error, reset_files=True, workspace=workspace)
 
-        def confirm_delete_folder(folder_name: str):
-            # Disable upload/delete/clear actions while delete is in progress.
-            yield (
-                gr.update(visible=True),
-                gr.update(),
-                gr.update(visible=True, value="⏳ Deleting folder..."),
-                gr.update(visible=False, value=""),
-                gr.update(),
-                gr.update(),
-                gr.update(),
-                gr.update(),
-                *_operation_controls(True),
-            )
-
-            normalized = (folder_name or "").strip().strip("/")
-            if not normalized:
-                yield (
-                    gr.update(visible=True),
-                    gr.update(),
-                    gr.update(visible=False, value=""),
-                    gr.update(
-                        visible=True,
-                        value='<span class="result-error">⚠️ Please enter a folder name.</span>',
-                    ),
-                    gr.update(),
-                    gr.update(),
-                    gr.update(),
-                    gr.update(),
-                    *_operation_controls(False),
-                )
-                return
-
-            if translation_queue.is_folder_active(normalized):
-                yield (
-                    gr.update(visible=True),
-                    gr.update(),
-                    gr.update(visible=False, value=""),
-                    gr.update(
-                        visible=True,
-                        value=(
-                            '<span class="result-error">⚠️ '
-                            f'"<b>{html.escape(normalized)}</b>" is queued or being translated. '
-                            "Remove or stop its job first.</span>"
-                        ),
-                    ),
-                    gr.update(),
-                    gr.update(),
-                    gr.update(),
-                    gr.update(),
-                    *_operation_controls(False),
-                )
-                return
-
-            try:
-                raw_deleted, translated_deleted = delete_manga_folder(normalized)
-                total_deleted = raw_deleted + translated_deleted
-                if total_deleted == 0:
-                    yield (
-                        gr.update(visible=True),
-                        gr.update(value=normalized),
-                        gr.update(visible=False, value=""),
-                        gr.update(
-                            visible=True,
-                            value=(
-                                '<span class="result-error">⚠️ Folder '
-                                f'"<b>{html.escape(normalized)}</b>" was not found in raw-manga/ '
-                                "or translated-manga/.</span>"
-                            ),
-                        ),
-                        gr.update(),
-                        gr.update(),
-                        gr.update(),
-                        gr.update(),
-                        *_operation_controls(False),
-                    )
-                    return
-
-                if GLOBAL_STATE.get("folder_name") == normalized:
-                    GLOBAL_STATE["folder_name"] = ""
-                    GLOBAL_STATE["loaded_images"] = []
-                    GLOBAL_STATE["selected_images"] = []
-                    folder_input_update = gr.update(value="")
-                    folder_status_update = gr.update(visible=False, value="")
-                    image_section_update = gr.update(visible=False)
-                    image_selector_update = gr.update(choices=[], value=[])
-                else:
-                    folder_input_update = gr.update()
-                    folder_status_update = gr.update()
-                    image_section_update = gr.update()
-                    image_selector_update = gr.update()
-
-                yield (
-                    gr.update(visible=True),
-                    gr.update(value=normalized),
-                    gr.update(
-                        visible=True,
-                        value=(
-                            '<span class="result-success">✅ Deleted '
-                            f'{raw_deleted} file(s) from raw-manga/<b>{html.escape(normalized)}</b>/ and '
-                            f'{translated_deleted} file(s) from translated-manga/<b>{html.escape(normalized)}</b>/.</span>'
-                        ),
-                    ),
-                    gr.update(visible=False, value=""),
-                    folder_input_update,
-                    folder_status_update,
-                    image_section_update,
-                    image_selector_update,
-                    *_operation_controls(False),
-                )
-            except Exception as e:
-                logger.error("Error deleting folder from GCS: %s", e)
-                yield (
-                    gr.update(visible=True),
-                    gr.update(value=normalized),
-                    gr.update(visible=False, value=""),
-                    gr.update(
-                        visible=True,
-                        value=f'<span class="result-error">❌ Delete failed: {e}</span>',
-                    ),
-                    gr.update(),
-                    gr.update(),
-                    gr.update(),
-                    gr.update(),
-                    *_operation_controls(False),
-                )
-
         # ── Library handlers ───────────────────────────
 
         def _library_error(message: str):
@@ -1525,7 +1349,6 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
             return (
                 gr.update(visible=False, value=""),  # folder_status
                 *_close_upload_modal(),
-                *_close_delete_modal(),
                 "",  # download_launch_url
                 *sync_workspace(),
                 "",  # viewed_job
@@ -1574,7 +1397,6 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
                 *_access_views(False),
                 gr.update(value=""),
                 *_close_upload_modal(),
-                *_close_delete_modal(),
                 *_library_delete_modal(),
             )
 
@@ -1635,12 +1457,6 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
             upload_status,
             upload_error,
         ]
-        delete_modal_outputs = [
-            delete_modal,
-            delete_folder_name,
-            delete_status,
-            delete_error,
-        ]
         library_delete_modal_outputs = [
             library_delete_modal,
             library_delete_header,
@@ -1657,7 +1473,6 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
         clear_outputs = [
             folder_status,
             *upload_modal_outputs,
-            *delete_modal_outputs,
             download_launch_url,
             *workspace_outputs,
             viewed_job,
@@ -1709,7 +1524,6 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
             outputs=[
                 *unlock_outputs,
                 *upload_modal_outputs,
-                *delete_modal_outputs,
                 *library_delete_modal_outputs,
             ],
             queue=False,
@@ -1763,13 +1577,6 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
             fn=_require_unlocked(_open_upload_modal),
             inputs=[unlocked],
             outputs=upload_modal_outputs,
-            queue=False,
-        )
-
-        delete_folder_btn.click(
-            fn=_require_unlocked(_open_delete_modal),
-            inputs=[unlocked],
-            outputs=delete_modal_outputs,
             queue=False,
         )
 
@@ -1877,36 +1684,10 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
                 image_section,
                 image_selector,
                 upload_zip_btn,
-                delete_folder_btn,
                 upload_confirm_btn,
-                delete_confirm_btn,
                 clear_btn,
             ],
         ).then(**refresh_queue)
-
-        delete_close_btn.click(
-            fn=_close_delete_modal,
-            inputs=[],
-            outputs=delete_modal_outputs,
-            queue=False,
-        )
-
-        delete_confirm_btn.click(
-            fn=_require_unlocked(confirm_delete_folder),
-            inputs=[unlocked, delete_folder_name],
-            outputs=[
-                *delete_modal_outputs,
-                folder_input,
-                folder_status,
-                image_section,
-                image_selector,
-                upload_zip_btn,
-                delete_folder_btn,
-                upload_confirm_btn,
-                delete_confirm_btn,
-                clear_btn,
-            ],
-        )
 
         clear_btn.click(
             fn=_require_unlocked(clear_all_ui),
