@@ -54,6 +54,17 @@ class TranslatedArchive:
     downloaded_at: datetime | None
 
 
+class FolderExistsError(ValueError):
+    """A ZIP upload's raw-manga/ folder already exists."""
+
+    def __init__(self, folder_name: str) -> None:
+        super().__init__(
+            f'Folder "{folder_name}" already exists in raw-manga/. '
+            "Delete it first, then upload again."
+        )
+        self.folder_name = folder_name
+
+
 def _get_credentials() -> service_account.Credentials:
     """Decode GCP_SERVICE_ACCOUNT_BASE64 env var into credentials."""
     b64 = os.getenv("GCP_SERVICE_ACCOUNT_BASE64", "")
@@ -224,9 +235,15 @@ def upload_raw_manga_zip(
     zip_path: Path,
     local_dir: Path,
     original_filename: str | None = None,
+    replace: bool = False,
 ) -> tuple[str, int]:
     """
     Upload ZIP contents to raw-manga/<zip-name>/ in GCS.
+
+    If the folder already exists this raises FolderExistsError, unless
+    `replace` is set: then the folder's raw pages and translated output are
+    deleted first, once the ZIP has been extracted, so a bad ZIP never removes
+    the old folder.
 
     `original_filename` is the name the user uploaded. Gradio strips characters
     such as `[` and `]` from the stored temp file, so the folder name comes from
@@ -246,11 +263,9 @@ def upload_raw_manga_zip(
         raise ValueError("Uploaded file is not a valid ZIP archive.")
 
     folder_name = zip_folder_name(original_filename or zip_path.name)
-    if folder_exists(folder_name):
-        raise ValueError(
-            f'Folder "{folder_name}" already exists in raw-manga/. '
-            "Delete it first, then upload again."
-        )
+    exists = folder_exists(folder_name)
+    if exists and not replace:
+        raise FolderExistsError(folder_name)
 
     # The local temp path never uses the folder name, so any character the
     # user's filename holds is safe here.
@@ -285,6 +300,13 @@ def upload_raw_manga_zip(
         files_to_upload = [p for p in extracted_dir.rglob("*") if p.is_file()]
         if not files_to_upload:
             raise ValueError("ZIP archive does not contain any files.")
+
+        if exists:
+            raw_deleted, translated_deleted = delete_manga_folder(folder_name)
+            logger.info(
+                "Replacing %s: deleted %d raw and %d translated file(s)",
+                folder_name, raw_deleted, translated_deleted,
+            )
 
         for local_file in files_to_upload:
             relative_path = local_file.relative_to(extracted_dir).as_posix()
