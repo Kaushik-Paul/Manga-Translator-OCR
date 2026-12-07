@@ -468,6 +468,26 @@ CUSTOM_CSS = """
     box-shadow: var(--input-shadow-focus) !important;
 }
 
+/* Folders matching the search, one per line. */
+.mt-folder-matches .wrap {
+    display: flex !important;
+    flex-direction: column !important;
+    gap: 0.35rem !important;
+    max-height: 260px;
+    overflow-y: auto;
+    padding: 2px 4px 2px 2px;
+}
+
+.mt-folder-matches label {
+    margin: 0 !important;
+    border-radius: 10px !important;
+}
+
+.mt-folder-matches label span {
+    overflow-wrap: anywhere;
+    font-size: 0.88rem;
+}
+
 @keyframes mt-rise {
     from { opacity: 0; transform: translateY(6px); }
     to { opacity: 1; transform: none; }
