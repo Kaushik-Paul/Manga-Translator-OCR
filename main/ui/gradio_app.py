@@ -486,13 +486,6 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
                     elem_classes=["mt-bare", "mt-toolbar-head"],
                 )
                 with gr.Row(elem_classes=["mt-toolbar-actions"]):
-                    upload_zip_btn = gr.Button(
-                        "📤 Upload ZIP",
-                        variant="secondary",
-                        size="md",
-                        scale=0,
-                        min_width=0,
-                    )
                     clear_btn = gr.Button(
                         "🧹 Clear",
                         variant="secondary",
@@ -520,7 +513,8 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
                                     _card_header(
                                         "1",
                                         "Choose a folder",
-                                        "Type any part of a folder name in raw-manga/.",
+                                        "Type any part of a folder name in raw-manga/, "
+                                        "or drop ZIPs below to upload them.",
                                     ),
                                     elem_classes=["mt-bare"],
                                 )
@@ -549,6 +543,31 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
                                     visible=False,
                                     elem_classes=["mt-folder-matches"],
                                 )
+                                gr.HTML(
+                                    '<div class="mt-divider"><span>or upload ZIPs</span></div>',
+                                    elem_classes=["mt-bare"],
+                                )
+                                upload_zip_file = _keep_original_filename(
+                                    gr.File(
+                                        label="Drop manga ZIPs here",
+                                        file_types=[".zip"],
+                                        file_count="multiple",
+                                        type="filepath",
+                                        height=130,
+                                        elem_classes=["mt-dropzone"],
+                                    )
+                                )
+                                upload_queue_checkbox = gr.Checkbox(
+                                    label="Add to the translation queue after upload",
+                                    info=(
+                                        "Each ZIP's pages go to a raw-manga/ folder named after "
+                                        "the ZIP. Off: they are only uploaded, and the last ZIP "
+                                        "is loaded to pick pages."
+                                    ),
+                                    value=True,
+                                )
+                                upload_status = gr.HTML(visible=False, elem_classes=["mt-status"])
+                                upload_error = gr.HTML(visible=False, elem_classes=["mt-status"])
 
                             # ── Step 2: Pages ──────────────────────────────
                             with gr.Column(elem_classes=["mt-card"], visible=False) as image_section:
@@ -722,39 +741,6 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
             # its preview, so the page scrolls to it (action clicks don't scroll).
             preview_scroll_target = gr.Textbox(value="", visible=False, interactive=False)
 
-            # ZIP upload popup.
-            with gr.Column(visible=False, elem_classes=["auth-modal-overlay"]) as upload_modal:
-                with gr.Column(elem_classes=["auth-modal-card"]):
-                    gr.HTML(
-                        _modal_header(
-                            "📦",
-                            "Upload manga ZIPs",
-                            "Each ZIP's pages go to raw-manga/&lt;zip-name&gt;/. Queued "
-                            "ZIPs are translated one after another, all pages each.",
-                        ),
-                        elem_classes=["mt-bare"],
-                    )
-                    upload_zip_file = _keep_original_filename(
-                        gr.File(
-                            label="ZIP files",
-                            file_types=[".zip"],
-                            file_count="multiple",
-                            type="filepath",
-                            height=180,
-                            elem_classes=["mt-dropzone"],
-                        )
-                    )
-                    upload_queue_checkbox = gr.Checkbox(
-                        label="Add to the translation queue after upload",
-                        info="Off: the pages are only uploaded, and the last ZIP is loaded to pick pages.",
-                        value=True,
-                    )
-                    upload_status = gr.HTML(visible=False, elem_classes=["mt-status"])
-                    upload_error = gr.HTML(visible=False, elem_classes=["mt-status"])
-                    with gr.Row(elem_classes=["mt-modal-actions"]):
-                        upload_close_btn = gr.Button("Close", variant="secondary")
-                        upload_confirm_btn = gr.Button("Upload", variant="primary")
-
             # Library delete confirmation popup.
             library_delete_target = gr.State("")
             with gr.Column(
@@ -772,20 +758,12 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
                         library_delete_confirm_btn = gr.Button("Delete", variant="stop")
 
 
-        def _close_upload_modal():
+        def _reset_upload():
+            """Empty the dropzone and hide the upload messages."""
             return (
-                gr.update(visible=False),
-                gr.update(value=None),
-                gr.update(visible=False, value=""),
-                gr.update(visible=False, value=""),
-            )
-
-        def _open_upload_modal():
-            return (
-                gr.update(visible=True),
-                gr.update(value=None),
-                gr.update(visible=False, value=""),
-                gr.update(visible=False, value=""),
+                gr.update(value=None, interactive=True),  # upload_zip_file
+                gr.update(visible=False, value=""),  # upload_status
+                gr.update(visible=False, value=""),  # upload_error
             )
 
         def _library_delete_modal(folder_name: str = ""):
@@ -814,13 +792,6 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
                 ),
                 gr.update(visible=False, value=""),
                 folder_name,
-            )
-
-        def _operation_controls(is_busy: bool):
-            return (
-                gr.update(interactive=not is_busy),  # upload_zip_btn
-                gr.update(interactive=not is_busy),  # upload_confirm_btn
-                gr.update(interactive=not is_busy),  # clear_btn
             )
 
         def sync_workspace():
@@ -1080,22 +1051,29 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
             reset_files: bool = False,
             workspace: tuple = (),
         ):
-            """Outputs of confirm_zip_upload; `workspace` loads a folder into the workspace."""
+            """
+            Outputs of upload_zips; `workspace` loads a folder into the workspace.
+
+            While `busy`, the dropzone, its checkbox and Clear are locked, so a
+            second drop can't start another upload next to the running one.
+            """
+            if reset_files:
+                files = gr.update(value=None, interactive=True)
+            else:
+                files = gr.update(interactive=not busy)
             return (
-                gr.update(visible=True),  # upload_modal
-                gr.update(value=None) if reset_files else gr.update(),  # upload_zip_file
+                files,  # upload_zip_file
                 gr.update(visible=bool(status), value=status),  # upload_status
                 gr.update(visible=bool(error), value=error),  # upload_error
+                gr.update(interactive=not busy),  # upload_queue_checkbox
+                gr.update(interactive=not busy),  # clear_btn
                 *(workspace or (gr.update(),) * 5),  # folder_load_outputs
-                *_operation_controls(busy),
             )
 
-        def confirm_zip_upload(zip_file_paths: list[str] | None, add_to_queue: bool):
+        def upload_zips(zip_file_paths: list[str] | None, add_to_queue: bool):
+            """Upload the dropped ZIPs one by one, then queue or load them."""
             paths = list(zip_file_paths or [])
             if not paths:
-                yield _upload_view(
-                    error='<span class="result-error">⚠️ Please select at least one .zip file.</span>'
-                )
                 return
 
             uploaded: list[tuple[str, int]] = []
@@ -1378,7 +1356,7 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
             return (
                 gr.update(visible=False, value=""),  # folder_status
                 gr.update(visible=False, choices=[], value=None),  # folder_matches
-                *_close_upload_modal(),
+                *_reset_upload(),
                 "",  # download_launch_url
                 *sync_workspace(),
                 "",  # viewed_job
@@ -1426,7 +1404,7 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
                 _stored_device(),
                 *_access_views(False),
                 gr.update(value=""),
-                *_close_upload_modal(),
+                *_reset_upload(),
                 *_library_delete_modal(),
             )
 
@@ -1481,12 +1459,7 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
             outputs=queue_outputs,
             show_progress="hidden",
         )
-        upload_modal_outputs = [
-            upload_modal,
-            upload_zip_file,
-            upload_status,
-            upload_error,
-        ]
+        upload_reset_outputs = [upload_zip_file, upload_status, upload_error]
         library_delete_modal_outputs = [
             library_delete_modal,
             library_delete_header,
@@ -1503,7 +1476,7 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
         clear_outputs = [
             folder_status,
             folder_matches,
-            *upload_modal_outputs,
+            *upload_reset_outputs,
             download_launch_url,
             *workspace_outputs,
             viewed_job,
@@ -1556,7 +1529,7 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
             inputs=[],
             outputs=[
                 *unlock_outputs,
-                *upload_modal_outputs,
+                *upload_reset_outputs,
                 *library_delete_modal_outputs,
             ],
             queue=False,
@@ -1611,13 +1584,6 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
             inputs=[unlocked, shown_job],
             outputs=[viewed_job],
         ).then(**refresh_queue)
-
-        upload_zip_btn.click(
-            fn=_require_unlocked(_open_upload_modal),
-            inputs=[unlocked],
-            outputs=upload_modal_outputs,
-            queue=False,
-        )
 
         library_outputs = [library_table, library_summary, library_status, library_archives]
         # Order matches confirm_library_delete's view().
@@ -1706,22 +1672,17 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
             show_progress="hidden",
         )
 
-        upload_close_btn.click(
-            fn=_close_upload_modal,
-            inputs=[],
-            outputs=upload_modal_outputs,
-            queue=False,
-        )
-
-        upload_confirm_btn.click(
-            fn=_require_unlocked(confirm_zip_upload),
+        # Dropping ZIPs starts the upload straight away.
+        upload_zip_file.upload(
+            fn=_require_unlocked(upload_zips),
             inputs=[unlocked, upload_zip_file, upload_queue_checkbox],
             outputs=[
-                *upload_modal_outputs,
-                *folder_load_outputs,
-                upload_zip_btn,
-                upload_confirm_btn,
+                upload_zip_file,
+                upload_status,
+                upload_error,
+                upload_queue_checkbox,
                 clear_btn,
+                *folder_load_outputs,
             ],
         ).then(**refresh_queue)
 
