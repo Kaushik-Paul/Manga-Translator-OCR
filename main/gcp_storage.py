@@ -99,6 +99,32 @@ def folder_exists(folder_name: str) -> bool:
     return any(True for _ in blobs)
 
 
+def search_raw_folders(query: str) -> list[str]:
+    """
+    Folders under raw-manga/ whose name contains `query`, ignoring case.
+
+    An exact match comes first, the rest follow in natural order. One
+    delimiter listing of the prefix returns only folder names, not pages.
+    """
+    needle = query.strip().casefold()
+    if not needle:
+        return []
+    client = get_gcs_client()
+    bucket = client.bucket(_get_bucket_name())
+    prefix = f"{_RAW_PREFIX}/"
+
+    blobs = client.list_blobs(bucket, prefix=prefix, delimiter="/")
+    for _ in blobs:  # folder prefixes are only filled in while iterating
+        pass
+    folders = [
+        folder_prefix[len(prefix) :].rstrip("/") for folder_prefix in blobs.prefixes
+    ]
+    matches = [name for name in folders if name and needle in name.casefold()]
+    exact = query.strip()
+    matches.sort(key=lambda name: (name != exact, _natural_key(name)))
+    return matches
+
+
 def list_images_in_folder(folder_name: str) -> list[str]:
     """List image filenames in a raw-manga/<folder_name>/ directory."""
     client = get_gcs_client()
