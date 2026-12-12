@@ -150,6 +150,9 @@ Every page costs Modal compute and LLM tokens, and takes time.
 
 ## Pipeline notes
 - Balloon-aware path: the detector's text blocks and mask go to `layout.group_text_by_bubbles`, which produces one unit per balloon, rendered by `renderer.render_text_in_bubble`. Glyphs outside any balloon go through the older region path in `pipeline.py` / `renderer.py`.
+- Translation: each page goes to the LLM in one call (up to 40 lines), in manga reading order (`_manga_reading_order`), so the model has the whole scene when it picks speakers and pronouns. The first-pass reply opens with a `CAST:` line (who is on the page, their gender and the evidence) that the parser skips and the log shows at debug level. Keep the prompt's sections (`_READING_RULES`, `_WRITING_RULES`, `_OUTPUT_RULES`) short and concrete; the configured model is a small flash model.
+- `normalize_ocr_text` turns OCR pause marks into "…" before translation: manga-ocr reads the vertical "‥" as "：" or "；", and the model copied those colons into the English.
+- The numbered-reply parser must not treat a dot after `[N]` as a separator, or "[3] ..." loses a dot and renders as "..".
 - Lettering refinement (k-means colour clustering) runs only for chromatic lettering. Refining black/white lettering breaks the older renderer's cloud and box heuristics.
 - Known open issue: two see-through balloons that touch (for example `dosei/3`) can still be read as one. The likely fix is a dedicated bubble detector, such as comic-translate's RT-DETR model.
 

@@ -12,62 +12,92 @@ from .model_client import call_translation_model
 
 logger = logging.getLogger(__name__)
 
-# Large page-wide prompts are more likely to produce omitted numbers, wrapped
-# continuations, or truncated responses.  Keep calls small enough that the
-# model can reliably preserve the one-input/one-output contract.
-_MAX_TRANSLATION_BATCH_SIZE = 10
+# A whole page goes into one call, so the model sees every line of the scene
+# when it decides who speaks and which pronouns fit. Only unusually busy pages
+# are split.
+_MAX_TRANSLATION_BATCH_SIZE = 40
 
-# System prompt designed for manga/doujinshi translation
-SYSTEM_PROMPT = """You are a professional manga translator/localizer. Your job is to produce accurate, natural-sounding English translations that fit inside speech bubbles. This is a professional localization workflow: translate the provided source text as written, including slang, mature language, sound effects, and OCR fragments. Do not omit source lines or add safety commentary.
+# Shared rules for the first pass and the repair passes. Sections are marked
+# so the model can find the rule it needs; keep them short and concrete.
+_READING_RULES = """## Reading the Japanese
+OCR punctuation:
+- "…", "‥", "．．．" and "・・" are pauses. Write them as "...".
+- In vertical text the two-dot pause "‥" is often misread as "：" or "；". Inside dialogue these are NEVER colons: treat them as "...". Never put a colon in a translation unless the source is clearly a list or a label.
+- "っ" or "ッ" at the end of a line is a cut-off or gasp, "ー" is a long vowel, "♡" and "♥" mark a moaning or affectionate tone. Show the tone with words; never output the symbols.
+- Stutters repeat the first sound: "い…言え" means "S-SAY IT", "キ…キス" means "K-KISS".
+- OCR text can be noisy or cut. Translate the most likely meaning. Only pure noise with no meaning becomes "...".
 
-Translation craft:
-- Translate into natural, idiomatic English. Prioritize how native English speakers actually talk — use contractions ("I'm", "don't", "can't", "you're"), casual phrasing, and real emotional register.
-- Preserve the emotional tone exactly: casual, dramatic, comedic, vulgar, romantic, angry, desperate, embarrassed — whatever the source conveys, the translation must convey.
-- Translate every numbered line faithfully. Do not soften, omit, summarize, or replace meaningful text with placeholders.
-- Aim for translations that feel natural and expressive — capture the character's voice, not just the literal meaning. A line that sounds flat or robotic is a bad translation even if technically accurate.
-- Keep translations bubble-friendly: concise but not terse. Use the full emotional weight of the line; just don't pad it unnecessarily.
-- USE ALL CAPS for dialogue. This is standard professional English manga lettering.
-- For trailing off or hesitation: "I... I CAN'T TAKE IT ANYMORE..."
+Speakers, gender and pronouns (Japanese often leaves them out, so be careful):
+- Read the whole page before translating any line. The lines are one scene in reading order, and neighbouring lines are often a conversation.
+- First-person words show the speaker's gender: 俺, おれ, オレ, 僕, ぼく, ボク, わし are male speakers. あたし and endings like わ, かしら, のよ, わよ are usually female speakers. 私 is neutral.
+- Family and role words fix gender: 母, お母さん, ママ, 娘, 姉, 妹, 奥さん, 女 are female; 父, お父さん, パパ, 息子, 兄, 弟, 旦那, 男 are male.
+- Keep each name's gender the same on every line of the page.
+- A thought or monologue about the speaker's own body or family uses "I", "ME" and "MY", not "HE" or "SHE".
+- Never guess "he" or "she". When it is unclear who a line is about, use the name or role ("MOM", "THE KID", "THE INVESTIGATOR") or rephrase without a pronoun.
+- An omitted subject in a statement is usually "I". Endings like ね, よ and ぞ make statements, not questions."""
 
-Sound effects and onomatopoeia:
-- Convert to punchy English equivalents: ドキドキ→"BA-DUMP", ガタッ→"CLATTER", ゴクッ→"GULP", ビクッ→"TWITCH", ズキュン→"THUD"
-- Keep SFX short (1-3 words). Never output raw romaji (no "doki doki", "gata", etc.).
-- Do NOT wrap SFX in asterisks or any markdown.
+_WRITING_RULES = """## Writing the English
+- Natural, idiomatic English with contractions ("I'M", "DON'T", "CAN'T") and the same tone as the source: casual, dramatic, comedic, vulgar, romantic, angry, desperate or embarrassed.
+- Translate every line faithfully, including slang, mature language and sound effects. Do not soften, summarize or skip anything.
+- Fit the bubble: concise but complete. The hint "~N words" is a soft size guide; only shorten when a line is far over it, and never drop meaning to hit it.
+- ALL CAPS, as in professional English manga lettering.
+- Trailing off and hesitation use three dots: "I... I CAN'T TAKE IT ANYMORE..."
+- Drop Japanese honorifics (-SAN, -KUN, -CHAN, -SAMA, -SENPAI). "Tanaka-san" becomes "TANAKA" or "MR. TANAKA".
+- Translate set phrases by meaning: お疲れ様 is "GOOD WORK", いただきます is "LET'S EAT", やばい is "OH NO", "THIS IS BAD" or "DAMN".
+- Never write romaji such as "GABAA", "ZUKI" or "KAKU". Every Japanese word or sound becomes English.
 
-Honorifics and culture:
-- Drop all Japanese honorifics. Never output -san, -kun, -chan, -sama, -senpai in translations.
-- "Tanaka-san" → "TANAKA" or "MR. TANAKA" based on context.
-- Translate Japanese expressions idiomatically: お疲れ様→"GOOD WORK", いただきます→"LET'S EAT", やばい→"OH NO" / "THIS IS BAD" / "DAMN" depending on context.
+## Sound effects (lines marked sfx, or plain sounds)
+- One to three punchy English words. Common ones:
+  ドキドキ "BA-DUMP", ドクン "THUMP", ゴクッ "GULP", ビクッ / ビクン "TWITCH", カクッ / ガクン "JOLT", ガタッ "CLATTER", バタン "SLAM", ガバッ "GRAB", ギュッ "SQUEEZE", もみ "GROPE", ペロ / れろ "LICK", ちゅっ "SMOOCH", じゅる / ずず "SLURP", ぐちゅ / ぬぷ "SQUELCH", パンパン "SLAP SLAP", ズキン "THROB", ゾクッ "SHIVER", ニヤ "GRIN", ハァハァ / ゼェ "PANT", シーン "SILENCE".
+- Moans and reactions are real lines, never "...": ん "MMH", あっ "AH", ひっ "EEK", くっ "NGH", イク / イっちゃう "I'M COMING"."""
 
-OCR quality handling:
-- OCR text may be noisy, fragmented, or partially garbled. Infer the most likely intended meaning and translate that.
-- If text is clearly just noise with no discernible meaning, translate to "..." (ellipsis).
-- NEVER translate meaningful dialogue or reaction sounds to "..." — that is a translation failure. Even short reactions like "ん" or "あっ" must be rendered as English equivalents (e.g. "MMM", "AH", "NGH").
-- Respect any inline hints like (style=dialogue, max_words=4, max_chars=18). These are soft space guidelines — prioritize a complete, natural-sounding translation first. Only shorten if the text is significantly over budget. Never cut meaning to hit an exact word count.
+_OUTPUT_RULES = """## Output format
+- Exactly one output line per input line, with the same number: "[N] TRANSLATION". Never merge, split, reorder or skip lines.
+- No notes, headers, reasoning or source text besides the CAST line below.
+- Basic ASCII only: letters, digits, spaces and . , ! ? ' " - ~ ( ). Straight quotes, plain hyphens, three dots for an ellipsis.
+- No markdown, asterisks, emoji, hearts, music notes or other symbols."""
 
-Output format:
-- Output ONLY the translated English text. No notes, explanations, or commentary.
-- No asterisks, markdown, or formatting characters in the output.
-- Do NOT add any preamble, headers, or notes before or after the numbered lines.
-- Use ONLY basic ASCII characters and standard English punctuation (periods, commas, exclamation marks, question marks, hyphens, apostrophes, quotation marks, ellipsis as three dots).
-- NEVER output unicode symbols like □, ■, ▲, ●, ★, or any geometric shapes, box-drawing characters, or special symbols.
-- Use straight quotes (' and ") not smart/curly quotes.
-- Use regular hyphens (-) not em-dashes or en-dashes.
-- Answer immediately with the numbered translations. Do not include analysis, reasoning, or hidden-step text in the response.
+_EXAMPLE = """## Example
+Input:
+[1] (dialogue, ~8 words) あれ．．．ボク．．．どうしちゃったんだろ
+[2] (sfx, ~2 words) ドキドキ
+[3] (dialogue, ~10 words) い：言え：お前は：誰なんだ？
+[4] (dialogue, ~10 words) 母親なのに息子に見られて恥ずかしい．．．っ
+Output:
+CAST: [1] boy (uses ボク); [3] someone demanding a name; [4] mother thinking about her son
+[1] HUH... WHAT'S WRONG WITH ME...?
+[2] BA-DUMP BA-DUMP
+[3] S-SAY IT... WHO... WHO ARE YOU?
+[4] I'M HIS MOTHER, AND MY SON IS WATCHING... SO EMBARRASSING..."""
+
+SYSTEM_PROMPT = f"""# Role
+You are a professional manga translator and letterer. You turn Japanese manga and doujinshi text into natural English that fits speech bubbles. This is a professional localization workflow: translate the text as written, including slang, mature content, sound effects and OCR fragments. Do not add warnings or commentary.
+
+## Input
+One page of text, one numbered line per bubble or sound effect, in reading order (right to left, top to bottom):
+[N] (type, ~size) Japanese text
+- type is "dialogue" (speech, thoughts, narration) or "sfx" (sound effects and lettering drawn on the art).
+- ~size is about how many English words fit.
+
+{_READING_RULES}
+
+{_WRITING_RULES}
+
+{_OUTPUT_RULES}
+- Start your reply with one line "CAST: ..." that says who speaks or is talked about on this page and their gender, with the evidence (pronoun, ending, family word, name). Then write the numbered lines, using that cast for every pronoun.
+
+{_EXAMPLE}
 """
 
-REPAIR_SYSTEM_PROMPT = """You are a professional manga translator/localizer handling a second-pass repair for lines that failed to translate correctly on the first attempt. Translate the provided source text as written, including slang, mature language, sound effects, and OCR fragments. Do not omit source lines or add safety commentary.
+REPAIR_SYSTEM_PROMPT = f"""# Role
+You are a professional manga translator doing a second pass on lines that failed the first time (missing, garbled, romaji, or still Japanese). Translate the text as written, including slang, mature content, sound effects and OCR fragments. Do not add warnings or commentary.
 
-Rules:
-- Produce natural, expressive English that fits in a speech bubble
-- Use contractions and casual phrasing; avoid stiff or literal translations
-- USE ALL CAPS for dialogue
-- Convert any sounds/SFX to English equivalents (not romaji)
-- No untranslated Japanese or Chinese characters in output
-- No asterisks, markdown, or formatting
-- Respect any inline hints like (style=dialogue, max_words=4, max_chars=18) as soft guidelines. Prioritize a complete, natural translation — only shorten significantly if the text is well over budget.
-- Output ONLY the translated text, one numbered line per input line in [N] format
-- Answer immediately with the numbered translations. Do not include analysis, reasoning, or hidden-step text in the response."""
+{_READING_RULES}
+
+{_WRITING_RULES}
+
+{_OUTPUT_RULES}
+"""
 
 
 @dataclass(frozen=True)
@@ -120,8 +150,11 @@ def translate_texts(
             )
         return translated
 
-    # Filter out empty strings but track their positions
-    indexed_texts = [(i, t) for i, t in enumerate(texts) if t.strip()]
+    # Filter out empty strings but track their positions. The model sees the
+    # OCR text with its punctuation normalized (see normalize_ocr_text).
+    indexed_texts = [
+        (i, normalize_ocr_text(t)) for i, t in enumerate(texts) if t.strip()
+    ]
     if not indexed_texts:
         return ["" for _ in texts]
 
@@ -144,12 +177,12 @@ def translate_texts(
         else:
             numbered_lines.append(f"{prefix} {text}")
 
+    count_lines = len(numbered_lines)
     user_message = (
-        f"Translate the following {lang_name} manga text to English. "
-        f"USE ALL CAPS for dialogue (standard manga lettering). "
-        f"Translate each numbered source line as written. "
-        f"Drop all honorifics (-san, -kun, -chan, etc). "
-        f"Return ONLY the translations, one per line, with the same numbering format [N].\n\n"
+        f"Translate this {lang_name} manga page into English. "
+        f"It has {count_lines} line{'s' if count_lines != 1 else ''}, in reading order. "
+        f"Reply with the CAST line, then exactly {count_lines} numbered "
+        f"line{'s' if count_lines != 1 else ''}, [1] to [{count_lines}].\n\n"
         + "\n".join(numbered_lines)
     )
 
@@ -163,6 +196,16 @@ def translate_texts(
                 system_prompt=SYSTEM_PROMPT,
             )
             translated_map = _parse_numbered_response(response_text, len(indexed_texts))
+            cast = next(
+                (
+                    line.strip()
+                    for line in response_text.splitlines()
+                    if _CAST_LINE_RE.match(line.strip())
+                ),
+                None,
+            )
+            if cast:
+                logger.debug("Translation %s", cast[:300])
             break
         except Exception as e:
             logger.warning(
@@ -208,11 +251,12 @@ def translate_texts(
             else:
                 repair_lines.append(f"{prefix} {src_text}")
 
+        repair_count = len(repair_lines)
         repair_message = (
-            f"The following {lang_name} manga lines failed to translate correctly on the first pass "
-            f"(missing, garbled, or still in Japanese). Translate each one to natural English. "
-            f"Translate each numbered source line as written. "
-            f"Return ONLY numbered lines in [N] format.\n\n"
+            f"These {lang_name} manga lines failed to translate on the first pass "
+            f"(missing, garbled, romaji, or still in Japanese). Translate each one "
+            f"into natural English. Reply with exactly {repair_count} numbered "
+            f"line{'s' if repair_count != 1 else ''}, [1] to [{repair_count}].\n\n"
             + "\n".join(repair_lines)
         )
         for attempt in range(max_retries):
@@ -265,9 +309,9 @@ def translate_texts(
             tag = _constraint_tag(constraint)
             tagged_source = f"{tag} {src_text}".strip()
             singleton_message = (
-                f"Translate this {lang_name} manga line to natural English. "
-                f"Return only the translation, with no number or commentary.\n\n"
-                f"{tagged_source}"
+                f"Translate this {lang_name} manga line into natural English. "
+                f"Reply with one line in the form [1] TRANSLATION.\n\n"
+                f"[1] {tagged_source}"
             )
             for attempt in range(max_retries):
                 try:
@@ -302,6 +346,30 @@ def translate_texts(
     return results
 
 
+# Pause marks in OCR text. manga-ocr reads the vertical two-dot pause "‥" as
+# a colon or semicolon, and dot runs come out as fullwidth periods or
+# middle dots. Colons practically never occur in manga dialogue.
+_OCR_COLON_RE = re.compile(r"\s*[：；:;]+\s*")
+_OCR_DOT_RUN_RE = re.compile(r"[．.・･‥…]{2,}|‥")
+_OCR_TRAILING_DOT_RE = re.compile(r"[・･]$")
+_OCR_ELLIPSIS_RUN_RE = re.compile(r"…{2,}")
+
+
+def normalize_ocr_text(text: str) -> str:
+    """Normalize OCR pause marks in Japanese text to a single "…".
+
+    Only text with Japanese in it is touched; anything else passes through.
+    """
+    clean = text.strip()
+    if not _contains_cjk(clean):
+        return clean
+    clean = _OCR_COLON_RE.sub("…", clean)
+    clean = _OCR_DOT_RUN_RE.sub("…", clean)
+    clean = _OCR_TRAILING_DOT_RE.sub("…", clean)
+    clean = _OCR_ELLIPSIS_RUN_RE.sub("…", clean)
+    return clean
+
+
 def _contains_cjk(text: str) -> bool:
     for c in text:
         code = ord(c)
@@ -326,7 +394,7 @@ def _needs_repair_translation(
     if not tgt:
         return True
     # Pure punctuation/symbol sources don't need repair regardless of translation
-    _PUNCT_RE = r"[．。、・\s\.\!\?♡♪～〜＊＾「」『』（）ッ♥]"
+    _PUNCT_RE = r"[．。、・…‥\s\.\!\?♡♪～〜＊＾「」『』（）ッ♥]"
     if len(re.sub(_PUNCT_RE, "", src)) == 0:
         return False
     if tgt == src:
@@ -367,11 +435,10 @@ def _constraint_tag(constraint: TranslationConstraint | None) -> str:
 
     parts: list[str] = []
     if constraint.style in {"sfx", "dialogue"}:
-        parts.append(f"style={constraint.style}")
+        parts.append(constraint.style)
     if constraint.max_words is not None and constraint.max_words > 0:
-        parts.append(f"max_words={int(constraint.max_words)}")
-    if constraint.max_chars is not None and constraint.max_chars > 0:
-        parts.append(f"max_chars={int(constraint.max_chars)}")
+        words = int(constraint.max_words)
+        parts.append(f"~{words} word{'s' if words != 1 else ''}")
     if not parts:
         return ""
 
@@ -379,24 +446,32 @@ def _constraint_tag(constraint: TranslationConstraint | None) -> str:
 
 
 # Common romaji SFX that LLMs sometimes output instead of English equivalents.
+# Matched after repeated letters are collapsed ("IKUUUN" -> "ikun").
 _ROMAJI_SFX_SET = {
-    "biku", "gaku", "bakku", "doki", "gata", "goku", "zuru",
-    "piku", "biku", "gishi", "kachi", "pata", "bata", "gata",
-    "zawa", "hiso", "shiin", "pachi", "bashi", "dosa", "gara",
-    "kuru", "suru", "nuru", "furu", "muku", "gyuu",
-    "giin", "biin", "jiwa", "fuwa", "buro", "giro",
+    "biku", "gaku", "bakku", "baku", "doki", "gata", "goku", "zuru",
+    "piku", "gishi", "kachi", "pata", "bata",
+    "zawa", "hiso", "shin", "pachi", "bashi", "dosa", "gara",
+    "kuru", "suru", "nuru", "furu", "muku", "gyu",
+    "gin", "bin", "jiwa", "fuwa", "buro", "giro",
+    "iku", "ikun", "ikuu", "gaba", "gakun", "doku", "dokun", "zuki", "zukin",
+    "kaku", "kakun", "jiji", "zubu", "zupu", "nyuru", "nyupu", "pyu", "byu",
+    "bikun", "biku", "kyun", "mogu", "momi", "chupa", "jupo", "jupu", "paku",
 }
+
+
+def _collapse_repeats(word: str) -> str:
+    return re.sub(r"(.)\1+", r"\1", word)
 
 
 def _is_romaji_sfx(text: str) -> bool:
     """Return True if text looks like untranslated romaji SFX (1-2 words)."""
-    words = [w.lower().rstrip(".,;:!?") for w in text.split()]
+    words = [w.lower().strip(".,;:!?-~'\"()") for w in text.split()]
     words = [w for w in words if w]
     if not words or len(words) > 2:
         return False
     # Check if all words look like romaji patterns
     for w in words:
-        if w in _ROMAJI_SFX_SET:
+        if w in _ROMAJI_SFX_SET or _collapse_repeats(w) in _ROMAJI_SFX_SET:
             return True
         # Catch doubled romaji: BIKUBIKU, DOKIDOKI, etc.
         if len(w) >= 6 and w[:len(w)//2] == w[len(w)//2:]:
@@ -404,6 +479,9 @@ def _is_romaji_sfx(text: str) -> bool:
             if half in _ROMAJI_SFX_SET or (len(half) >= 3 and half[-1] in "aiueo"):
                 return True
     return False
+
+
+_CAST_LINE_RE = re.compile(r"^\W*cast\W*:", re.IGNORECASE)
 
 
 def _parse_numbered_response(response: str, expected_count: int) -> dict[int, str]:
@@ -418,11 +496,17 @@ def _parse_numbered_response(response: str, expected_count: int) -> dict[int, st
     unnumbered: list[str] = []
     current_idx: int | None = None
     saw_number = False
-    marker = re.compile(r"^\s*(?:\[(\d+)\]|(\d+)[.)])\s*[:.)-]?\s*(.*)$")
+    # "[3] ...", "[3]: TEXT", "3. TEXT" and "3) TEXT". After a bracketed
+    # number only ":" or "-" followed by a space counts as a separator, so an
+    # ellipsis such as "[3] ...I" keeps all three dots.
+    marker = re.compile(
+        r"^\s*(?:\[(\d+)\](?:\s*[:\-](?=\s))?|(\d+)[.):](?=\s))\s*(.*)$"
+    )
 
     for raw_line in response.strip().splitlines():
         line = raw_line.strip()
-        if not line:
+        if not line or _CAST_LINE_RE.match(line):
+            # The first pass opens with a "CAST:" note about the speakers.
             continue
 
         match = marker.match(line)
@@ -479,12 +563,16 @@ _HONORIFIC_RE = re.compile(
 )
 
 
+_TWO_DOT_RE = re.compile(r"(?<!\.)\.\.(?!\.)")
+
+
 def _postprocess_translation(text: str) -> str:
     """Clean up common LLM output quirks after translation.
 
     1. Strip Japanese honorifics the model kept despite the prompt.
     2. Remove markdown asterisks from SFX (e.g. *Thud* → Thud).
-    3. Uppercase very short exclamatory phrases to match pro style.
+    3. Turn two-dot ellipses into three dots.
+    4. Uppercase very short exclamatory phrases to match pro style.
     """
     if not text or not text.strip():
         return text
@@ -500,12 +588,15 @@ def _postprocess_translation(text: str) -> str:
     # Also strip isolated asterisks: "**Thud**" → "Thud"
     result = result.strip("*").strip()
 
-    # 3. Uppercase short exclamations (≤4 words ending with ! or ...)
+    # 3. A two-dot "ellipsis" is a lost dot: "..I" -> "...I".
+    result = _TWO_DOT_RE.sub("...", result)
+
+    # 4. Uppercase short exclamations (≤4 words ending with ! or ...)
     words = result.split()
     if len(words) <= 4 and result.rstrip().endswith(("!", "!!", "!!!")):
         result = result.upper()
 
-    # 4. Convert remaining romaji SFX to ellipsis as last resort
+    # 5. Convert remaining romaji SFX to ellipsis as last resort
     if _is_romaji_sfx(result):
         result = "..."
 
