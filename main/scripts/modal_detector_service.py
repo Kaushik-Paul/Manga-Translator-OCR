@@ -19,6 +19,15 @@ _MODEL_INPUT_SIZE = (1024, 1024)
 _BLOCK_CONF_THRESHOLD = 0.4
 _BLOCK_NMS_THRESHOLD = 0.35
 
+# Speech balloon detector (RT-DETR-v2, Apache-2.0), as used by comic-translate.
+# Its "bubble" class finds balloons that a flood fill cannot, such as
+# see-through balloons drawn over the art.
+_BUBBLE_MODEL_REPO = "ogkalu/comic-text-and-bubble-detector"
+_BUBBLE_MODEL_FILE = "detector-v4-s_int8.onnx"
+_BUBBLE_INPUT_SIZE = 640
+_BUBBLE_LABEL = 0
+_BUBBLE_CONF_THRESHOLD = 0.4
+
 app = modal.App("manga-detector-service")
 
 detector_image = (
@@ -67,6 +76,20 @@ class ComicTextDetectorService:
             providers=["CPUExecutionProvider"],
         )
 
+        self.bubble_session = None
+        try:
+            bubble_path = hf_hub_download(
+                repo_id=_BUBBLE_MODEL_REPO,
+                filename=_BUBBLE_MODEL_FILE,
+            )
+            self.bubble_session = ort.InferenceSession(
+                bubble_path,
+                sess_options=sess_options,
+                providers=["CPUExecutionProvider"],
+            )
+        except Exception as e:  # balloons are optional; text detection is not
+            print(f"Bubble detector failed to load: {e}")
+
     @modal.method()
     def detect_layout(self, image_bytes: bytes, threshold: float = 0.5) -> dict:
         """
@@ -75,7 +98,8 @@ class ComicTextDetectorService:
 
         Returns:
             {"mask": PNG bytes of the binary mask at page size,
-             "blocks": [[x1, y1, x2, y2, score], ...] in page coordinates}
+             "blocks": [[x1, y1, x2, y2, score], ...] in page coordinates,
+             "bubbles": [[x1, y1, x2, y2, score], ...] speech balloon boxes}
         """
         import cv2
         import numpy as np
@@ -142,4 +166,44 @@ class ComicTextDetectorService:
                     if x2 - x1 >= 4 and y2 - y1 >= 4:
                         blocks.append([x1, y1, x2, y2, float(scores[int(idx)])])
 
-        return {"mask": mask_bytes, "blocks": blocks}
+        return {"mask": mask_bytes, "blocks": blocks, "bubbles": self._detect_bubbles(image)}
+
+    def _detect_bubbles(self, image) -> list[list[float]]:
+        """Speech balloon boxes in page coordinates ([] when unavailable)."""
+        import cv2
+        import numpy as np
+
+        if self.bubble_session is None:
+            return []
+        try:
+            orig_h, orig_w = image.shape[:2]
+            size = _BUBBLE_INPUT_SIZE
+            rgb = cv2.cvtColor(
+                cv2.resize(image, (size, size), interpolation=cv2.INTER_AREA),
+                cv2.COLOR_BGR2RGB,
+            )
+            blob = np.transpose(rgb.astype(np.float32) / 255.0, (2, 0, 1))[None]
+            labels, boxes, scores = self.bubble_session.run(
+                None,
+                {
+                    "images": blob,
+                    "orig_target_sizes": np.array([[orig_w, orig_h]], dtype=np.int64),
+                },
+            )[:3]
+            labels = np.asarray(labels).reshape(-1)
+            scores = np.asarray(scores).reshape(-1)
+            boxes = np.asarray(boxes).reshape(-1, 4)
+        except Exception as e:
+            print(f"Bubble detection failed: {e}")
+            return []
+
+        bubbles: list[list[float]] = []
+        for label, box, score in zip(labels, boxes, scores):
+            if int(label) != _BUBBLE_LABEL or float(score) < _BUBBLE_CONF_THRESHOLD:
+                continue
+            x1, y1, x2, y2 = (float(v) for v in box)
+            x1, x2 = max(0.0, x1), min(float(orig_w), x2)
+            y1, y2 = max(0.0, y1), min(float(orig_h), y2)
+            if x2 - x1 >= 8 and y2 - y1 >= 8:
+                bubbles.append([int(x1), int(y1), int(x2), int(y2), float(score)])
+        return bubbles
