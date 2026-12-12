@@ -168,7 +168,7 @@ Every page costs Modal compute and LLM tokens, and takes time.
 - Lettering on the art (no balloon) is drawn only in a box close to its source glyphs (`_is_mask_anchored_art_dialogue_box`): at most 280 px wide, or 5x the source width. A one-line strip of horizontal lettering (a logo or a credit, at least twice as wide as tall) may use a box as wide as the strip plus one line height on each side.
 - `normalize_ocr_text` turns OCR pause marks into "…" before translation: manga-ocr reads the vertical "‥" as "：" or "；", and the model copied those colons into the English.
 - The numbered-reply parser must not treat a dot after `[N]` as a separator, or "[3] ..." loses a dot and renders as "..".
-- Vertical SFX: when every other render of a short SFX fails and its column is at least 2.2x taller than wide, `_render_vertical_sfx` rotates the column, draws the English as horizontal SFX lettering and rotates it back, so it reads top to bottom. Without it, `GRAB!!` cannot fit a 52 px column and the Japanese is restored.
+- Vertical SFX: when every other render of a short SFX fails and its column is at least 2.2x taller than wide, `_render_vertical_sfx` rotates the column, draws the English as horizontal SFX lettering and rotates it back, so it reads top to bottom. Without it, `GRAB!!` cannot fit a 52 px column and the Japanese is restored. One word repeated ("THROB THROB THROB") keeps only as many repeats as fit one line at half the column's width (`fit_repeated_sfx_to_line`), instead of wrapping onto small lines.
 - Lettering refinement (k-means colour clustering) runs only for chromatic lettering. Refining black/white lettering breaks the older renderer's cloud and box heuristics.
 
 # Tech Stack
