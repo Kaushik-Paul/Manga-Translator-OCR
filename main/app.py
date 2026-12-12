@@ -42,6 +42,7 @@ def launch() -> None:
     logger.info("🎌 Launching Manga Translator OCR - Gradio UI")
 
     from main.ui.gradio_app import create_app
+    from main.ui.scripts import CUSTOM_HEAD
 
     app, theme, css = create_app()
     app.launch(
@@ -49,6 +50,7 @@ def launch() -> None:
         server_port=7860,
         theme=theme,
         css=css,
+        head=CUSTOM_HEAD,
         ssr_mode=False,
     )
 
