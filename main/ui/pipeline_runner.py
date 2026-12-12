@@ -25,7 +25,7 @@ from ..gcp_storage import (
     generate_download_url,
     upload_translated_images,
 )
-from ..pipeline import translate_page
+from ..pipeline import PreparedPage, build_page_glossary, finish_page, prepare_page
 
 logger = logging.getLogger(__name__)
 
@@ -112,69 +112,71 @@ def run_translation_pipeline(
         if on_progress is not None:
             on_progress(result.succeeded + len(result.failed_images))
 
-    def _translate_one(idx_path: tuple[int, Path]) -> tuple[int, Path, Path | None, Exception | None]:
-        i, local_path = idx_path
+    def _fail(image_name: str, error: Exception) -> str:
+        result.failed_images.append(image_name)
+        tb = "".join(traceback.format_exception(error))
+        logger.error("Failed to translate %s: %s\n%s", image_name, error, tb)
+        _report_progress()
+        return f"❌ {image_name} FAILED: {error}"
+
+    def _prepare_one(local_path: Path) -> tuple[Path, PreparedPage | None, Exception | None]:
         try:
-            out = translate_page(local_path, config=translate_cfg)
-            return i, local_path, out, None
+            return local_path, prepare_page(local_path, config=translate_cfg), None
         except Exception as e:
-            return i, local_path, None, e
+            return local_path, None, e
 
-    # Batch parallel processing (same as CLI)
-    if total > 1:
-        max_workers = min(cfg.modal_max_parallel_pages, total)
-        tasks = list(enumerate(local_paths, start=1))
-        total_batches = (total + max_workers - 1) // max_workers
+    def _finish_one(
+        task: tuple[PreparedPage, str | None],
+    ) -> tuple[Path, Path | None, Exception | None]:
+        prepared, notes = task
+        try:
+            return prepared.image_path, finish_page(prepared, config=translate_cfg, glossary=notes), None
+        except Exception as e:
+            return prepared.image_path, None, e
 
+    max_workers = max(1, min(cfg.modal_max_parallel_pages, total))
+    if max_workers > 1:
         yield f"⚡ Using batched parallel processing ({max_workers} workers per batch)\n"
 
-        for batch_idx, start in enumerate(range(0, total, max_workers), start=1):
-            if _stop_requested():
-                break
-            batch_tasks = tasks[start : start + max_workers]
-            batch_names = [p.name for _, p in batch_tasks]
-            yield f"📦 Batch {batch_idx}/{total_batches}: {', '.join(batch_names)}"
+    # Phase 1: detection and OCR of every page.
+    prepared_pages: list[PreparedPage] = []
+    for start in range(0, len(local_paths), max_workers):
+        if _stop_requested():
+            break
+        batch = local_paths[start : start + max_workers]
+        with ThreadPoolExecutor(max_workers=len(batch)) as pool:
+            batch_results = list(pool.map(_prepare_one, batch))
+        for local_path, prepared, error in batch_results:
+            if prepared is not None:
+                prepared_pages.append(prepared)
+            elif error is not None:
+                yield _fail(local_path.name, error)
+        yield f"📖 Read {min(start + len(batch), len(local_paths))}/{len(local_paths)} page(s)"
 
-            with ThreadPoolExecutor(max_workers=len(batch_tasks)) as pool:
-                batch_results = list(pool.map(_translate_one, batch_tasks))
+    # One model call for character notes, so every page agrees on who is who.
+    glossary: str | None = None
+    if prepared_pages and not _stop_requested():
+        if len(prepared_pages) > 1:
+            yield "🧾 Writing character notes for the chapter..."
+        glossary = build_page_glossary(prepared_pages, translate_cfg)
 
-            for i, local_path, out, error in batch_results:
-                image_name = local_path.name
-                if out is not None:
-                    translated_paths.append(out)
-                    result.succeeded += 1
-                    yield (
-                        f"✅ [{i}/{total}] {image_name} translated "
-                        f"({result.succeeded}/{total} done)"
-                    )
-                elif error is not None:
-                    result.failed_images.append(image_name)
-                    tb = traceback.format_exc()
-                    logger.error("Failed to translate %s: %s\n%s", image_name, error, tb)
-                    yield f"❌ [{i}/{total}] {image_name} FAILED: {error}"
-                _report_progress()
-    else:
-        # Sequential processing
-        for i, local_path in enumerate(local_paths, start=1):
-            if _stop_requested():
-                break
-            image_name = local_path.name
-            yield f"🔄 [{i}/{total}] Translating {image_name}..."
-
-            try:
-                out = translate_page(local_path, config=translate_cfg)
+    # Phase 2: translation and rendering.
+    while prepared_pages and not _stop_requested():
+        # Finished pages leave the list, so their images can be freed.
+        batch, prepared_pages = prepared_pages[:max_workers], prepared_pages[max_workers:]
+        with ThreadPoolExecutor(max_workers=len(batch)) as pool:
+            batch_results = list(pool.map(_finish_one, [(page, glossary) for page in batch]))
+        for local_path, out, error in batch_results:
+            if out is not None:
                 translated_paths.append(out)
                 result.succeeded += 1
+                _report_progress()
                 yield (
-                    f"✅ [{i}/{total}] {image_name} translated "
+                    f"✅ {local_path.name} translated "
                     f"({result.succeeded}/{total} done)"
                 )
-            except Exception as e:
-                result.failed_images.append(image_name)
-                tb = traceback.format_exc()
-                logger.error("Failed to translate %s: %s\n%s", image_name, e, tb)
-                yield f"❌ [{i}/{total}] {image_name} FAILED: {e}"
-            _report_progress()
+            elif error is not None:
+                yield _fail(local_path.name, error)
 
     if result.stopped:
         yield "⏹ Stopped. Nothing was uploaded."
