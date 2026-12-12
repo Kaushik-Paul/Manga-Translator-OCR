@@ -20,7 +20,7 @@ from PIL import Image as PILImage
 from .config import Settings, settings
 from .detector import TextRegion, detect_text_layout, extract_regions_from_mask
 from .layout import BubbleMask, TextGroup, group_text_by_bubbles
-from .ocr import get_ocr_engine
+from .ocr import OCRReading, get_ocr_engine
 from .renderer import (
     bubble_min_font_size,
     build_inpaint_mask,
@@ -57,6 +57,8 @@ class RenderTextUnit:
     # Glyph strokes of refined balloon-less lettering (region-local), used to
     # read the lettering colour instead of the erase mask's outline halo.
     glyph_mask: np.ndarray | None = None
+    # Mean token probability of the OCR reading (None when unknown).
+    ocr_confidence: float | None = None
 
 
 @dataclass
@@ -69,6 +71,8 @@ class PreparedPage:
     inpaint_region_indices: set[int]
     detected_units: int = 0
     empty_ocr_units: int = 0
+    # Lettering left untouched because its OCR reading was unsure.
+    unsure_ocr_units: int = 0
 
     def source_texts_in_reading_order(self) -> list[str]:
         return [self.units[i].source_text for i in _manga_reading_order(self.units)]
@@ -183,17 +187,19 @@ def prepare_page(
             all_ocr_tasks.append((region_idx, sub_idx, ocr_region))
 
     # Run OCR on Modal with up to 3 parallel calls
-    def _ocr_one(task: tuple[int, int, TextRegion]) -> tuple[int, int, TextRegion, str]:
+    def _ocr_one(
+        task: tuple[int, int, TextRegion],
+    ) -> tuple[int, int, TextRegion, str, float | None]:
         region_idx, sub_idx, ocr_region = task
-        text = ocr_engine.extract_text(ocr_region.cropped, ocr_region.mask).strip()
+        reading = ocr_engine.extract_reading(ocr_region.cropped, ocr_region.mask)
         refined = lettering.get(region_idx)
         if refined is not None:
             views = _lettering_ocr_views(ocr_region.cropped, refined.glyph_lab)
-            candidates = [
-                ocr_engine.extract_text(view, ocr_region.mask).strip() for view in views
+            readings = [
+                ocr_engine.extract_reading(view, ocr_region.mask) for view in views
             ]
-            text = _vote_lettering_ocr(candidates + [text])
-        return region_idx, sub_idx, ocr_region, text
+            reading = _vote_lettering_reading(readings + [reading])
+        return region_idx, sub_idx, ocr_region, reading.text.strip(), reading.confidence
 
     if len(all_ocr_tasks) > 1:
         from concurrent.futures import ThreadPoolExecutor
@@ -210,9 +216,23 @@ def prepare_page(
         ocr_results = [_ocr_one(t) for t in all_ocr_tasks]
 
     empty_ocr_units = 0
-    for region_idx, sub_idx, ocr_region, text in ocr_results:
+    unsure_ocr_units = 0
+    for region_idx, sub_idx, ocr_region, text, confidence in ocr_results:
         if not text:
             empty_ocr_units += 1
+            continue
+        in_balloon = region_idx < len(group_regions) and groups[region_idx].bubble is not None
+        if not in_balloon and _is_unsure_lettering_reading(text, confidence):
+            # Stylised SFX and logos come out as plausible but wrong kana.
+            # Leaving the original lettering is better than a wrong word.
+            unsure_ocr_units += 1
+            logger.debug(
+                "  Region %d.%d left alone, unsure OCR (conf=%.2f): '%s'",
+                region_idx + 1,
+                sub_idx,
+                confidence,
+                text[:40],
+            )
             continue
 
         parent_region = regions[region_idx]
@@ -262,6 +282,7 @@ def prepare_page(
                     bubble=group.bubble,
                     page_height=image.shape[0],
                     glyph_mask=glyph_mask,
+                    ocr_confidence=confidence,
                 )
             )
         else:
@@ -283,14 +304,17 @@ def prepare_page(
                     style_hint=style_hint,
                     parent_region_index=region_idx,
                     glyph_mask=glyph_mask,
+                    ocr_confidence=confidence,
                 )
             )
         inpaint_region_indices.add(region_idx)
         logger.debug(
-            "  Region %d.%d [%s]: '%s'",
+            "  Region %d.%d [%s%s, conf=%s]: '%s'",
             region_idx + 1,
             sub_idx,
             style_hint,
+            "" if units[-1].bubble is None else ", balloon",
+            "?" if confidence is None else f"{confidence:.2f}",
             text[:80],
         )
 
@@ -318,6 +342,7 @@ def prepare_page(
         inpaint_region_indices=inpaint_region_indices,
         detected_units=len(all_ocr_tasks),
         empty_ocr_units=empty_ocr_units,
+        unsure_ocr_units=unsure_ocr_units,
     )
 
 
@@ -583,11 +608,12 @@ def finish_page(
 
     logger.info(
         "Page coverage: detected=%d, OCR=%d, rendered=%d, "
-        "OCR-empty=%d, render-failed=%d, filtered=%d.",
+        "OCR-empty=%d, OCR-unsure=%d, render-failed=%d, filtered=%d.",
         prepared.detected_units,
         len(units),
         rendered_units,
         prepared.empty_ocr_units,
+        prepared.unsure_ocr_units,
         failed_render_units,
         skipped_units,
     )
@@ -3870,6 +3896,35 @@ def _lettering_ocr_views(crop: np.ndarray, glyph_lab: np.ndarray) -> list[np.nda
 
 
 _OCR_PUNCT_RE = re.compile(r"[\s…．.。、・,:;!?！？♡♥❤～〜ー\-]+")
+
+
+# Mean token probability below which manga-ocr's reading of lettering outside
+# balloons is treated as a guess. Measured on almarosso/26+37, takemama/3 and
+# dotei2/20: misread SFX and logos scored 0.12-0.58, correct reads 0.67+.
+_MIN_LETTERING_OCR_CONFIDENCE = 0.6
+# Longer readings are real lines (narration, captions), where a few hard
+# kanji can pull the mean down without the line being wrong.
+_MAX_UNSURE_LETTERING_CHARS = 16
+
+
+def _is_unsure_lettering_reading(text: str, confidence: float | None) -> bool:
+    """True when an OCR reading of balloon-less lettering is likely a guess."""
+    if confidence is None or confidence >= _MIN_LETTERING_OCR_CONFIDENCE:
+        return False
+    return len(_OCR_PUNCT_RE.sub("", text)) <= _MAX_UNSURE_LETTERING_CHARS
+
+
+def _vote_lettering_reading(readings: list[OCRReading]) -> OCRReading:
+    """_vote_lettering_ocr over OCR readings, keeping the confidence.
+
+    When several views give the chosen text, the best confidence counts.
+    """
+    texts = [r.text.strip() for r in readings]
+    chosen = _vote_lettering_ocr(texts)
+    confidences = [
+        r.confidence for r, t in zip(readings, texts) if t == chosen and r.confidence is not None
+    ]
+    return OCRReading(chosen, max(confidences) if confidences else None)
 
 
 def _vote_lettering_ocr(candidates: list[str]) -> str:
