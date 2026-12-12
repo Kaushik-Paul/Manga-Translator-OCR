@@ -3,7 +3,7 @@
 Manga Translator OCR is an end-to-end pipeline that translates Japanese manga/doujinshi pages into English. It detects speech bubbles, extracts Japanese text via OCR, translates it using an LLM, inpaints the original text, and renders the English translation back onto the page.
 
 ## Core Pipeline (in order)
-1. **Detection** — `comic-text-detector` ONNX model (on Modal) finds text regions and produces a pixel-level mask
+1. **Detection** — `comic-text-detector` ONNX model (on Modal) finds text regions and produces a pixel-level mask; in the same Modal call an RT-DETR-v2 bubble detector (`ogkalu/comic-text-and-bubble-detector`, as in comic-translate) returns speech balloon boxes
 2. **OCR** — `manga-ocr` (on Modal) extracts Japanese text from each region (supports vertical text, furigana, varied fonts)
 3. **Translation** — Batch call to an OpenAI-compatible LLM endpoint; includes a repair pass for broken outputs
 4. **Inpainting** — OpenCV Telea algorithm erases original Japanese text using the ML mask
@@ -158,6 +158,7 @@ Every page costs Modal compute and LLM tokens, and takes time.
 
 ## Pipeline notes
 - Balloon-aware path: the detector's text blocks and mask go to `layout.group_text_by_bubbles`, which produces one unit per balloon, rendered by `renderer.render_text_in_bubble`. Glyphs outside any balloon go through the older region path in `pipeline.py` / `renderer.py`.
+- Balloons are found by flood-filling the paper around the glyphs. The bubble detector's boxes (`DetectionResult.bubbles`) back it up in `_apply_bubble_boxes`: glyphs with no valid fill inside a detected balloon get the box's inset ellipse as their balloon (see-through balloons over the art), and a fill whose glyphs sit in two detected balloons is split per balloon (touching balloons). Boxes over 25% of the page are ignored. If the bubble model fails, `bubbles` is empty and layout works as before.
 - Translation: each page goes to the LLM in one call (up to 40 lines), in manga reading order (`_manga_reading_order`), so the model has the whole scene when it picks speakers and pronouns. The first-pass reply opens with a `CAST:` line (who is on the page, their gender and the evidence) that the parser skips and the log shows at debug level. Keep the prompt's sections (`_READING_RULES`, `_WRITING_RULES`, `_OUTPUT_RULES`) short and concrete; the configured model is a small flash model.
 - Chapter notes: a run of several pages is two phases. `prepare_page` (detection + OCR) runs for every page first, then `build_page_glossary` makes one LLM call over all pages' OCR text for character notes (names, gender, first-person words, how each one's lines sound), then `finish_page` translates and renders every page with those notes in its prompt. Both the CLI (`translate_images`) and the UI runner work this way, so pages translated in parallel agree on who is who. A single page, or a failed notes call, translates without notes. `translate_page` still does one page end to end.
 - OCR confidence: the Modal OCR service's `ocr_scored` method returns the text plus the mean and lowest token probability of manga-ocr's decoder (`OCRReading`). Lettering outside balloons whose reading is short and below `_MIN_LETTERING_OCR_CONFIDENCE` (0.6) is left untouched, neither erased nor translated: stylised SFX and logos come out as plausible but wrong kana (0.12-0.58 on the test pages, correct reads 0.67+), and a wrong word is worse than the original. These count as `OCR-unsure` in the coverage line; the debug log shows `conf=` per region. Changing `modal_ocr_service.py` needs a Modal redeploy (see Common Commands).
@@ -166,7 +167,6 @@ Every page costs Modal compute and LLM tokens, and takes time.
 - The numbered-reply parser must not treat a dot after `[N]` as a separator, or "[3] ..." loses a dot and renders as "..".
 - Vertical SFX: when every other render of a short SFX fails and its column is at least 2.2x taller than wide, `_render_vertical_sfx` rotates the column, draws the English as horizontal SFX lettering and rotates it back, so it reads top to bottom. Without it, `GRAB!!` cannot fit a 52 px column and the Japanese is restored.
 - Lettering refinement (k-means colour clustering) runs only for chromatic lettering. Refining black/white lettering breaks the older renderer's cloud and box heuristics.
-- Known open issue: two see-through balloons that touch (for example `dosei/3`) can still be read as one. The likely fix is a dedicated bubble detector, such as comic-translate's RT-DETR model.
 
 # Tech Stack
 

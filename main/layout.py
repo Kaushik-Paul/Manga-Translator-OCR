@@ -402,8 +402,13 @@ def group_text_by_bubbles(
     image: NDArray,
     text_mask: NDArray,
     blocks: list[DetectedBlock],
+    bubbles: list[DetectedBlock] | None = None,
 ) -> tuple[list[TextGroup], NDArray]:
     """Group text-mask glyphs into balloon/block units.
+
+    `bubbles` are balloon boxes from the bubble detector. They stand in for
+    the flood fill where it fails (see-through balloons over the art) and
+    split a fill that spans two detected balloons (touching balloons).
 
     Returns:
         (groups, residual_mask): groups in manga reading order, and a uint8
@@ -474,6 +479,11 @@ def group_text_by_bubbles(
         for cid, fidx in mapping.items():
             comp_fill[cid] = offset + fidx
 
+    # --- 2b. detected balloon boxes: fallback fills and splits ---
+    box_fills, split_fills = _apply_bubble_boxes(
+        bubbles or [], all_fills, comp_fill, comp_block, stats, (page_h, page_w)
+    )
+
     # --- 3. build units: split blocks across balloons, merge blocks sharing one ---
     uf = _UnionFind(len(all_fills))
     for i in range(len(all_fills)):
@@ -482,6 +492,16 @@ def group_text_by_bubbles(
         for j in range(i + 1, len(all_fills)):
             if all_fills[j].valid and _fills_overlap(all_fills[i], all_fills[j]):
                 uf.union(i, j)
+    # A flood fill that lies inside a detected balloon is part of it (but not
+    # one that was split across balloons: it spans more than this one).
+    for box_idx in box_fills:
+        for j in range(len(all_fills)):
+            if j in box_fills or j in split_fills:
+                continue
+            if all_fills[j].valid and (
+                _share_inside_box(all_fills[j], all_fills[box_idx]) >= 0.6
+            ):
+                uf.union(box_idx, j)
 
     # unit key: ("bubble", root fill) or ("block", block index)
     unit_of_comp: dict[int, tuple[str, int]] = {}
@@ -580,6 +600,121 @@ def group_text_by_bubbles(
         int(residual_ids.size),
     )
     return groups, residual
+
+
+# Balloon boxes larger than this share of the page are panels, not balloons.
+_MAX_BUBBLE_BOX_PAGE_SHARE = 0.25
+# A flood fill is split between two detected balloons only when each holds
+# at least this share of the fill's glyph pixels.
+_MIN_SPLIT_SHARE = 0.2
+
+
+def _box_interior(box: DetectedBlock) -> NDArray:
+    """Interior of a detected balloon box: an inset ellipse (bool mask).
+
+    Balloons are round or rounded, so the inscribed ellipse stays inside the
+    outline; the source glyph footprint is added to it later.
+    """
+    mask = np.zeros((box.h, box.w), dtype=np.uint8)
+    cv2.ellipse(
+        mask,
+        (box.w // 2, box.h // 2),
+        (max(1, int(box.w * 0.47)), max(1, int(box.h * 0.47))),
+        0,
+        0,
+        360,
+        255,
+        thickness=cv2.FILLED,
+    )
+    return mask > 0
+
+
+def _share_inside_box(fill: _Fill, box_fill: _Fill) -> float:
+    """Share of `fill`'s pixels that lie inside `box_fill`'s bounding box."""
+    bx1, by1 = box_fill.x, box_fill.y
+    bx2, by2 = bx1 + box_fill.mask.shape[1], by1 + box_fill.mask.shape[0]
+    fx1, fy1 = max(fill.x, bx1), max(fill.y, by1)
+    fx2 = min(fill.x + fill.mask.shape[1], bx2)
+    fy2 = min(fill.y + fill.mask.shape[0], by2)
+    if fx2 <= fx1 or fy2 <= fy1:
+        return 0.0
+    inside = int(np.count_nonzero(fill.mask[fy1 - fill.y : fy2 - fill.y, fx1 - fill.x : fx2 - fill.x]))
+    return inside / max(1, fill.area)
+
+
+def _apply_bubble_boxes(
+    bubbles: list[DetectedBlock],
+    all_fills: list[_Fill],
+    comp_fill: NDArray,
+    comp_block: NDArray,
+    stats: NDArray,
+    page_shape: tuple[int, int],
+) -> tuple[set[int], set[int]]:
+    """Use detected balloon boxes where the flood fill fails or merges.
+
+    - A glyph component with no valid fill whose centre lies in a balloon box
+      gets that box's interior as its fill (see-through balloons).
+    - A valid fill whose glyphs sit in two or more balloon boxes is split, one
+      fill per box (touching balloons that the flood fill joined).
+
+    Appends the box fills to `all_fills`, updates `comp_fill` in place and
+    returns the indices of the box fills and of the fills that were split.
+    """
+    page_h, page_w = page_shape
+    boxes = [
+        b
+        for b in bubbles
+        if b.w * b.h <= _MAX_BUBBLE_BOX_PAGE_SHARE * page_h * page_w
+    ]
+    if not boxes:
+        return set(), set()
+
+    def containing_box(cid: int) -> int | None:
+        cx = stats[cid, cv2.CC_STAT_LEFT] + stats[cid, cv2.CC_STAT_WIDTH] / 2.0
+        cy = stats[cid, cv2.CC_STAT_TOP] + stats[cid, cv2.CC_STAT_HEIGHT] / 2.0
+        hits = [i for i, b in enumerate(boxes) if b.x1 <= cx < b.x2 and b.y1 <= cy < b.y2]
+        return min(hits, key=lambda i: boxes[i].w * boxes[i].h) if hits else None
+
+    box_fill_of: dict[int, int] = {}
+
+    def box_fill(box_idx: int) -> int:
+        if box_idx not in box_fill_of:
+            b = boxes[box_idx]
+            box_fill_of[box_idx] = len(all_fills)
+            all_fills.append(_Fill(x=b.x1, y=b.y1, mask=_box_interior(b), valid=True))
+        return box_fill_of[box_idx]
+
+    comps = [int(c) for c in np.nonzero(comp_block >= 0)[0]]
+    box_of = {c: containing_box(c) for c in comps}
+
+    # Valid fills spanning several detected balloons.
+    by_fill: dict[int, dict[int, int]] = {}
+    fill_pixels: dict[int, int] = {}
+    for c in comps:
+        f = int(comp_fill[c])
+        if f < 0 or not all_fills[f].valid:
+            continue
+        px = int(stats[c, cv2.CC_STAT_AREA])
+        fill_pixels[f] = fill_pixels.get(f, 0) + px
+        if box_of[c] is not None:
+            per_box = by_fill.setdefault(f, {})
+            per_box[box_of[c]] = per_box.get(box_of[c], 0) + px
+    split_fills = {
+        f
+        for f, per_box in by_fill.items()
+        if sum(1 for px in per_box.values() if px >= _MIN_SPLIT_SHARE * fill_pixels[f]) >= 2
+    }
+
+    for c in comps:
+        box_idx = box_of[c]
+        if box_idx is None:
+            continue
+        f = int(comp_fill[c])
+        if f < 0 or not all_fills[f].valid or f in split_fills:
+            comp_fill[c] = box_fill(box_idx)
+    if split_fills:
+        logger.debug("Layout: split %d fill(s) across detected balloons.", len(split_fills))
+    return set(box_fill_of.values()), split_fills
 
 
 def _mask_overlap(a: BubbleMask, b: BubbleMask) -> int:
