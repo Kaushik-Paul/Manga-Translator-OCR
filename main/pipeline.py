@@ -477,7 +477,7 @@ def finish_page(
                 bubble.x,
                 bubble.y,
                 bubble.mask,
-                max_font_size=_source_glyph_font_size(unit),
+                max_font_size=_balloon_font_cap(unit, bubble, image.shape[0]),
                 text_color=unit.text_color,
                 avoid_mask=bubble_avoid.get(unit_idx),
             )
@@ -3728,6 +3728,25 @@ def _source_glyph_font_size(unit: RenderTextUnit) -> int:
     area = float((xs.max() - xs.min() + 1) * (ys.max() - ys.min() + 1))
     glyph = (area / chars) ** 0.5
     return int(np.clip(round(glyph * 0.95), 14, 72))
+
+
+# A balloon's own size can raise the glyph-size cap: short lines in big
+# balloons would otherwise stay as small as the Japanese glyphs they replace.
+_BALLOON_FONT_SHARE = 0.2  # of the balloon's height (width counts 1.5x)
+_BALLOON_FONT_MAX_FACTOR = 2.6  # of the readable minimum for the page
+
+
+def _balloon_font_cap(unit: RenderTextUnit, bubble: BubbleMask, page_h: int) -> int:
+    """Largest English size for a balloon unit.
+
+    The source glyph size alone keeps "MMH..." tiny in a big balloon; the
+    balloon's size lets it grow, up to a ceiling so a short exclamation still
+    looks like dialogue, not a title.
+    """
+    glyph_cap = _source_glyph_font_size(unit)
+    room = int(_BALLOON_FONT_SHARE * min(bubble.h, 1.5 * bubble.w))
+    ceiling = int(bubble_min_font_size(page_h) * _BALLOON_FONT_MAX_FACTOR)
+    return max(glyph_cap, min(room, ceiling))
 
 
 def _is_short_colored_lettering(text: str, region: TextRegion) -> bool:
