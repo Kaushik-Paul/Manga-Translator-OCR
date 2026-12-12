@@ -34,6 +34,7 @@ Speakers, gender and pronouns (Japanese often leaves them out, so be careful):
 - Keep each name's gender the same on every line of the page.
 - A thought or monologue about the speaker's own body or family uses "I", "ME" and "MY", not "HE" or "SHE".
 - Never guess "he" or "she". When it is unclear who a line is about, use the name or role ("MOM", "THE KID", "THE INVESTIGATOR") or rephrase without a pronoun.
+- A name or family word at the start of a line, followed by "っ", "！", "、" or "…", is the speaker calling that person: "お母さんっ行っちゃう" is "MOM, I'M GOING", not "MOM'S GOING".
 - An omitted subject in a statement is usually "I". Endings like ね, よ and ぞ make statements, not questions."""
 
 _WRITING_RULES = """## Writing the English
@@ -100,6 +101,113 @@ You are a professional manga translator doing a second pass on lines that failed
 """
 
 
+GLOSSARY_SYSTEM_PROMPT = """# Role
+You prepare character notes for a manga translator. You get the OCR text of a whole chapter, page by page, in reading order. Pages are later translated one at a time, so your notes are the only way a page learns who the characters are.
+
+## What to write
+Plain text, at most 15 lines, no markdown:
+CHARACTERS:
+- NAME OR ROLE (Japanese as written): gender; who they are to the others; the first-person word they use (俺, 僕, 私, あたし ...); what they call the others; how their lines sound (sentence endings, typical words), so a line without a name can be told apart
+TERMS:
+- Japanese: English (only names of places, groups or recurring objects; skip this section when there are none)
+
+## Rules
+- Use only what the text shows: pronouns, sentence endings, family words (母, 息子, 妻 ...), names and how people address each other. Give the evidence in a few words.
+- When a gender or relation is unclear, write "unknown". Never guess.
+- A family word can be said by either side: a mother may call herself お母さん, and her child calls her お母さん too. Say which way each character uses it.
+- A character known only by a role (mother, son, boss) gets the role as their name, in English.
+- Give names in English letters as they would appear in an English release, without honorifics.
+- No summary of the plot, no translations of lines, no commentary."""
+
+# The glossary call sees the whole chapter's OCR text; keep it bounded so a
+# long chapter cannot blow the context of a small model.
+_GLOSSARY_MAX_SOURCE_CHARS = 24000
+_GLOSSARY_MAX_LINE_CHARS = 80
+_GLOSSARY_MAX_OUTPUT_CHARS = 1500
+
+
+def build_chapter_glossary(
+    page_texts: list[list[str]],
+    source_lang: str | None = None,
+    model: str | None = None,
+    max_retries: int = 2,
+) -> str | None:
+    """Ask the model for character notes over a whole chapter's OCR text.
+
+    `page_texts` holds each page's OCR lines in reading order. Returns the
+    notes, or None when there is too little text or the call fails: the
+    pages are then translated without them, as before.
+    """
+    pages = [
+        [normalize_ocr_text(t)[:_GLOSSARY_MAX_LINE_CHARS] for t in texts if t.strip()]
+        for texts in page_texts
+    ]
+    pages = [lines for lines in pages if lines]
+    if len(pages) < 2:
+        return None
+
+    lang_name = "Japanese" if (source_lang or settings.source_lang) == "ja" else "Chinese"
+    blocks: list[str] = []
+    used = 0
+    for page_number, lines in enumerate(pages, start=1):
+        block = f"Page {page_number}:\n" + "\n".join(lines)
+        if used + len(block) > _GLOSSARY_MAX_SOURCE_CHARS:
+            logger.debug(
+                "Chapter notes: text cut after %d of %d pages.", page_number - 1, len(pages)
+            )
+            break
+        blocks.append(block)
+        used += len(block)
+    if not blocks:
+        return None
+
+    user_message = (
+        f"Here is the {lang_name} OCR text of a manga chapter ({len(blocks)} pages). "
+        "Write the character notes.\n\n" + "\n\n".join(blocks)
+    )
+    model_name = model or settings.active_translation_model
+    for attempt in range(max_retries):
+        try:
+            reply = call_translation_model(
+                model_name, user_message, system_prompt=GLOSSARY_SYSTEM_PROMPT
+            )
+        except Exception as e:
+            logger.warning(
+                "Chapter notes attempt %d/%d failed: %s", attempt + 1, max_retries, e
+            )
+            if attempt < max_retries - 1:
+                time.sleep(2 ** attempt)
+            continue
+        notes = _clean_glossary(reply)
+        if notes:
+            logger.info("Chapter notes:\n%s", notes)
+            return notes
+    return None
+
+
+def _clean_glossary(reply: str) -> str:
+    """Strip markdown fences and blank lines, and cap the length."""
+    lines = [
+        line.strip().strip("`").replace("**", "").rstrip()
+        for line in reply.strip().splitlines()
+    ]
+    lines = [line for line in lines if line and not line.startswith("```")]
+    notes = "\n".join(lines)
+    if len(notes) > _GLOSSARY_MAX_OUTPUT_CHARS:
+        notes = notes[:_GLOSSARY_MAX_OUTPUT_CHARS].rsplit("\n", 1)[0]
+    return notes
+
+
+def _glossary_section(glossary: str | None) -> str:
+    if not glossary:
+        return ""
+    return (
+        "Character notes for the whole chapter (use them for names, gender and "
+        "pronouns; this page's own text wins if it clearly disagrees):\n"
+        f"{glossary}\n\n"
+    )
+
+
 @dataclass(frozen=True)
 class TranslationConstraint:
     """Optional per-line translation constraints."""
@@ -115,6 +223,7 @@ def translate_texts(
     model: str | None = None,
     max_retries: int = 3,
     constraints: list[TranslationConstraint] | None = None,
+    glossary: str | None = None,
 ) -> list[str]:
     """
     Translate a batch of texts from Japanese/Chinese to English.
@@ -128,6 +237,7 @@ def translate_texts(
         model: Model override. Defaults to the configured MODEL setting.
         max_retries: Number of retries on failure.
         constraints: Optional per-line translation constraints.
+        glossary: Optional chapter character notes (see build_chapter_glossary).
 
     Returns:
         List of translated English strings (same length as input).
@@ -146,6 +256,7 @@ def translate_texts(
                     model=model,
                     max_retries=max_retries,
                     constraints=(constraints[start:end] if constraints is not None else None),
+                    glossary=glossary,
                 )
             )
         return translated
@@ -178,7 +289,7 @@ def translate_texts(
             numbered_lines.append(f"{prefix} {text}")
 
     count_lines = len(numbered_lines)
-    user_message = (
+    user_message = _glossary_section(glossary) + (
         f"Translate this {lang_name} manga page into English. "
         f"It has {count_lines} line{'s' if count_lines != 1 else ''}, in reading order. "
         f"Reply with the CAST line, then exactly {count_lines} numbered "
@@ -252,7 +363,7 @@ def translate_texts(
                 repair_lines.append(f"{prefix} {src_text}")
 
         repair_count = len(repair_lines)
-        repair_message = (
+        repair_message = _glossary_section(glossary) + (
             f"These {lang_name} manga lines failed to translate on the first pass "
             f"(missing, garbled, romaji, or still in Japanese). Translate each one "
             f"into natural English. Reply with exactly {repair_count} numbered "
