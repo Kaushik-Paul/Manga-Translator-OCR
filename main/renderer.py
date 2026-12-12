@@ -4471,6 +4471,25 @@ def _is_low_signal_dialogue_fragment(text: str) -> bool:
     return False
 
 
+def fit_repeated_sfx_to_line(text: str, line_length: int, min_size: int) -> str:
+    """Drop repeats of a repeated SFX word until it fits one line.
+
+    "THROB THROB THROB" in a thin column would otherwise wrap onto several
+    small lines; one or two big repeats read better. Text that is not one
+    word repeated is returned unchanged.
+    """
+    tokens = text.split()
+    cores = {re.sub(r"[^A-Za-z]", "", token).upper() for token in tokens}
+    if len(tokens) < 2 or len(cores) != 1 or "" in cores or not _SFX_FONT_PATH:
+        return text
+    font = ImageFont.truetype(_SFX_FONT_PATH, max(8, int(min_size)))
+    for keep in range(len(tokens), 1, -1):
+        candidate = " ".join(tokens[-keep:])
+        if font.getlength(candidate) <= line_length:
+            return candidate
+    return tokens[-1]
+
+
 def _compact_sfx_text(text: str) -> str:
     """Compress noisy SFX phrases to improve fit in narrow boxes."""
     tokens = re.findall(r"[A-Za-z']+", text)
