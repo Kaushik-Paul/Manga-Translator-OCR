@@ -501,6 +501,23 @@ def translate_page(
                     rendered_pixel_mask=rendered_pixel_mask,
                 ):
                     rendered_result, did_render = sfx_result, True
+            if (
+                not did_render
+                and unit.bubble is None
+                and _is_compact_sfx_render(translated)
+            ):
+                # Vertical lettering in a tall, narrow column: a horizontal
+                # English word cannot fit its width, so draw it along the
+                # column instead of leaving the Japanese in place.
+                vertical_result, vertical_did_render = _render_vertical_sfx(
+                    result, translated, unit
+                )
+                if vertical_did_render and not _render_collides_with_previous(
+                    rendered_result=vertical_result,
+                    result=result,
+                    rendered_pixel_mask=rendered_pixel_mask,
+                ):
+                    rendered_result, did_render = vertical_result, True
             if did_render:
                 rendered_units += 1
                 changed = np.any(rendered_result != result, axis=2)
@@ -706,6 +723,60 @@ def _render_collides_with_previous(
     # Adjacent balloons are often close; even a small shared ink footprint means
     # two translations landed in the same bubble and become unreadable.
     return overlap > max(36, int(new_count * 0.035))
+
+
+# A column at least this many times taller than wide holds vertical lettering.
+_VERTICAL_SFX_MIN_ASPECT = 2.2
+
+
+def _render_vertical_sfx(
+    result: np.ndarray,
+    text: str,
+    unit: RenderTextUnit,
+) -> tuple[np.ndarray, bool]:
+    """Draw short SFX along a tall, narrow column, reading top to bottom.
+
+    The column is rotated a quarter turn, the text is drawn as ordinary
+    horizontal SFX lettering filling it, and the column is rotated back. This
+    is how English scanlations letter vertical sound effects.
+    """
+    region = unit.region
+    img_h, img_w = result.shape[:2]
+    x1, y1 = max(0, int(region.x)), max(0, int(region.y))
+    x2 = min(img_w, int(region.x + region.w))
+    y2 = min(img_h, int(region.y + region.h))
+    col_w, col_h = x2 - x1, y2 - y1
+    if col_w < 16 or col_h < col_w * _VERTICAL_SFX_MIN_ASPECT:
+        return result, False
+
+    rotated = np.ascontiguousarray(
+        cv2.rotate(result[y1:y2, x1:x2], cv2.ROTATE_90_COUNTERCLOCKWISE)
+    )
+    rot_h, rot_w = rotated.shape[:2]
+    drawn, did_render = render_text_on_image(
+        rotated,
+        text,
+        0,
+        0,
+        rot_w,
+        rot_h,
+        style_hint="sfx",
+        # Keep clear of the column's edges, which often touch a panel border.
+        padding=max(3, int(col_w * 0.08)),
+        text_color=unit.text_color,
+        allow_bubble_expansion=False,
+        return_status=True,
+    )
+    if not did_render:
+        return result, False
+
+    out = result.copy()
+    out[y1:y2, x1:x2] = cv2.rotate(drawn, cv2.ROTATE_90_CLOCKWISE)
+    logger.debug(
+        "Vertical SFX render: box=(%d,%d,%d,%d) text='%s'",
+        x1, y1, col_w, col_h, " ".join(text.split())[:40],
+    )
+    return out, True
 
 
 def _restore_unit_source_text(
