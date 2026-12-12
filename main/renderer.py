@@ -5294,6 +5294,9 @@ def _hyphenate_word(word: str) -> list[str]:
 _BUBBLE_MIN_FONT_RATIO = 0.0085  # readable floor, as a fraction of page height
 _BUBBLE_RESCUE_FONT_RATIO = 0.0072  # last-resort floor before giving up
 _BUBBLE_ABS_MIN_FONT = 12
+# How far (as a share of the balloon's width/height) the interior's centre may
+# drift from the source glyphs before the text is centred on the glyphs.
+_ANCHOR_DRIFT = 0.15
 
 
 def bubble_min_font_size(page_h: int) -> int:
@@ -5417,6 +5420,7 @@ def render_text_in_bubble(
     text_color: tuple[int, int, int] | None = None,
     avoid_mask: NDArray | None = None,
     font_path: str | None = None,
+    text_center: tuple[int, int] | None = None,
 ) -> tuple[NDArray, bool]:
     """Render ``text`` inside a segmented balloon interior.
 
@@ -5430,6 +5434,10 @@ def render_text_in_bubble(
         avoid_mask: Optional uint8 mask, same shape as ``bubble_mask``, of
             pixels that must stay free (e.g. a neighbouring balloon).
         font_path: Font override; defaults to the dialogue font.
+        text_center: Page position of the source glyphs' centre. When the
+            interior's centre is far from it (the fill leaked out of the
+            balloon, for example into outlined SFX), the text is centred on
+            the glyphs instead, which always sit in the real balloon.
 
     Returns:
         (image, rendered) - the input image unchanged when nothing fits.
@@ -5456,6 +5464,11 @@ def render_text_in_bubble(
     max_size = int(max(floor, min(max_font_size, page_h * 0.06)))
 
     base_margin = float(np.clip(min(bw, bh) * 0.07, 3, 18))
+    anchor: tuple[int, int] | None = None
+    if text_center is not None:
+        ax, ay = text_center[0] - bubble_x, text_center[1] - bubble_y
+        if 0 <= ax < bw and 0 <= ay < bh and inside[ay, ax]:
+            anchor = (int(ax), int(ay))
 
     def _attempt(margin: float, sizes: range, face: str | None = None):
         face = face or font_file
@@ -5466,6 +5479,12 @@ def render_text_in_bubble(
         # Centre on the inner region's centroid; fall back to its most
         # interior point when the centroid falls outside (crescent shapes).
         cx, cy = int(round(xs.mean())), int(round(ys.mean()))
+        if anchor is not None:
+            ax, ay = anchor
+            if abs(cx - ax) > _ANCHOR_DRIFT * bw or abs(cy - ay) > _ANCHOR_DRIFT * bh:
+                # Nearest interior point to the glyphs' centre.
+                k = int(np.argmin((xs - ax) ** 2 + (ys - ay) ** 2))
+                cx, cy = int(xs[k]), int(ys[k])
         if not inner[cy, cx]:
             iy, ix = np.unravel_index(int(np.argmax(dist)), dist.shape)
             cx, cy = int(ix), int(iy)
