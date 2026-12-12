@@ -25,6 +25,7 @@ from .renderer import (
     bubble_min_font_size,
     build_inpaint_mask,
     detect_text_color,
+    fit_repeated_sfx_to_line,
     inpaint_text_region,
     render_text_in_bubble,
     render_text_on_image,
@@ -847,6 +848,7 @@ def _render_collides_with_previous(
 
 # A column at least this many times taller than wide holds vertical lettering.
 _VERTICAL_SFX_MIN_ASPECT = 2.2
+_VERTICAL_SFX_MIN_SIZE_SHARE = 0.5  # of the column's width
 
 
 def _render_vertical_sfx(
@@ -873,16 +875,24 @@ def _render_vertical_sfx(
         cv2.rotate(result[y1:y2, x1:x2], cv2.ROTATE_90_COUNTERCLOCKWISE)
     )
     rot_h, rot_w = rotated.shape[:2]
+    padding = max(3, int(col_w * 0.08))
+    # One line along the column, at least half its width tall: repeats of
+    # one word ("THROB THROB THROB") are dropped rather than wrapped small.
+    line_text = fit_repeated_sfx_to_line(
+        text,
+        line_length=rot_w - 2 * padding,
+        min_size=int(col_w * _VERTICAL_SFX_MIN_SIZE_SHARE),
+    )
     drawn, did_render = render_text_on_image(
         rotated,
-        text,
+        line_text,
         0,
         0,
         rot_w,
         rot_h,
         style_hint="sfx",
         # Keep clear of the column's edges, which often touch a panel border.
-        padding=max(3, int(col_w * 0.08)),
+        padding=padding,
         text_color=unit.text_color,
         allow_bubble_expansion=False,
         return_status=True,
@@ -894,7 +904,7 @@ def _render_vertical_sfx(
     out[y1:y2, x1:x2] = cv2.rotate(drawn, cv2.ROTATE_90_CLOCKWISE)
     logger.debug(
         "Vertical SFX render: box=(%d,%d,%d,%d) text='%s'",
-        x1, y1, col_w, col_h, " ".join(text.split())[:40],
+        x1, y1, col_w, col_h, " ".join(line_text.split())[:40],
     )
     return out, True
 
