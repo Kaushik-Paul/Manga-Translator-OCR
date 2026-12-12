@@ -51,7 +51,7 @@ manga-translator-ocr/
 │       └── styles.py            # Custom CSS
 ├── manga_testing/               # Test images (gitignored)
 ├── AGENTS.md                    # Agent instructions (this file, the single source of truth)
-├── FUTURE_FIXES.md              # Local notes: known problems and fixes to try next (gitignored)
+├── FUTURE_FIXES.md              # Known problems and fixes to try next
 ├── CLAUDE.md                    # Only imports AGENTS.md; do not add content there
 ├── pyproject.toml               # Project metadata and dependencies
 ├── .env                         # Local secrets (gitignored in production)
@@ -145,7 +145,11 @@ Every page costs Modal compute and LLM tokens, and takes time.
 6. Erase cleanly. No leftover ink, outlines or halos under the new text. Sound effects and big lettering are either fully replaced or left alone, never half erased.
 
 ## Future fixes
-`FUTURE_FIXES.md` in the project root lists known problems with an example page and a likely fix. It is a local notes file, gitignored on purpose, so it may be missing in a fresh clone or worktree. When it is there, check it before starting quality work, delete an entry once its fix is merged, and add one when you find a problem you can't fix now.
+`FUTURE_FIXES.md` in the project root lists known problems worth fixing later, each with an example page and a likely fix. Keep it current as part of every task:
+- Check it before starting quality work.
+- When you find a problem you can't fix in the current task, or an idea worth trying later, add an entry.
+- When a fix is merged, or a change makes an entry no longer true, delete that entry in the same PR.
+- Ideas the user has decided against are listed under "Decided against"; don't add them back.
 
 ## How to work
 - **Fixes must be generic.** They must improve translation quality across manga, not just on the reported pages. Do not add a change that fixes the examples but makes other pages worse.
