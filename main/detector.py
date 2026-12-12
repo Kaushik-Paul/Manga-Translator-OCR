@@ -13,7 +13,7 @@ Region extraction from the mask and reading-order sorting run locally.
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from threading import Lock
 
 import cv2
@@ -133,6 +133,8 @@ class DetectionResult:
     regions: list[TextRegion]
     text_mask: NDArray
     blocks: list[DetectedBlock]
+    # Speech balloon boxes from the bubble detector (may be empty).
+    bubbles: list[DetectedBlock] = field(default_factory=list)
 
 
 class ModalTextDetector:
@@ -216,17 +218,26 @@ class ModalTextDetector:
             for x1, y1, x2, y2, score in payload.get("blocks", []) or []
         ]
 
+        bubbles = [
+            DetectedBlock(int(x1), int(y1), int(x2), int(y2), float(score))
+            for x1, y1, x2, y2, score in payload.get("bubbles", []) or []
+        ]
+
         text_mask = self._decode_mask(text_mask_bytes, expected_h=h, expected_w=w)
         regions = self._extract_regions_from_mask(
             image, text_mask, min_area=min_area, padding=padding
         )
         regions = _sort_manga_order(regions, page_width=w)
         logger.debug(
-            "Detected %d mask regions and %d text blocks using Modal comic-text-detector.",
+            "Detected %d mask regions, %d text blocks and %d balloons using Modal "
+            "comic-text-detector.",
             len(regions),
             len(blocks),
+            len(bubbles),
         )
-        return DetectionResult(regions=regions, text_mask=text_mask, blocks=blocks)
+        return DetectionResult(
+            regions=regions, text_mask=text_mask, blocks=blocks, bubbles=bubbles
+        )
 
     def _extract_regions_from_mask(
         self,
