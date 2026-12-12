@@ -51,6 +51,7 @@ manga-translator-ocr/
 │       └── styles.py            # Custom CSS
 ├── manga_testing/               # Test images (gitignored)
 ├── AGENTS.md                    # Agent instructions (this file, the single source of truth)
+├── FUTURE_FIXES.md              # Known problems and fixes to try next (not deployed)
 ├── CLAUDE.md                    # Only imports AGENTS.md; do not add content there
 ├── pyproject.toml               # Project metadata and dependencies
 ├── .env                         # Local secrets (gitignored in production)
@@ -143,6 +144,9 @@ Every page costs Modal compute and LLM tokens, and takes time.
 5. No empty bubbles. If Japanese text was erased, a translation must be drawn in its place. The `Page coverage: detected=…, OCR=…, rendered=…, OCR-empty=…, render-failed=…, filtered=…` log line shows where units were lost.
 6. Erase cleanly. No leftover ink, outlines or halos under the new text. Sound effects and big lettering are either fully replaced or left alone, never half erased.
 
+## Future fixes
+`FUTURE_FIXES.md` lists known problems with an example page and a likely fix. Check it before starting quality work. Delete an entry in the PR that fixes it, and add one when you find a problem you can't fix now.
+
 ## How to work
 - **Fixes must be generic.** They must improve translation quality across manga, not just on the reported pages. Do not add a change that fixes the examples but makes other pages worse.
 - **Always compare against a baseline.** Run the same pages on unchanged `master` (stash your changes or use a separate worktree) into `output/<task>-before/`, then with your change into `output/<task>-after/`, and look at both. Regressions often come from collision luck in the older renderer path, not from your change, and only a baseline tells them apart.
@@ -227,7 +231,7 @@ The app is deployed to **two** Spaces, and both must be updated on every release
 
 How it works:
 - Hugging Face reads a Space's config (`sdk`, `sdk_version`, `app_file`, `python_version`, title, emoji, colors) from YAML front matter at the top of `README.md`. That front matter lives in `SPACES` in the script and is added to `README.md` only in the uploaded copy. The GitHub `README.md` must **never** contain front matter. `sdk_version` is the locally installed Gradio version.
-- It uploads only git-visible files minus `DEPLOY_IGNORE_PATTERNS`, so fonts are included and `.env`, `AGENTS.md`, `CLAUDE.md`, `main/cli.py` and `main/scripts/` are not. Every other file on the Space is deleted in the same commit, so a Space always matches `master`.
+- It uploads only git-visible files minus `DEPLOY_IGNORE_PATTERNS`, so fonts are included and `.env`, `AGENTS.md`, `CLAUDE.md`, `FUTURE_FIXES.md`, `main/cli.py` and `main/scripts/` are not. Every other file on the Space is deleted in the same commit, so a Space always matches `master`.
 - It refuses to deploy unless the checkout is a clean `master`, since uncommitted and untracked files would be uploaded. Run `git checkout master && git pull` first.
 - It reads `HF_TOKEN` from `.env`.
 
