@@ -13,18 +13,13 @@ The vertical SFX fallback fits "THROB THROB THROB" on two small lines in a thin 
 - Seen on: dotei2/20 (`つポポポッ`).
 - Fix: ask for one SFX word (with "x3" or a single repeat) when the source column is thin, or let the vertical fallback prefer one line.
 
-### 2. Logos and credits in one-line strips
-A short line of lettering on the art, laid out as one wide strip, often gets a longer English text that cannot fit the strip, so the render fails and the Japanese is restored.
-- Seen on: takemama/3 (`タケママ委員会`, translated "THE TAKE-MAMA COMMITTEE", left in Japanese).
-- Fix: let the region renderer grow a strip's box sideways into free art, or ask for a shorter translation (a name) when the source is one short line of lettering.
-
-### 3. Leftover pause dots in balloons
+### 2. Leftover pause dots in balloons
 The detector's mask can miss the last dot of a vertical "・・・", so one dot stays under the English after erasing.
 - Seen on: takemama/3 (`あら・・・` balloon, top right: the bottom dot remains below "OH MY...").
 - Fix: inside a balloon, also erase small dark blobs in the source column's line (below or above the masked glyphs), since the balloon interior is plain paper.
 
 ## Web UI
 
-### 4. `vh` sizes inside the Spaces iframe
+### 3. `vh` sizes inside the Spaces iframe
 On Hugging Face the app runs in an iframe as tall as the whole page, so `vh` and `dvh` units mean the page height, not the screen height. `main/ui/styles.py` still uses them in six places, including the popups (`100dvh`, `92dvh`) and the phone preview gallery (`60vh`).
 - Fix: replace them with pixel or `clamp()` values, then check the popups and the Library preview on a phone on the real Space.
