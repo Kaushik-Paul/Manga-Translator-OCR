@@ -480,6 +480,7 @@ def finish_page(
                 max_font_size=_balloon_font_cap(unit, bubble, image.shape[0]),
                 text_color=unit.text_color,
                 avoid_mask=bubble_avoid.get(unit_idx),
+                text_center=_region_glyph_center(unit.region),
             )
             if did_render:
                 rendered_units += 1
@@ -3710,6 +3711,20 @@ def _bubble_avoid_masks(
         if np.any(mask):
             avoid[idx] = mask
     return avoid
+
+
+def _region_glyph_center(region: TextRegion) -> tuple[int, int] | None:
+    """Page position of the centre of a region's glyph pixels."""
+    mask = region.mask
+    if mask is None:
+        return None
+    ys, xs = np.nonzero(mask)
+    if ys.size == 0:
+        return None
+    return (
+        region.x + int(round((xs.min() + xs.max()) / 2.0)),
+        region.y + int(round((ys.min() + ys.max()) / 2.0)),
+    )
 
 
 def _source_glyph_font_size(unit: RenderTextUnit) -> int:
