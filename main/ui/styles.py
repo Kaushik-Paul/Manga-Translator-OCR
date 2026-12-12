@@ -617,7 +617,7 @@ button:disabled {
 
 /* ── Progress log ───────────────────────────────────── */
 .progress-box textarea {
-    max-height: min(560px, 62vh);
+    max-height: 560px;
     font-family: var(--font-mono) !important;
     font-size: 0.8rem !important;
     line-height: 1.7 !important;
@@ -665,7 +665,8 @@ button:disabled {
 .auth-modal-card {
     flex: 0 1 auto !important;
     width: min(500px, 100%) !important;
-    max-height: calc(100dvh - 2rem);
+    /* No vh: on Spaces the iframe is as tall as the page (see scripts.py). */
+    max-height: min(640px, 100%);
     overflow-y: auto;
     gap: 1rem !important;
     border: 1px solid var(--border-color-primary) !important;
@@ -769,7 +770,7 @@ button:disabled {
 .lock-screen {
     width: min(440px, 100%) !important;
     max-width: 440px !important;
-    margin: clamp(1.5rem, 6vh, 4rem) auto 0 auto !important;
+    margin: 2.5rem auto 0 auto !important;
 }
 
 .lock-card {
@@ -1307,7 +1308,7 @@ button:focus-visible,
     }
 
     .progress-box textarea {
-        max-height: 50vh;
+        max-height: 360px;
         font-size: 0.74rem !important;
         padding: 12px !important;
     }
@@ -1325,7 +1326,7 @@ button:focus-visible,
     /* Popups slide up as bottom sheets on phones. */
     .auth-modal-card {
         width: 100% !important;
-        max-height: 92dvh;
+        max-height: min(640px, 100%);
         border-radius: 20px 20px 0 0 !important;
         padding: 1.2rem 1rem calc(1rem + env(safe-area-inset-bottom)) 1rem !important;
         animation-name: mt-sheet;
@@ -1392,7 +1393,7 @@ button:focus-visible,
     }
 
     .mt-preview-gallery {
-        height: 60vh !important;
+        height: 480px !important;
     }
 
     .lock-screen {

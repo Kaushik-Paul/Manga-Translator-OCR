@@ -12,9 +12,3 @@ Decided against: sending the page image to the model (a vision model). It would 
 The detector's mask can miss the last dot of a vertical "・・・", so one dot stays under the English after erasing.
 - Seen on: takemama/3 (`あら・・・` balloon, top right: the bottom dot remains below "OH MY...").
 - Fix: inside a balloon, also erase small dark blobs in the source column's line (below or above the masked glyphs), since the balloon interior is plain paper.
-
-## Web UI
-
-### 2. `vh` sizes inside the Spaces iframe
-On Hugging Face the app runs in an iframe as tall as the whole page, so `vh` and `dvh` units mean the page height, not the screen height. `main/ui/styles.py` still uses them in six places, including the popups (`100dvh`, `92dvh`) and the phone preview gallery (`60vh`).
-- Fix: replace them with pixel or `clamp()` values, then check the popups and the Library preview on a phone on the real Space.
