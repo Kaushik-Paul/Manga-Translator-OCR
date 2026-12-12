@@ -7,6 +7,7 @@ The Modal services are defined in `main/scripts/modal_ocr_service.py`.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import logging
 import re
 from threading import Lock
@@ -19,6 +20,19 @@ from PIL import Image
 logger = logging.getLogger(__name__)
 _MODAL_OCR_APP_NAME = "manga-ocr-service"
 _MODAL_OCR_CLS_NAME = "MangaOCRCPU"
+
+
+@dataclass(frozen=True)
+class OCRReading:
+    """OCR text and how sure manga-ocr's decoder was of it.
+
+    `confidence` is the mean and `min_confidence` the lowest probability of
+    the generated tokens; both are None when the service gave no scores.
+    """
+
+    text: str
+    confidence: float | None = None
+    min_confidence: float | None = None
 
 
 class ModalOCREngine:
@@ -69,17 +83,16 @@ class ModalOCREngine:
             self._modal_ocr = MangaOCRCls()
             logger.debug("Connected to Modal OCR service.")
 
-    def _run_manga_ocr(self, image: NDArray) -> str:
+    def _run_manga_ocr(self, image: NDArray) -> OCRReading:
         """Send the image to Modal for manga-ocr inference."""
         self._ensure_modal()
         png_bytes = self._encode_png(image)
 
         try:
-            text = self._modal_ocr.ocr.remote(png_bytes)
-            return text.strip() if text else ""
+            return _reading_from_service(self._modal_ocr.ocr_scored.remote(png_bytes))
         except Exception as e:
             logger.warning("Modal OCR call failed: %s", e)
-            return ""
+            return OCRReading("")
 
     @staticmethod
     def _encode_png(image: NDArray) -> bytes:
@@ -93,8 +106,14 @@ class ModalOCREngine:
         return buf.getvalue()
 
     def extract_text(self, image: NDArray, region_mask: NDArray | None = None) -> str:
+        """Extract text (see extract_reading)."""
+        return self.extract_reading(image, region_mask).text
+
+    def extract_reading(
+        self, image: NDArray, region_mask: NDArray | None = None
+    ) -> OCRReading:
         """
-        Extract text with parallel multi-pass refinement via Modal .map().
+        Extract text and its confidence with parallel multi-pass refinement.
 
         The base OCR call is made first. If multipass refinement is needed,
         all 4 image variants are sent to Modal in a single batched .map() call
@@ -104,30 +123,27 @@ class ModalOCREngine:
         crop = self._crop_with_mask(image, region_mask)
         base = self._run_manga_ocr(crop)
         area = crop.shape[0] * crop.shape[1]
-        should_refine = not base or area >= 50000 or self._is_noisy_text(base)
+        should_refine = not base.text or area >= 50000 or self._is_noisy_text(base.text)
         if not should_refine:
-            return base.strip()
+            return base
 
         # Batch all variants into a single .map() call for parallel inference
         variants = self._build_preprocess_variants(crop)
         variant_bytes = [self._encode_png(v) for v in variants]
 
         try:
-            results = list(self._modal_ocr.ocr.map(variant_bytes))
+            results = [
+                _reading_from_service(r)
+                for r in self._modal_ocr.ocr_scored.map(variant_bytes)
+            ]
         except Exception as e:
             logger.warning("Modal OCR .map() failed, returning base text: %s", e)
-            return base.strip()
+            return base
 
-        candidates = [base] if base else []
-        for text in results:
-            t = text.strip() if text else ""
-            if t:
-                candidates.append(t)
-
+        candidates = [r for r in [base, *results] if r.text]
         if not candidates:
-            return ""
-        best = max(candidates, key=self._score_candidate)
-        return best.strip()
+            return OCRReading("")
+        return max(candidates, key=lambda r: self._score_candidate(r.text))
 
     def _crop_with_mask(self, image: NDArray, region_mask: NDArray | None) -> NDArray:
         """Tighten the OCR crop using the detector mask when available."""
@@ -232,6 +248,18 @@ def get_ocr_engine(lang: str = "ja") -> ModalOCREngine:
             lang,
         )
     return ModalOCREngine()
+
+
+def _reading_from_service(result: object) -> OCRReading:
+    """Turn an `ocr_scored` reply ({"text", "confidence", "min_confidence"})
+    into an OCRReading, tolerating a plain string."""
+    if isinstance(result, dict):
+        return OCRReading(
+            text=str(result.get("text") or "").strip(),
+            confidence=result.get("confidence"),
+            min_confidence=result.get("min_confidence"),
+        )
+    return OCRReading(str(result or "").strip())
 
 
 def _is_kanji(char: str) -> bool:

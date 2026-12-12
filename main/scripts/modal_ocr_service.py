@@ -73,3 +73,64 @@ class MangaOCRCPU:
         except Exception as e:
             print(f"manga-ocr inference failed: {e}")
             return ""
+
+    @modal.method()
+    def ocr_scored(self, image_bytes: bytes) -> dict:
+        """
+        Run manga-ocr and also say how sure the decoder was.
+
+        Returns {"text": str, "confidence": float | None, "min_confidence":
+        float | None}: the mean and the lowest probability of the generated
+        tokens. Stylised lettering that the model cannot read comes out as
+        plausible kana with low token probabilities. The confidences are None
+        when scoring fails; the text is then the plain `ocr` result.
+        """
+        import io
+        import math
+
+        import torch
+        from manga_ocr.ocr import post_process
+        from PIL import Image
+
+        pil_image = Image.open(io.BytesIO(image_bytes)).convert("L").convert("RGB")
+        mocr = self.model
+        try:
+            pixels = mocr._preprocess(pil_image)
+            with torch.no_grad():
+                out = mocr.model.generate(
+                    pixels[None].to(mocr.model.device),
+                    max_length=300,
+                    output_scores=True,
+                    return_dict_in_generate=True,
+                )
+                log_probs = mocr.model.compute_transition_scores(
+                    out.sequences,
+                    out.scores,
+                    getattr(out, "beam_indices", None),
+                    normalize_logits=False,
+                )[0]
+            sequence = out.sequences[0].cpu()
+            text = post_process(mocr.tokenizer.decode(sequence, skip_special_tokens=True))
+            special = set(mocr.tokenizer.all_special_ids)
+            # Transition scores cover the tokens after the decoder start token.
+            generated = sequence[-len(log_probs):].tolist()
+            probs = [
+                math.exp(float(score))
+                for token, score in zip(generated, log_probs.cpu().tolist())
+                if token not in special
+            ]
+            if not probs:
+                return {"text": text.strip(), "confidence": None, "min_confidence": None}
+            return {
+                "text": text.strip(),
+                "confidence": sum(probs) / len(probs),
+                "min_confidence": min(probs),
+            }
+        except Exception as e:
+            print(f"manga-ocr scored inference failed, using plain OCR: {e}")
+            try:
+                text = mocr(pil_image).strip()
+            except Exception as inner:
+                print(f"manga-ocr inference failed: {inner}")
+                text = ""
+            return {"text": text, "confidence": None, "min_confidence": None}
