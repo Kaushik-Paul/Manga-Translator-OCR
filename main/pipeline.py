@@ -318,6 +318,11 @@ def prepare_page(
             text[:80],
         )
 
+    units, left_fragments = _merge_lettering_fragments(
+        units, regions, image, ocr_engine, inpaint_region_indices
+    )
+    unsure_ocr_units += left_fragments
+
     if empty_ocr_units:
         logger.warning(
             "OCR returned no text for %d of %d detected unit(s).",
@@ -3905,6 +3910,140 @@ _MIN_LETTERING_OCR_CONFIDENCE = 0.6
 # Longer readings are real lines (narration, captions), where a few hard
 # kanji can pull the mean down without the line being wrong.
 _MAX_UNSURE_LETTERING_CHARS = 16
+
+
+def _reading_core(text: str) -> str:
+    """The characters of an OCR reading without punctuation and marks."""
+    return _OCR_PUNCT_RE.sub("", text)
+
+
+def _box_gap(a: TextRegion, b: TextRegion) -> int:
+    """Edge-to-edge distance between two boxes (0 when they touch or overlap)."""
+    dx = max(b.x - (a.x + a.w), a.x - (b.x + b.w), 0)
+    dy = max(b.y - (a.y + a.h), a.y - (b.y + b.h), 0)
+    return max(dx, dy)
+
+
+def _union_region(image: np.ndarray, members: list[TextRegion]) -> TextRegion:
+    """One region covering several regions, with their masks combined."""
+    x1 = min(r.x for r in members)
+    y1 = min(r.y for r in members)
+    x2 = max(r.x + r.w for r in members)
+    y2 = max(r.y + r.h for r in members)
+    mask = np.zeros((y2 - y1, x2 - x1), dtype=np.uint8)
+    for r in members:
+        local = mask[r.y - y1 : r.y - y1 + r.h, r.x - x1 : r.x - x1 + r.w]
+        if r.mask is not None and r.mask.shape[:2] == (r.h, r.w):
+            np.maximum(local, np.where(r.mask > 0, 255, 0).astype(np.uint8), out=local)
+        else:
+            local[:] = 255
+    return TextRegion(
+        x=x1, y=y1, w=x2 - x1, h=y2 - y1, cropped=image[y1:y2, x1:x2].copy(), mask=mask
+    )
+
+
+def _merge_lettering_fragments(
+    units: list[RenderTextUnit],
+    regions: list[TextRegion],
+    image: np.ndarray,
+    ocr_engine,
+    inpaint_region_indices: set[int],
+) -> tuple[list[RenderTextUnit], int]:
+    """Join one-character lettering readings to the lettering next to them.
+
+    The detector often cuts big SFX or a logo into pieces, and a piece read
+    as one character ("ズ" of "ズニュッ", "会" of "タケママ委員会") gets
+    translated alone, which half-erases the lettering.  Each such fragment
+    outside balloons is merged with its nearest neighbour outside balloons
+    and the union is read again.  The merge is kept when the new reading is
+    confident and longer; otherwise the fragment is left untouched, and so is
+    a lone one-character SFX.  Merged units get their own parent region
+    (appended to `regions`).
+
+    Returns the new unit list and the number of fragments left untouched.
+    """
+    settled: set[int] = set()  # ids of fragments kept as they are
+
+    def is_fragment(unit: RenderTextUnit) -> bool:
+        return (
+            unit.bubble is None
+            and id(unit) not in settled
+            and len(_reading_core(unit.source_text)) == 1
+        )
+
+    if not any(is_fragment(u) for u in units):
+        return units, 0
+
+    result = list(units)
+    left_alone = 0
+    while True:
+        fragment = next((u for u in result if is_fragment(u)), None)
+        if fragment is None:
+            break
+        size = max(fragment.region.w, fragment.region.h)
+        max_gap = max(12, int(size * 0.5))
+        neighbours = [
+            u
+            for u in result
+            if u is not fragment
+            and u.bubble is None
+            and _box_gap(u.region, fragment.region) <= max_gap
+        ]
+        neighbour = min(
+            neighbours, key=lambda u: _box_gap(u.region, fragment.region), default=None
+        )
+        merged: RenderTextUnit | None = None
+        if neighbour is not None:
+            union = _union_region(image, [neighbour.region, fragment.region])
+            reading = ocr_engine.extract_reading(union.cropped, union.mask)
+            text = reading.text.strip()
+            core = _reading_core(text)
+            if (
+                reading.confidence is not None
+                and len(core) >= 2
+                and len(core) >= len(_reading_core(neighbour.source_text))
+                and not _is_unsure_lettering_reading(text, reading.confidence)
+            ):
+                regions.append(union)
+                parent_index = len(regions) - 1
+                inpaint_region_indices.add(parent_index)
+                merged = RenderTextUnit(
+                    region=union,
+                    context_region=union,
+                    source_text=text,
+                    style_hint=(
+                        "sfx"
+                        if "sfx" in (fragment.style_hint, neighbour.style_hint)
+                        else _infer_unit_style(text, union.w, union.h)
+                    ),
+                    parent_region_index=parent_index,
+                    page_height=image.shape[0],
+                    ocr_confidence=reading.confidence,
+                )
+                logger.debug(
+                    "  Merged lettering fragment '%s' with '%s' -> '%s' (conf=%.2f).",
+                    fragment.source_text,
+                    neighbour.source_text[:20],
+                    text[:40],
+                    reading.confidence,
+                )
+        if merged is not None:
+            position = min(result.index(fragment), result.index(neighbour))
+            result = [u for u in result if u is not fragment and u is not neighbour]
+            result.insert(position, merged)
+            continue
+        if neighbour is None and fragment.style_hint != "sfx":
+            # A lone one-character line (a moan such as "ん") is a real line.
+            settled.add(id(fragment))
+            continue
+        logger.debug(
+            "  Left lettering fragment '%s' alone (no confident merge).",
+            fragment.source_text,
+        )
+        result.remove(fragment)
+        left_alone += 1
+
+    return result, left_alone
 
 
 def _is_unsure_lettering_reading(text: str, confidence: float | None) -> bool:
