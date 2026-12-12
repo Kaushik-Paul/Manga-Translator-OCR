@@ -63,6 +63,7 @@ DEPLOY_IGNORE_PATTERNS = [
     "output/**",
     "AGENTS.md",
     "CLAUDE.md",
+    "FUTURE_FIXES.md",
     "main/cli.py",
     "main/scripts/**",
 ]
