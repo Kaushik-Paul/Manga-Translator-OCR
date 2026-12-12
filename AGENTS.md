@@ -100,7 +100,7 @@ The web UI opens on a lock screen and stays hidden until `GRADIO_ACTION_PASSWORD
 - "Downloaded" is a `downloaded-at` custom metadata key on the CBZ. The app sets it whenever it hands out the CBZ's link, from the Library tab or from a job's download button in the queue. A new run replaces the CBZ, which clears the mark. Patching metadata moves the object's `updated` time, so the translated time shown is `time_created`.
 
 ### Parallelism
-- Multiple pages: `ThreadPoolExecutor` with batch processing (configurable via `MODAL_MAX_PARALLEL_PAGES`)
+- Multiple pages: `ThreadPoolExecutor` with batch processing (configurable via `MODAL_MAX_PARALLEL_PAGES`), once for detection + OCR and once for translation + rendering (see "Chapter notes")
 - Multiple OCR sub-regions per page: parallel Modal calls (3 workers max)
 - LLM translation API: bounded by `BoundedSemaphore` (`TRANSLATION_MAX_CONCURRENT_CALLS`)
 
@@ -159,6 +159,7 @@ Every page costs Modal compute and LLM tokens, and takes time.
 ## Pipeline notes
 - Balloon-aware path: the detector's text blocks and mask go to `layout.group_text_by_bubbles`, which produces one unit per balloon, rendered by `renderer.render_text_in_bubble`. Glyphs outside any balloon go through the older region path in `pipeline.py` / `renderer.py`.
 - Translation: each page goes to the LLM in one call (up to 40 lines), in manga reading order (`_manga_reading_order`), so the model has the whole scene when it picks speakers and pronouns. The first-pass reply opens with a `CAST:` line (who is on the page, their gender and the evidence) that the parser skips and the log shows at debug level. Keep the prompt's sections (`_READING_RULES`, `_WRITING_RULES`, `_OUTPUT_RULES`) short and concrete; the configured model is a small flash model.
+- Chapter notes: a run of several pages is two phases. `prepare_page` (detection + OCR) runs for every page first, then `build_page_glossary` makes one LLM call over all pages' OCR text for character notes (names, gender, first-person words, how each one's lines sound), then `finish_page` translates and renders every page with those notes in its prompt. Both the CLI (`translate_images`) and the UI runner work this way, so pages translated in parallel agree on who is who. A single page, or a failed notes call, translates without notes. `translate_page` still does one page end to end.
 - `normalize_ocr_text` turns OCR pause marks into "…" before translation: manga-ocr reads the vertical "‥" as "：" or "；", and the model copied those colons into the English.
 - The numbered-reply parser must not treat a dot after `[N]` as a separator, or "[3] ..." loses a dot and renders as "..".
 - Vertical SFX: when every other render of a short SFX fails and its column is at least 2.2x taller than wide, `_render_vertical_sfx` rotates the column, draws the English as horizontal SFX lettering and rotates it back, so it reads top to bottom. Without it, `GRAB!!` cannot fit a 52 px column and the Japanese is restored.
