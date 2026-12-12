@@ -747,6 +747,16 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
                                     scale=0,
                                     min_width=130,
                                 )
+                            # Gradio's fullscreen button breaks inside the Spaces
+                            # iframe (see main/ui/scripts.py), so a Zoom button
+                            # opens our own viewer instead. Its click is handled
+                            # in that script, not here.
+                            preview_zoom_btn = gr.Button(
+                                "🔍 Zoom",
+                                size="sm",
+                                render=False,
+                                elem_classes=["mt-zoom-open"],
+                            )
                             preview_gallery = gr.Gallery(
                                 label="Pages",
                                 show_label=False,
@@ -755,6 +765,7 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
                                 object_fit="contain",
                                 allow_preview=True,
                                 interactive=False,
+                                buttons=["download", preview_zoom_btn],
                                 elem_classes=["mt-preview-gallery"],
                             )
 
