@@ -1049,6 +1049,76 @@ button:disabled {
     background: var(--background-fill-secondary) !important;
 }
 
+/* Zoom viewer (main/ui/scripts.py): covers the gallery, scrolls inside it. */
+.mt-preview-gallery {
+    position: relative;
+}
+
+.mt-zoom {
+    position: absolute;
+    inset: 0;
+    z-index: 50;
+    display: flex;
+    flex-direction: column;
+    background: var(--background-fill-primary);
+    border-radius: 12px;
+    overflow: hidden;
+}
+
+.mt-zoom-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: center;
+    gap: 0.35rem;
+    padding: 0.45rem;
+    border-bottom: 1px solid var(--border-color-primary);
+    background: var(--background-fill-secondary);
+}
+
+.mt-zoom-btn {
+    min-width: 2.2rem;
+    padding: 0.3rem 0.7rem;
+    border: 1px solid var(--border-color-primary);
+    border-radius: 999px;
+    background: var(--background-fill-primary);
+    color: var(--body-text-color);
+    font-size: 0.85rem;
+    font-weight: 600;
+    cursor: pointer;
+}
+
+.mt-zoom-btn:hover {
+    border-color: var(--color-accent);
+}
+
+.mt-zoom-level {
+    min-width: 3.4rem;
+    text-align: center;
+    font-size: 0.85rem;
+    font-variant-numeric: tabular-nums;
+    color: var(--body-text-color-subdued);
+}
+
+.mt-zoom-scroll {
+    flex: 1 1 auto;
+    overflow: auto;
+    cursor: grab;
+    touch-action: pan-x pan-y pinch-zoom;
+}
+
+.mt-zoom-scroll.dragging {
+    cursor: grabbing;
+    user-select: none;
+}
+
+.mt-zoom-scroll img {
+    display: block;
+    max-width: none;
+    height: auto;
+    margin: 0 auto;
+}
+
 /* ── Run status badge ───────────────────────────────── */
 .mt-toolbar-row {
     display: flex;
