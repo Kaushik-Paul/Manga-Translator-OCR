@@ -29,7 +29,7 @@ from .renderer import (
     render_text_in_bubble,
     render_text_on_image,
 )
-from .translator import TranslationConstraint, translate_texts
+from .translator import TranslationConstraint, build_chapter_glossary, translate_texts
 
 logger = logging.getLogger(__name__)
 _IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tiff"}
@@ -59,10 +59,26 @@ class RenderTextUnit:
     glyph_mask: np.ndarray | None = None
 
 
+@dataclass
+class PreparedPage:
+    """A page after detection and OCR, ready to be translated and rendered."""
+
+    image_path: Path
+    image: np.ndarray
+    units: list[RenderTextUnit]
+    inpaint_region_indices: set[int]
+    detected_units: int = 0
+    empty_ocr_units: int = 0
+
+    def source_texts_in_reading_order(self) -> list[str]:
+        return [self.units[i].source_text for i in _manga_reading_order(self.units)]
+
+
 def translate_page(
     image_path: str | Path,
     output_path: str | Path | None = None,
     config: Settings | None = None,
+    glossary: str | None = None,
 ) -> Path:
     """
     Translate a single manga page end-to-end.
@@ -71,10 +87,20 @@ def translate_page(
         image_path: Path to the input manga page image.
         output_path: Path to save the translated image. Auto-generated if None.
         config: Settings override. Uses global settings if None.
+        glossary: Optional chapter character notes (see build_page_glossary).
 
     Returns:
         Path to the saved translated image.
     """
+    prepared = prepare_page(image_path, config=config)
+    return finish_page(prepared, output_path=output_path, config=config, glossary=glossary)
+
+
+def prepare_page(
+    image_path: str | Path,
+    config: Settings | None = None,
+) -> PreparedPage:
+    """Load a page, detect its text and OCR it (the Modal half of a page)."""
     cfg = config or settings
     image_path = Path(image_path)
 
@@ -119,10 +145,7 @@ def translate_page(
 
     if not regions:
         logger.warning("No text regions detected. Saving original image.")
-        out = _resolve_output_path(image_path, output_path, cfg)
-        out.parent.mkdir(parents=True, exist_ok=True)
-        _save_image(out, image)
-        return out
+        return PreparedPage(image_path=image_path, image=image, units=[], inpaint_region_indices=set())
 
     # 3. OCR - extract text from each region
     logger.debug("Step 2/4: Extracting text (OCR, lang=%s)...", cfg.source_lang)
@@ -280,17 +303,42 @@ def translate_page(
 
     if not units:
         logger.warning("No text extracted from any region. Saving original image.")
+    else:
+        _assign_render_context_regions(
+            units=[unit for unit in units if unit.bubble is None],
+            parent_regions=regions,
+            image=image,
+            text_mask=text_mask,
+        )
+
+    return PreparedPage(
+        image_path=image_path,
+        image=image,
+        units=units,
+        inpaint_region_indices=inpaint_region_indices,
+        detected_units=len(all_ocr_tasks),
+        empty_ocr_units=empty_ocr_units,
+    )
+
+
+def finish_page(
+    prepared: PreparedPage,
+    output_path: str | Path | None = None,
+    config: Settings | None = None,
+    glossary: str | None = None,
+) -> Path:
+    """Translate, erase and render a prepared page, then save it."""
+    cfg = config or settings
+    image_path = prepared.image_path
+    image = prepared.image
+    units = prepared.units
+    inpaint_region_indices = prepared.inpaint_region_indices
+
+    if not units:
         out = _resolve_output_path(image_path, output_path, cfg)
         out.parent.mkdir(parents=True, exist_ok=True)
         _save_image(out, image)
         return out
-
-    _assign_render_context_regions(
-        units=[unit for unit in units if unit.bubble is None],
-        parent_regions=regions,
-        image=image,
-        text_mask=text_mask,
-    )
 
     # 4. Translate
     logger.debug("Step 3/4: Translating %d text segments...", len(units))
@@ -307,6 +355,7 @@ def translate_page(
         source_lang=cfg.source_lang,
         model=cfg.active_translation_model,
         constraints=[constraints[i] for i in reading_order],
+        glossary=glossary,
     )
     translated_texts = [""] * len(units)
     for position, unit_index in enumerate(reading_order):
@@ -535,10 +584,10 @@ def translate_page(
     logger.info(
         "Page coverage: detected=%d, OCR=%d, rendered=%d, "
         "OCR-empty=%d, render-failed=%d, filtered=%d.",
-        len(all_ocr_tasks),
+        prepared.detected_units,
         len(units),
         rendered_units,
-        empty_ocr_units,
+        prepared.empty_ocr_units,
         failed_render_units,
         skipped_units,
     )
@@ -580,14 +629,37 @@ def translate_directory(
     return translate_images(image_files, config=cfg)
 
 
+def build_page_glossary(
+    pages: list[PreparedPage],
+    config: Settings | None = None,
+) -> str | None:
+    """Character notes for a chapter, from the OCR text of its prepared pages.
+
+    One cheap model call over every page, so pages translated in parallel
+    agree on names, gender and pronouns. None for a single page.
+    """
+    cfg = config or settings
+    page_texts = [page.source_texts_in_reading_order() for page in pages]
+    if sum(1 for texts in page_texts if texts) < 2:
+        return None
+    return build_chapter_glossary(
+        page_texts,
+        source_lang=cfg.source_lang,
+        model=cfg.active_translation_model,
+    )
+
+
 def translate_images(
     image_files: list[str | Path],
     config: Settings | None = None,
 ) -> list[Path]:
     """
-    Translate a list of image files.
+    Translate a list of image files as one chapter.
 
-    Pages run in batches of up to MODAL_MAX_PARALLEL_PAGES parallel workers.
+    Every page is detected and OCR'd first, then one model call writes
+    character notes for the chapter, then every page is translated and
+    rendered with those notes. Both phases run in batches of up to
+    MODAL_MAX_PARALLEL_PAGES parallel workers.
     """
     cfg = config or settings
     files = [Path(f) for f in image_files]
@@ -597,59 +669,73 @@ def translate_images(
         logger.warning("No input images provided.")
         return []
 
-    results: list[Path] = []
-    tasks = list(enumerate(files, start=1))
-
-    def _translate_one(task: tuple[int, Path]) -> tuple[Path | None, Exception | None]:
-        i, img_path = task
-        started_at = time.monotonic()
-        logger.info("Page %d/%d started: %s", i, total, img_path.name)
-        try:
-            out = translate_page(img_path, config=cfg)
-            logger.info(
-                "Page %d/%d finished: %s -> %s (%.1fs)",
-                i,
-                total,
-                img_path.name,
-                out,
-                time.monotonic() - started_at,
-            )
-            return out, None
-        except Exception as e:
-            return None, e
-
-    max_workers = min(cfg.modal_max_parallel_pages, total)
-
-    if max_workers > 1 and total > 1:
-        total_batches = (total + max_workers - 1) // max_workers
+    max_workers = max(1, min(cfg.modal_max_parallel_pages, total))
+    if max_workers > 1:
         logger.info(
             "Using batched parallel page processing (%d workers per batch).",
             max_workers,
         )
-        for batch_index, start in enumerate(range(0, total, max_workers), start=1):
-            batch_tasks = tasks[start : start + max_workers]
-            logger.info(
-                "Starting batch %d/%d with %d page(s).",
-                batch_index,
-                total_batches,
-                len(batch_tasks),
-            )
-            with ThreadPoolExecutor(max_workers=len(batch_tasks)) as pool:
-                batch_results = list(pool.map(_translate_one, batch_tasks))
 
-            for (_, img_path), (out, error) in zip(batch_tasks, batch_results):
-                if out is not None:
-                    results.append(out)
-                elif error is not None:
-                    logger.error("Failed to process %s: %s", img_path.name, error)
-    else:
-        for task in tasks:
-            _, img_path = task
-            out, error = _translate_one(task)
-            if out is not None:
-                results.append(out)
-            elif error is not None:
-                logger.error("Failed to process %s: %s", img_path.name, error)
+    # Phase 1: detection and OCR.
+    def _prepare_one(task: tuple[int, Path]) -> PreparedPage | None:
+        i, img_path = task
+        started_at = time.monotonic()
+        logger.info("Page %d/%d reading: %s", i, total, img_path.name)
+        try:
+            prepared = prepare_page(img_path, config=cfg)
+        except Exception as e:
+            logger.error("Failed to process %s: %s", img_path.name, e)
+            return None
+        logger.info(
+            "Page %d/%d read: %s, %d line(s) (%.1fs)",
+            i,
+            total,
+            img_path.name,
+            len(prepared.units),
+            time.monotonic() - started_at,
+        )
+        return prepared
+
+    tasks = list(enumerate(files, start=1))
+    prepared_pages: list[PreparedPage | None] = []
+    for start in range(0, total, max_workers):
+        batch = tasks[start : start + max_workers]
+        with ThreadPoolExecutor(max_workers=len(batch)) as pool:
+            prepared_pages.extend(pool.map(_prepare_one, batch))
+
+    glossary = build_page_glossary(
+        [page for page in prepared_pages if page is not None], cfg
+    )
+
+    # Phase 2: translation, erasing and rendering.
+    def _finish_one(task: tuple[int, PreparedPage]) -> Path | None:
+        i, prepared = task
+        started_at = time.monotonic()
+        try:
+            out = finish_page(prepared, config=cfg, glossary=glossary)
+        except Exception as e:
+            logger.error("Failed to process %s: %s", prepared.image_path.name, e)
+            return None
+        logger.info(
+            "Page %d/%d finished: %s -> %s (%.1fs)",
+            i,
+            total,
+            prepared.image_path.name,
+            out,
+            time.monotonic() - started_at,
+        )
+        return out
+
+    finish_tasks = [
+        (i, page) for i, page in enumerate(prepared_pages, start=1) if page is not None
+    ]
+    prepared_pages.clear()
+    results: list[Path] = []
+    while finish_tasks:
+        # Finished pages leave the list, so their images can be freed.
+        batch, finish_tasks = finish_tasks[:max_workers], finish_tasks[max_workers:]
+        with ThreadPoolExecutor(max_workers=len(batch)) as pool:
+            results.extend(out for out in pool.map(_finish_one, batch) if out is not None)
 
     logger.info("\nDone! Translated %d/%d images.", len(results), total)
     return results
