@@ -128,7 +128,9 @@ def prepare_page(
     # Balloon-aware units first: one unit per balloon (or per model text
     # block outside balloons).  Glyphs claimed by neither fall back to the
     # legacy mask-morphology regions (mostly SFX / free lettering on art).
-    groups, residual_mask = group_text_by_bubbles(image, text_mask, detection.blocks)
+    groups, residual_mask = group_text_by_bubbles(
+        image, text_mask, detection.blocks, detection.bubbles
+    )
     group_regions = [_region_from_group(image, text_mask, g) for g in groups]
     legacy_regions: list[TextRegion] = []
     if cv2.countNonZero(residual_mask) > 0:
