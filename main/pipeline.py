@@ -262,6 +262,9 @@ def prepare_page(
             )
             if group.bubble is not None:
                 style_hint = "dialogue"
+                unit_region = _with_stray_marks(
+                    image, text_mask, unit_region, group.bubble, text
+                )
             else:
                 style_hint = _infer_unit_style(text, unit_region.w, unit_region.h)
                 if style_hint == "dialogue" and _is_short_colored_lettering(
@@ -3610,6 +3613,90 @@ def _region_from_group(image: np.ndarray, text_mask: np.ndarray, group: TextGrou
         cropped=image[y1:y2, x1:x2].copy(),
         mask=mask,
     )
+
+
+# The detector's mask can miss small marks of a balloon's text (the last dot
+# of a vertical "・・・"), which then stay under the English after erasing.
+_STRAY_MARK_MAX_SHARE = 0.45  # longest side, as a share of the glyph size
+_STRAY_MARK_REACH = 1.5  # glyph sizes from the masked glyphs
+_STRAY_MARK_INK_DROP = 80  # how much darker than the paper ink is
+_STRAY_MARK_RING_TOLERANCE = 40  # paper next to a mark differs less than this
+
+
+def _with_stray_marks(
+    image: np.ndarray,
+    text_mask: np.ndarray,
+    region: TextRegion,
+    bubble: BubbleMask,
+    text: str,
+) -> TextRegion:
+    """Grow a balloon unit's region over small marks its glyph mask missed.
+
+    A balloon's interior is plain paper, so a small dark blob next to the
+    masked glyphs, surrounded by paper, is part of the text: a dot, a dakuten.
+    """
+    ys, xs = np.nonzero(region.mask)
+    chars = sum(1 for ch in text if not ch.isspace())
+    if ys.size == 0 or chars == 0:
+        return region
+    gx1, gy1 = region.x + int(xs.min()), region.y + int(ys.min())
+    gx2, gy2 = region.x + int(xs.max()) + 1, region.y + int(ys.max()) + 1
+    glyph = ((gx2 - gx1) * (gy2 - gy1) / chars) ** 0.5
+    reach = int(round(glyph * _STRAY_MARK_REACH))
+    max_side = glyph * _STRAY_MARK_MAX_SHARE
+
+    box = (slice(bubble.y, bubble.y + bubble.h), slice(bubble.x, bubble.x + bubble.w))
+    gray = cv2.cvtColor(image[box], cv2.COLOR_BGR2GRAY)
+    page_text = text_mask[box] > 0
+    # Away from the outline, so no piece of it counts as a mark.
+    inside = cv2.erode(bubble.mask, np.ones((7, 7), np.uint8)) > 0
+    paper_pixels = gray[inside & ~page_text]
+    if paper_pixels.size == 0:
+        return region
+    paper = float(np.median(paper_pixels))
+    ink = ((gray < paper - _STRAY_MARK_INK_DROP) & inside).astype(np.uint8)
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(ink, connectivity=8)
+
+    page_h, page_w = image.shape[:2]
+    marks: list[tuple[int, int, int, int, int]] = []
+    for k in range(1, count):
+        x, y, w, h, area = (int(v) for v in stats[k])
+        if area < 4 or max(w, h) > max_side:
+            continue
+        # Dot-shaped: art strokes (hair, speed lines) are thin and long.
+        if max(w, h) > 2 * min(w, h) or area < 0.5 * w * h:
+            continue
+        blob = labels == k
+        if page_text[blob].any():
+            continue  # already some unit's glyphs
+        px, py = bubble.x + x, bubble.y + y
+        # In line with the text: in a column's line or in a row's line.
+        cx, cy = px + w / 2.0, py + h / 2.0
+        in_column = gx1 <= cx <= gx2 and gy1 - reach <= cy <= gy2 + reach
+        in_row = gy1 <= cy <= gy2 and gx1 - reach <= cx <= gx2 + reach
+        if not (in_column or in_row):
+            continue
+        # Clean paper all around. A piece of an art stroke (in a balloon over
+        # the art) always has more ink or shading right next to it.
+        ring = cv2.dilate(blob.astype(np.uint8), np.ones((7, 7), np.uint8)) > 0
+        ring &= ~cv2.dilate(blob.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)
+        if not ring.any() or np.abs(gray[ring].astype(np.int16) - paper).max() >= _STRAY_MARK_RING_TOLERANCE:
+            continue
+        marks.append((k, px, py, w, h))
+    if not marks:
+        return region
+
+    x1 = max(0, min([region.x] + [m[1] - 2 for m in marks]))
+    y1 = max(0, min([region.y] + [m[2] - 2 for m in marks]))
+    x2 = min(page_w, max([region.x + region.w] + [m[1] + m[3] + 2 for m in marks]))
+    y2 = min(page_h, max([region.y + region.h] + [m[2] + m[4] + 2 for m in marks]))
+    mask = np.zeros((y2 - y1, x2 - x1), dtype=np.uint8)
+    mask[region.y - y1 : region.y - y1 + region.h, region.x - x1 : region.x - x1 + region.w] = region.mask
+    for k, px, py, w, h in marks:
+        blob = labels[py - bubble.y : py - bubble.y + h, px - bubble.x : px - bubble.x + w] == k
+        mask[py - y1 : py - y1 + h, px - x1 : px - x1 + w][blob] = 255
+    logger.debug("Balloon text at (%d,%d): %d stray mark(s) added to the erase mask.", region.x, region.y, len(marks))
+    return TextRegion(x=x1, y=y1, w=x2 - x1, h=y2 - y1, cropped=image[y1:y2, x1:x2].copy(), mask=mask)
 
 
 def _ocr_view_of_group_region(region: TextRegion, text_mask: np.ndarray) -> TextRegion:
