@@ -236,4 +236,65 @@ _ZOOM_VIEWER_JS = r"""
 })();
 """
 
-CUSTOM_HEAD = f"<script>{_ZOOM_VIEWER_JS}</script>"
+# Popup placement inside the Spaces iframe.
+#
+# Popups are a fixed overlay with the card in the middle. On Hugging Face the
+# iframe is as tall as the whole page, so "the middle" can be far off screen
+# on a long page (and a phone's bottom sheet ends up at the very bottom). The
+# app cannot read the parent page's scroll position, but the click or drop
+# that opened a popup happened where the user is looking. So inside an iframe
+# the card opens next to that point.
+_POPUP_PLACEMENT_JS = r"""
+(() => {
+  if (window.mtPopupPlacement || window.self === window.top) return;
+  window.mtPopupPlacement = true;
+
+  const MARGIN = 16;
+  let lastY = null;
+  const remember = (event) => {
+    lastY = event.clientY;
+  };
+  document.addEventListener("pointerdown", remember, true);
+  document.addEventListener("drop", remember, true);
+
+  function place(overlay) {
+    const card = overlay.querySelector(".auth-modal-card");
+    if (!card || lastY === null) return;
+    // Gradio Columns are column flexboxes: the vertical axis is justify.
+    const column = getComputedStyle(overlay).flexDirection.startsWith("column");
+    overlay.style.setProperty(column ? "justify-content" : "align-items", "flex-start", "important");
+    card.style.setProperty("border-radius", "20px", "important");
+    const room = overlay.clientHeight;
+    const height = card.offsetHeight;
+    const top = Math.max(MARGIN, Math.min(lastY - height / 2, room - height - MARGIN));
+    card.style.marginTop = Math.round(top) + "px";
+  }
+
+  let pending = false;
+  function check() {
+    pending = false;
+    for (const overlay of document.querySelectorAll(".auth-modal-overlay")) {
+      // offsetParent is always null for fixed elements, so use the boxes.
+      const open = !overlay.classList.contains("hide") && overlay.getClientRects().length > 0;
+      if (open && overlay.dataset.mtPlaced !== "1") {
+        overlay.dataset.mtPlaced = "1";
+        place(overlay);
+      } else if (!open) {
+        delete overlay.dataset.mtPlaced;
+      }
+    }
+  }
+  new MutationObserver(() => {
+    if (pending) return;
+    pending = true;
+    requestAnimationFrame(check);
+  }).observe(document.documentElement, {
+    subtree: true,
+    childList: true,
+    attributes: true,
+    attributeFilter: ["class", "style"],
+  });
+})();
+"""
+
+CUSTOM_HEAD = f"<script>{_ZOOM_VIEWER_JS}</script><script>{_POPUP_PLACEMENT_JS}</script>"
