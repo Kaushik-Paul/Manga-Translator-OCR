@@ -299,12 +299,18 @@ def translate_page(
         _build_translation_constraint(unit)
         for unit in units
     ]
-    translated_texts = translate_texts(
-        source_texts,
+    # The model reads the page in manga order, so each line has its scene
+    # context (who speaks, who is talked about) before and after it.
+    reading_order = _manga_reading_order(units)
+    translated_in_order = translate_texts(
+        [source_texts[i] for i in reading_order],
         source_lang=cfg.source_lang,
         model=cfg.active_translation_model,
-        constraints=constraints,
+        constraints=[constraints[i] for i in reading_order],
     )
+    translated_texts = [""] * len(units)
+    for position, unit_index in enumerate(reading_order):
+        translated_texts[unit_index] = translated_in_order[position]
     # Light sanitization: only block CJK leakage, let renderer handle sizing
     translated_texts = [
         _sanitize_translated_text(text=text)
@@ -1041,6 +1047,39 @@ def _crop_has_neutral_dialogue_surface(crop: np.ndarray) -> bool:
         return float(np.median(sat)) <= 48
 
     return False
+
+
+def _manga_reading_order(units: list[RenderTextUnit]) -> list[int]:
+    """Unit indices in rough manga reading order.
+
+    Units are grouped into rows from top to bottom; a unit joins a row when it
+    overlaps the row's first unit vertically by at least half of the shorter
+    height. Each row reads right to left.
+    """
+    boxes = sorted(
+        (
+            (index, unit.region.x, unit.region.y, unit.region.x + unit.region.w,
+             unit.region.y + unit.region.h)
+            for index, unit in enumerate(units)
+        ),
+        key=lambda box: box[2],
+    )
+    rows: list[tuple[int, int, list[tuple[int, int, int, int, int]]]] = []
+    for box in boxes:
+        _, _, y1, _, y2 = box
+        for top, bottom, members in rows:
+            overlap = min(bottom, y2) - max(top, y1)
+            if overlap >= 0.5 * max(1, min(bottom - top, y2 - y1)):
+                members.append(box)
+                break
+        else:
+            rows.append((y1, y2, [box]))
+
+    order: list[int] = []
+    for _, _, members in rows:
+        members.sort(key=lambda box: -(box[1] + box[3]))
+        order.extend(box[0] for box in members)
+    return order
 
 
 def _build_translation_constraint(unit: RenderTextUnit) -> TranslationConstraint:
