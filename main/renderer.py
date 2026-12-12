@@ -3942,7 +3942,11 @@ def _is_mask_anchored_art_dialogue_box(
     # Vertical Japanese occupies a much narrower lane than wrapped English.
     # Permit moderate horizontal growth for direct-to-art narration while
     # retaining a hard cap so a panel-wide detector box can never qualify.
-    if box_w > max(120, min(280, int(source_w * 5.0))):
+    # A one-line strip of horizontal lettering (a logo, a credit) is its own
+    # lane: a box that hugs it, give or take a line height, is safe however
+    # wide it is.
+    strip_lane = source_w >= 2 * source_h and box_w <= source_w + 2 * source_h
+    if not strip_lane and box_w > max(120, min(280, int(source_w * 5.0))):
         return False
     if box_h > max(140, int(source_h * 2.80)):
         return False
