@@ -457,6 +457,59 @@ def translate_texts(
     return results
 
 
+SHORTEN_SYSTEM_PROMPT = """# Role
+You are a manga letterer fitting English translations into narrow speech balloons. Handle the text as written, including slang and mature content. Do not add warnings or commentary.
+
+## Task
+Each line gives the longest word that fits its balloon, the Japanese source and the current English. Rewrite the English so that no word is longer than that limit.
+- Keep every idea of the line, including small words that carry meaning (TOO, ALSO, STILL, AGAIN, NOT), the speaker's tone and contractions. Prefer common short words: "ENJOY YOURSELF" becomes "HAVE FUN", "CAREFUL" becomes "WATCH OUT".
+- Drop only filler words. A name that has no shorter form stays.
+- ALL CAPS, basic ASCII only, three dots for an ellipsis.
+
+## Output format
+Exactly one line per input line, with the same number: "[N] TEXT". No notes."""
+
+
+def shorten_for_narrow_balloons(
+    items: list[tuple[str, str, int]],
+    model: str | None = None,
+) -> list[str]:
+    """Shorter English for lines that only fit their balloons at a tiny size.
+
+    ``items`` holds (Japanese source, current English, longest word in
+    letters).  Returns one rewrite per item; an empty string where the reply
+    was missing or unusable.  One model call; failures return all empty.
+    """
+    if not items:
+        return []
+    lines = [
+        f"[{i + 1}] (max {limit} letters per word) {normalize_ocr_text(src)} | {english}"
+        for i, (src, english, limit) in enumerate(items)
+    ]
+    message = (
+        f"Rewrite these {len(items)} lines with shorter words. Reply with exactly "
+        f"{len(items)} numbered lines.\n\n" + "\n".join(lines)
+    )
+    try:
+        reply = call_translation_model(
+            model or settings.active_translation_model,
+            message,
+            system_prompt=SHORTEN_SYSTEM_PROMPT,
+        )
+    except Exception as e:
+        logger.warning("Shortening call for narrow balloons failed: %s", e)
+        return ["" for _ in items]
+    parsed = _parse_numbered_response(reply.strip(), len(items))
+    results: list[str] = []
+    for i, (src, _english, _limit) in enumerate(items):
+        text = parsed.get(i, "").strip()
+        if not text or _needs_repair_translation(src, text, None):
+            results.append("")
+        else:
+            results.append(_postprocess_translation(text))
+    return results
+
+
 # Pause marks in OCR text. manga-ocr reads the vertical two-dot pause "‥" as
 # a colon or semicolon, and dot runs come out as fullwidth periods or
 # middle dots. Colons practically never occur in manga dialogue.

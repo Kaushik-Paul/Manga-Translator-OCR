@@ -28,10 +28,16 @@ from .renderer import (
     detect_text_color,
     fit_repeated_sfx_to_line,
     inpaint_text_region,
+    bubble_text_size,
     render_text_in_bubble,
     render_text_on_image,
 )
-from .translator import TranslationConstraint, build_chapter_glossary, translate_texts
+from .translator import (
+    TranslationConstraint,
+    build_chapter_glossary,
+    shorten_for_narrow_balloons,
+    translate_texts,
+)
 
 logger = logging.getLogger(__name__)
 _IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tiff"}
@@ -492,6 +498,9 @@ def finish_page(
     rendered_units = 0
     failed_render_units = 0
     bubble_avoid = _bubble_avoid_masks(units, renderable_unit_mask, image.shape[:2])
+    translated_texts = _shorten_narrow_balloon_lines(
+        units, translated_texts, renderable_unit_mask, bubble_avoid, image.shape[0], cfg
+    )
     for unit_idx, (unit, translated, can_render) in enumerate(
         zip(units, translated_texts, renderable_unit_mask)
     ):
@@ -3962,6 +3971,88 @@ def _bubble_context_region(
         cropped=image[y1:y2, x1:x2].copy(),
         mask=text_mask[y1:y2, x1:x2].copy(),
     )
+
+
+# A balloon line that renders under this factor of the readable minimum gets
+# one shortening request (one model call per page for all such lines); the
+# rewrite is kept only when it renders this much bigger.
+_SHORTEN_SIZE_FACTOR = 1.25
+_SHORTEN_GAIN = 1.15
+_MIN_SHORTEN_WORD = 4
+
+
+def _balloon_text_size(
+    unit: RenderTextUnit, text: str, avoid_mask: np.ndarray | None, page_h: int
+) -> int:
+    bubble = unit.bubble
+    assert bubble is not None
+    return bubble_text_size(
+        text,
+        bubble.x,
+        bubble.y,
+        bubble.mask,
+        page_h,
+        max_font_size=_balloon_font_cap(unit, bubble, page_h),
+        avoid_mask=avoid_mask,
+        text_center=_region_glyph_center(unit.region),
+    )
+
+
+def _shorten_narrow_balloon_lines(
+    units: list[RenderTextUnit],
+    texts: list[str],
+    renderable: list[bool],
+    avoid_masks: dict[int, np.ndarray],
+    page_h: int,
+    cfg: Settings,
+) -> list[str]:
+    """Shorter wording for balloon lines that fit only near the floor size.
+
+    In a narrow balloon the longest word sets the size ("YOURSELF" in an
+    89 px balloon), and the first translation pass ignores width hints.  A
+    focused follow-up asks for words a few letters shorter.
+    """
+    floor = bubble_min_font_size(page_h)
+    candidates: list[tuple[int, int, int]] = []
+    for idx, (unit, text, ok) in enumerate(zip(units, texts, renderable)):
+        if not ok or unit.bubble is None or unit.style_hint == "sfx":
+            continue
+        words = re.findall(r"[A-Za-z']+", text)
+        longest = max((len(w) for w in words), default=0)
+        if longest <= _MIN_SHORTEN_WORD:
+            continue
+        size = _balloon_text_size(unit, text, avoid_masks.get(idx), page_h)
+        if size >= floor * _SHORTEN_SIZE_FACTOR:
+            continue
+        candidates.append((idx, size, max(_MIN_SHORTEN_WORD, longest - 2)))
+    if not candidates:
+        return texts
+
+    rewrites = shorten_for_narrow_balloons(
+        [(units[idx].source_text, texts[idx], limit) for idx, _, limit in candidates],
+        model=cfg.active_translation_model,
+    )
+    result = list(texts)
+    for (idx, size, limit), rewrite in zip(candidates, rewrites):
+        rewrite = _sanitize_translated_text(text=rewrite) if rewrite else ""
+        new_size = (
+            _balloon_text_size(units[idx], rewrite, avoid_masks.get(idx), page_h)
+            if rewrite
+            else 0
+        )
+        keep = new_size > 0 and new_size >= max(size * _SHORTEN_GAIN, size + 2)
+        logger.debug(
+            "  Narrow balloon line (size %d, max %d letters): '%s' -> '%s' (size %d)%s",
+            size,
+            limit,
+            texts[idx][:50],
+            rewrite[:50],
+            new_size,
+            "" if keep else ", kept the original",
+        )
+        if keep:
+            result[idx] = rewrite
+    return result
 
 
 def _bubble_clip_for_region(
