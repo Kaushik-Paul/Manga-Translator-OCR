@@ -22,11 +22,6 @@ The detector mask misses small parts of lettering: the dots after it ("ジャリ
 - Tried: adding to the LaMa mask the near-black and near-white bits that touch it and are smaller than a glyph. It fixed dotei2/3, but took in dark hair next to ガチャッ (dotei2/23, repainted orange) and the white outlines of neighbouring untouched lettering (ゾ and は on almarosso/26, half erased). Near-white only, closer and smaller: still half erased は and ゾ. Not merged.
 - Likely fix: the balloon-only `_with_stray_marks` idea for lettering: add blobs in line with the column (dots, glyph ends) within about 1.5 glyph sizes, and never a blob that belongs to another detected text region.
 
-### SFX translations are tiny next to big vertical lettering
-A tall SFX column gets a small horizontal English word: "CREAK" for the big キィッ on dotei2/5 and dotei2/23, "RUSTLE..." for カララ on dotei2/3. Rule 2 (text size follows the source).
-- `_render_vertical_sfx` only runs after every other render failed.
-- Likely fix: for a column at least 2.2x taller than wide, use the vertical render first when the horizontal render's size is under about half the source glyph size.
-
 ### Small text in big see-through balloons
 dosei/41: "COMMAND MODE!" is size 19 in a 149x373 balloon, "I WONDER IF IT'LL WORK ON ME" size 19 in a 134x289 one, while the source glyphs are about 35 px.
 - Look at the balloon mask the flood fill gives these translucent balloons (narrow strips that follow the glyph columns) and at `_balloon_font_cap`.
