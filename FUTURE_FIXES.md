@@ -36,9 +36,9 @@ Tall thin balloons only fit one short word per line, so long words push the size
 - Tried: a "narrow: words of max N letters" hint in the line tag. The flash model ignored it (still "GOOD EVENING~", "YOURSELF").
 - Likely fix: one focused follow-up LLM call, only for lines whose render fell to the floor size, asking for a shorter version with that word-length limit.
 
-### Erasing a glyph fused with the balloon outline breaks the outline
-hige/7: the left stroke of "はぁ" touches the balloon outline, so the erase removes part of the outline and leaves a grey smear, and "HAAH" touches the edge.
-- Likely fix: in `_bubble_clip_for_region`, keep a few pixels inside the balloon outline out of the erase mask, even where the glyph footprint reaches it.
+### Unsure readings of lettering inside a false balloon get translated
+hige/7: the プルル lettering on the art sits in a 345x695 "balloon" (the bubble estimate covers the art), is read as "それではなく、" at confidence 0.44 and becomes "IT'S NOT THAT...". The erase leaves smudges on the skin. The 0.6 confidence floor (`_MIN_LETTERING_OCR_CONFIDENCE`) only applies outside balloons.
+- Likely fix: apply the floor to short balloon readings too when the balloon is much bigger than its text, or when the reading is under about 0.5.
 
 ## Low
 
