@@ -323,7 +323,8 @@ def inpaint_text_region(
     if clip_mask is not None and clip_mask.shape[:2] == mask.shape[:2]:
         mask[clip_mask == 0] = 0
 
-    paper_fill = _paper_fill_color(region, mask)
+    inside = None if clip_mask is None or clip_mask.shape[:2] != mask.shape[:2] else clip_mask > 0
+    paper_fill = _paper_fill_color(region, mask, inside=inside)
     if paper_fill is not None:
         # Speech bubbles and narration boxes are cleaner when the detected text
         # is painted back to the local paper colour before a small inpaint pass.
@@ -333,7 +334,12 @@ def inpaint_text_region(
         # Where the text sat on a wide non-paper surface (a translucent
         # balloon over art, a panel-border band), continue that surface
         # instead of stamping paper-coloured patches.
-        surface = _surface_background(region, mask, paper_fill)
+        surface = _surface_background(
+            region,
+            mask,
+            paper_fill,
+            inside=inside,
+        )
         if surface is not None:
             deviation = np.max(
                 np.abs(surface.astype(np.int16) - paper_fill.astype(np.int16)), axis=2
@@ -361,7 +367,10 @@ _SURFACE_DIFF = 18
 
 
 def _surface_background(
-    region: NDArray, mask: NDArray, paper_fill: np.ndarray
+    region: NDArray,
+    mask: NDArray,
+    paper_fill: np.ndarray,
+    inside: NDArray | None = None,
 ) -> NDArray | None:
     """Background behind ``mask`` rebuilt from wide non-paper surfaces.
 
@@ -373,6 +382,10 @@ def _surface_background(
     Neither does anything that can only be reached from the text by crossing
     such ink, e.g. art outside the balloon outline.  This avoids the black
     smears that whole-mask Telea used to drag in from outlines.
+
+    ``inside`` (a balloon interior) limits the sources further: a gap or a
+    faint stretch in the outline must not let the art around a balloon
+    count as the surface its text was printed on.
     """
     erase = mask > 0
     gray = cv2.cvtColor(region, cv2.COLOR_BGR2GRAY)
@@ -395,6 +408,8 @@ def _surface_background(
         > 0
     )
     sources = ~erase & ~ink & ((diff <= _SURFACE_DIFF) | wide)
+    if inside is not None:
+        sources &= inside
     _, labels = cv2.connectedComponents((sources | erase).astype(np.uint8), connectivity=4)
     touching = np.unique(labels[erase])
     reachable = np.isin(labels, touching[touching > 0]) & sources
@@ -531,8 +546,15 @@ def _complete_inpaint_mask(region: NDArray, mask: NDArray) -> NDArray:
     )
 
 
-def _paper_fill_color(region: NDArray, mask: NDArray) -> np.ndarray | None:
-    """Return a local BGR paper colour for bright low-saturation text surfaces."""
+def _paper_fill_color(
+    region: NDArray, mask: NDArray, inside: NDArray | None = None
+) -> np.ndarray | None:
+    """Return a local BGR paper colour for bright low-saturation text surfaces.
+
+    ``inside`` (a balloon interior) limits the sample: around tight text the
+    region crop is mostly the art outside the balloon, and a grey backdrop
+    would otherwise become the balloon's paper colour.
+    """
     if region is None or region.size == 0 or len(region.shape) != 3:
         return None
     if mask.shape[:2] != region.shape[:2]:
@@ -541,6 +563,8 @@ def _paper_fill_color(region: NDArray, mask: NDArray) -> np.ndarray | None:
     gray = cv2.cvtColor(region, cv2.COLOR_BGR2GRAY)
     hsv = cv2.cvtColor(region, cv2.COLOR_BGR2HSV)
     outside = mask == 0
+    if inside is not None:
+        outside &= inside
     paper = outside & (gray >= 188) & (hsv[:, :, 1] <= 70)
     paper_count = int(np.sum(paper))
     area = max(1, region.shape[0] * region.shape[1])
