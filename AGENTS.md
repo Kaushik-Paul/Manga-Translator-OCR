@@ -148,6 +148,7 @@ Every page costs Modal compute and LLM tokens, and takes time.
 `FUTURE_FIXES.md` in the project root lists known problems worth fixing later, each with an example page and a likely fix. Keep it current as part of every task:
 - Check it before starting quality work.
 - When you find a problem you can't fix in the current task, or an idea worth trying later, add an entry.
+- File every entry under a severity heading: `High`, `Medium` or `Low` (defined at the top of the file). Most valuable first within a severity. When new findings change how bad an entry is, move it. Unless the user picks one, work on High entries first.
 - When a fix is merged, or a change makes an entry no longer true, delete that entry in the same PR.
 - Ideas the user has decided against are listed under "Decided against"; don't add them back.
 
