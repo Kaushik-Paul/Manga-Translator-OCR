@@ -647,6 +647,48 @@ def _share_inside_box(fill: _Fill, box_fill: _Fill) -> float:
     return inside / max(1, fill.area)
 
 
+# A fill with less than this share of its pixels inside its detected balloon
+# box leaked out through the outline (or a side drawn without one) and is
+# clipped to the box.
+_MIN_FILL_SHARE_IN_BOX = 0.8
+# A box with this share of its area inside a higher-scoring box is a stray
+# box over part of that balloon.
+_STRAY_BOX_SHARE = 0.8
+
+
+def _clip_fill_to_box(
+    fill: _Fill, box_idx: int, boxes: list[DetectedBlock]
+) -> _Fill | None:
+    """``fill`` cut to its balloon box when much of it leaked out.
+
+    Not when a higher-scoring box holds this one: then it is a stray box over
+    part of a bigger balloon (one of its two columns), and the fill is right.
+    """
+    box = boxes[box_idx]
+    for i, other in enumerate(boxes):
+        if i == box_idx or other.score <= box.score:
+            continue
+        iw = max(0, min(box.x2, other.x2) - max(box.x1, other.x1))
+        ih = max(0, min(box.y2, other.y2) - max(box.y1, other.y1))
+        if iw * ih >= _STRAY_BOX_SHARE * box.w * box.h:
+            return None
+    fx1, fy1 = max(fill.x, box.x1), max(fill.y, box.y1)
+    fx2 = min(fill.x + fill.mask.shape[1], box.x2)
+    fy2 = min(fill.y + fill.mask.shape[0], box.y2)
+    if fx2 <= fx1 or fy2 <= fy1:
+        return None
+    inside = fill.mask[fy1 - fill.y : fy2 - fill.y, fx1 - fill.x : fx2 - fill.x]
+    if np.count_nonzero(inside) >= _MIN_FILL_SHARE_IN_BOX * fill.area:
+        return None
+    logger.debug(
+        "Layout: fill at (%d,%d) leaks out of balloon box %s; clipped to it.",
+        fill.x,
+        fill.y,
+        (box.x1, box.y1, box.x2, box.y2),
+    )
+    return _Fill(x=fx1, y=fy1, mask=inside.copy(), valid=fill.valid)
+
+
 def _apply_bubble_boxes(
     bubbles: list[DetectedBlock],
     all_fills: list[_Fill],
@@ -737,6 +779,16 @@ def _apply_bubble_boxes(
         for f, per_box in by_fill.items()
         if sum(1 for px in per_box.values() if px >= _MIN_SPLIT_SHARE * fill_pixels[f]) >= 2
     }
+
+    # A fill whose glyphs all sit in one detected balloon but which spreads
+    # far outside it leaked through the outline: keep only its part inside.
+
+    for f, per_box in by_fill.items():
+        if f in split_fills or len(per_box) != 1 or sum(per_box.values()) < fill_pixels[f]:
+            continue
+        clipped = _clip_fill_to_box(all_fills[f], next(iter(per_box)), boxes)
+        if clipped is not None:
+            all_fills[f] = clipped
 
     for c in comps:
         box_idx = box_of[c]

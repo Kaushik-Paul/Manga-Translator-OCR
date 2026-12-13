@@ -27,10 +27,6 @@ Tall thin balloons fit one short word per line, so the longest word sets the siz
 - Tried: a "narrow: words of max N letters" hint in the line tag. The flash model ignored it (still "GOOD EVENING~", "YOURSELF").
 - Likely fix: one focused follow-up LLM call, only for lines whose render is near the floor size, asking for a shorter version with that word-length limit.
 
-### Balloon fill leaks onto the art next to a big balloon
-hige/7: the interior of the balloon "YOU'RE GETTING TURNED ON BY YOUR OWN MOTHER..." (259x538) reaches past its left outline, so the first letters of "YOU'RE", "GETTING" and "TURNED" sit on the woman's hair. Same on master before the condensed-face change, a little more visible with bigger text.
-- Look at the fill and `_include_text_footprint` for this balloon; the bubble detector's box may also clip it.
-
 ## Low
 
 ### Straightened titles on coloured art have nowhere to render
