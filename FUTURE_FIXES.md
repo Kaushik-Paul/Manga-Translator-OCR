@@ -19,10 +19,6 @@ White-outlined lettering drawn over the art (no balloon) leaves white patches, g
 - Tried: skipping the paper fill when the ring beyond the glyphs is not mostly paper (`clip_mask is None` units only). White patches became grey smears dragged from the panel border and gutter. Mixed, not merged.
 - Likely fix: an ML inpainter (LaMa, as in comic-translate and manga-image-translator) on Modal for balloon-less lettering. Until then, leaving lettering that touches a panel border untouched may beat a smeared erase.
 
-### Tilted text is misread and translated as nonsense
-OCR of rotated lettering gives plausible but wrong Japanese. dosei/2: the tilted book cover "君もポッターになれる！" is read as "しかし、リストに毛もポイントできない。" (conf 0.56) and rendered as "BUT I CAN'T GET A SINGLE POINT ON MY LIST". The short-reading confidence gate does not catch long readings.
-- Likely fix: deskew a block before OCR when its glyphs lie on a slanted line (fit a line through the glyph components, rotate the crop). Or leave balloon-less readings under 0.6 untouched at any length, after checking it does not drop good narration.
-
 ## Medium
 
 ### SFX translations are tiny next to big vertical lettering
@@ -49,8 +45,12 @@ hige/7: the left stroke of "はぁ" touches the balloon outline, so the erase re
 ## Low
 
 ### Trailing dots of SFX stay behind
-The detector mask misses the small dots after lettering, so they stay when the rest is erased: "ジャリ。。" on dotei2/5, "カララ。。。" on dotei2/3, "ザザ：" on dotei2/23.
+The detector mask misses the small dots after lettering, so they stay when the rest is erased: "ジャリ。。" on dotei2/5, "カララ。。。" on dotei2/3, "ザザ：" on dotei2/23. The same happens to a last glyph: the "に" ending dosei/2's slanted cover line stays as a white hook.
 - Likely fix: the balloon-only `_with_stray_marks` idea for lettering: add dot-shaped blobs in line with the column, within about 1.5 glyph sizes, to the erase mask.
 
 ### Smudge where translucent balloons overlap
 dosei/2: an orange ghost appears in the "昨日もコンビニのお姉さんに…" balloon where it overlaps the "マジだって！" balloon. Likely from `_surface_background` sampling the wrong surface.
+
+### Straightened titles on coloured art have nowhere to render
+dosei/2: the slanted cover title "魔法使い入門" is now read correctly ("INTRO TO MAGIC USE"), but the renderer finds no safe surface on the teal cover (`no safe non-bubble surface`) and restores the Japanese. The reading also misses "魔", which a see-through balloon covers.
+- Likely fix: for a straightened unit, render the English rotated by the same slant over the erased glyphs, as `_render_vertical_sfx` does for columns.
