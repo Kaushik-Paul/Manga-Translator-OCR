@@ -22,14 +22,14 @@ The detector mask misses small parts of lettering: the dots after it ("ジャリ
 - Tried: adding to the LaMa mask the near-black and near-white bits that touch it and are smaller than a glyph. It fixed dotei2/3, but took in dark hair next to ガチャッ (dotei2/23, repainted orange) and the white outlines of neighbouring untouched lettering (ゾ and は on almarosso/26, half erased). Near-white only, closer and smaller: still half erased は and ゾ. Not merged.
 - Likely fix: the balloon-only `_with_stray_marks` idea for lettering: add blobs in line with the column (dots, glyph ends) within about 1.5 glyph sizes, and never a blob that belongs to another detected text region.
 
-### Small text in big see-through balloons
-dosei/41: "COMMAND MODE!" is size 19 in a 149x373 balloon, "I WONDER IF IT'LL WORK ON ME" size 19 in a 134x289 one, while the source glyphs are about 35 px.
-- Look at the balloon mask the flood fill gives these translucent balloons (narrow strips that follow the glyph columns) and at `_balloon_font_cap`.
-
-### Narrow balloons force small text
-Tall thin balloons only fit one short word per line, so long words push the size to the floor: dotei2/3 "YOU SHOULD JUST ENJOY YOURSELF TOO." (89 px wide) and "THE NIGHT ROADS ARE DARK, SO BE CAREFUL." (106 px) render at size 14.
+### Narrow balloons still force small text
+Tall thin balloons fit one short word per line, so the longest word sets the size. Since the condensed face (CCWildWordsRoman) takes over near the floor size, dotei2/3 "THE NIGHT ROADS ARE DARK, SO BE CAREFUL." (106 px wide) went from 14 to 17 and dosei/41 "COMMAND MODE!" (149 px) from 19 to 24, still well under the ~40 px source glyphs.
 - Tried: a "narrow: words of max N letters" hint in the line tag. The flash model ignored it (still "GOOD EVENING~", "YOURSELF").
-- Likely fix: one focused follow-up LLM call, only for lines whose render fell to the floor size, asking for a shorter version with that word-length limit.
+- Likely fix: one focused follow-up LLM call, only for lines whose render is near the floor size, asking for a shorter version with that word-length limit.
+
+### Balloon fill leaks onto the art next to a big balloon
+hige/7: the interior of the balloon "YOU'RE GETTING TURNED ON BY YOUR OWN MOTHER..." (259x538) reaches past its left outline, so the first letters of "YOU'RE", "GETTING" and "TURNED" sit on the woman's hair. Same on master before the condensed-face change, a little more visible with bigger text.
+- Look at the fill and `_include_text_footprint` for this balloon; the bubble detector's box may also clip it.
 
 ### Unsure readings of lettering inside a false balloon get translated
 hige/7: the プルル lettering on the art sits in a 345x695 "balloon" (the bubble estimate covers the art), is read as "それではなく、" at confidence 0.44 and becomes "IT'S NOT THAT...". The erase leaves smudges on the skin. The 0.6 confidence floor (`_MIN_LETTERING_OCR_CONFIDENCE`) only applies outside balloons.
