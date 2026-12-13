@@ -6,7 +6,7 @@ Manga Translator OCR is an end-to-end pipeline that translates Japanese manga/do
 1. **Detection** — `comic-text-detector` ONNX model (on Modal) finds text regions and produces a pixel-level mask; in the same Modal call an RT-DETR-v2 bubble detector (`ogkalu/comic-text-and-bubble-detector`, as in comic-translate) returns speech balloon boxes
 2. **OCR** — `manga-ocr` (on Modal) extracts Japanese text from each region (supports vertical text, furigana, varied fonts)
 3. **Translation** — Batch call to an OpenAI-compatible LLM endpoint; includes a repair pass for broken outputs
-4. **Inpainting** — OpenCV Telea algorithm erases original Japanese text using the ML mask
+4. **Inpainting** — the ML mask's text is erased with a paper fill plus OpenCV Telea; lettering drawn over the art (no balloon) is then rebuilt with LaMa (on Modal)
 5. **Rendering** — PIL renders translated English text into the cleaned bubble using comic fonts
 
 ## Entry Points
@@ -15,7 +15,7 @@ Manga Translator OCR is an end-to-end pipeline that translates Japanese manga/do
 
 ## Deployment Targets
 - Hugging Face Spaces (Gradio deploy) or a local run of the UI/CLI
-- Modal.com always runs detection and OCR. There is no local inference path, so the app needs Modal credentials and both Modal services deployed
+- Modal.com always runs detection, OCR and LaMa inpainting. There is no local inference path, so the app needs Modal credentials and the three Modal services deployed
 
 ## Key Constraints
 - Source language is Japanese only (`source_lang = "ja"`)
@@ -33,6 +33,7 @@ manga-translator-ocr/
 │   ├── config.py                # Settings dataclass, .env loading, singleton `settings`
 │   ├── pipeline.py              # Core orchestrator: detection → OCR → translate → inpaint → render
 │   ├── detector.py              # ModalTextDetector (Modal client + mask region extraction), TextRegion dataclass
+│   ├── inpainter.py             # ModalInpainter (LaMa Modal client for lettering on the art)
 │   ├── ocr.py                   # ModalOCREngine (Modal client + crop preprocessing/scoring)
 │   ├── translator.py            # LLM prompting, batch translation, repair pass
 │   ├── model_client.py          # OpenAI-compatible chat-completions client
@@ -42,6 +43,7 @@ manga-translator-ocr/
 │   ├── scripts/                 # Deployment and utility scripts
 │   │   ├── modal_ocr_service.py     # Modal CPU OCR service definition
 │   │   ├── modal_detector_service.py # Modal detector service definition
+│   │   ├── modal_inpaint_service.py  # Modal LaMa inpainting service definition
 │   │   └── deploy_space.py          # Deploy to both HF Spaces (holds their README metadata)
 │   └── ui/                      # Gradio UI components
 │       ├── gradio_app.py        # Full Gradio Blocks app, event handlers, global state
@@ -169,6 +171,7 @@ Every page costs Modal compute and LLM tokens, and takes time.
 - Balloon text that fits at no size is tried once more without tildes and without its trailing "..." or "!?" run (`_without_flourish`): "GOOD EVENING~" does not fit a 66 px balloon, "GOOD EVENING" does. Plain words beat leaving the Japanese.
 - Balloon text position: `render_text_in_bubble` centres the lines on the balloon interior's centroid, unless that is more than 15% of the balloon's width or height away from the source glyphs' centre (`text_center`). Then the fill leaked out of the balloon (for example into the white outline of an SFX below it), and the text is centred on the glyphs, which always sit in the real balloon.
 - Stray marks in balloons: the detector's mask can miss a small mark of a balloon's text (the last dot of a vertical "・・・"). `_with_stray_marks` adds to a balloon unit's erase mask any dot-shaped dark blob in line with its glyphs (within 1.5 glyph sizes), at most 0.45 glyph sizes long and with clean paper all around. The paper check keeps art strokes out in balloons drawn over the art.
+- LaMa for lettering on the art: Telea cannot rebuild art under thick lettering (white patches, smears across panel borders). `finish_page` still erases every unit with the paper fill + Telea and lays out all text on that image, because the renderers read the erased pixels to place text and LaMa's rebuilt lines change those decisions (text moved or shrank when the renderers saw LaMa's output). Then one Modal call (`inpainter.py`, the manga LaMa ONNX from comic-translate) rebuilds the balloon-less units' erase masks, and those pixels replace the Telea ones wherever no text was drawn (letter fills enclosed by drawn outlines count as drawn) and the unit was not restored. If the call fails the page keeps the Telea erase. LaMa continues any lettering ink left at the mask edge; growing the mask into touching ink was tried and half erased neighbouring lettering (see FUTURE_FIXES).
 - Lettering on the art (no balloon) is drawn only in a box close to its source glyphs (`_is_mask_anchored_art_dialogue_box`): at most 280 px wide, or 5x the source width. A one-line strip of horizontal lettering (a logo or a credit, at least twice as wide as tall) may use a box as wide as the strip plus one line height on each side.
 - `normalize_ocr_text` turns OCR pause marks into "…" before translation: manga-ocr reads the vertical "‥" as "：" or "；", and the model copied those colons into the English.
 - The numbered-reply parser must not treat a dot after `[N]` as a separator, or "[3] ..." loses a dot and renders as "..".
@@ -189,7 +192,7 @@ Every page costs Modal compute and LLM tokens, and takes time.
 | `httpx` | LLM provider API calls (sync, with timeout config) |
 | `python-dotenv` | `.env` loading via `main/config.py` |
 | `gradio>=5.0` | Web UI |
-| `modal>=0.73` | Runs OCR and detection (the services install `manga-ocr` / `onnxruntime` in their own images) |
+| `modal>=0.73` | Runs OCR, detection and LaMa inpainting (the services install `manga-ocr` / `onnxruntime` in their own images) |
 | `google-cloud-storage` | GCP bucket integration (raw/translated manga storage) |
 | `huggingface-hub` | Space deploy script |
 
@@ -224,10 +227,11 @@ uv run python -m main.cli --input page01.jpg
 # Translate a directory
 uv run python -m main.cli --input ./manga_chapter/ --output ./output/ -v
 
-# Deploy Modal services (OCR + detector, both on CPU). Use the MODAL_TOKEN_* from .env:
+# Deploy Modal services (OCR, detector, LaMa inpainting; all on CPU). Use the MODAL_TOKEN_* from .env:
 # the local `modal` CLI profile may point to a different workspace.
 (set -a; . ./.env; set +a; uv run modal deploy main/scripts/modal_ocr_service.py)
 (set -a; . ./.env; set +a; uv run modal deploy main/scripts/modal_detector_service.py)
+(set -a; . ./.env; set +a; uv run modal deploy main/scripts/modal_inpaint_service.py)
 
 # Deploy both Hugging Face Spaces (see "Deploying to Hugging Face Spaces" below).
 # Do not use `uv run gradio deploy`; it ignores .gitignore.
