@@ -17,13 +17,15 @@ None open.
 
 ## Medium
 
-### Lettering bits the detector misses stay behind
-The detector mask misses small parts of lettering: the dots after it ("ジャリ。。" on dotei2/5, "カララ。。。" on dotei2/3, "ザザ：" on dotei2/23) and sometimes the end of the last glyph and its outline (the bottom of カララ, the "に" ending dosei/2's slanted cover line). They stay when the rest is erased, and LaMa continues the ink it finds at the mask edge, so a missed piece of white outline becomes a column of ghost blobs (dotei2/3).
-- Tried: adding to the LaMa mask the near-black and near-white bits that touch it and are smaller than a glyph. It fixed dotei2/3, but took in dark hair next to ガチャッ (dotei2/23, repainted orange) and the white outlines of neighbouring untouched lettering (ゾ and は on almarosso/26, half erased). Near-white only, closer and smaller: still half erased は and ゾ. Not merged.
-- Likely fix: the balloon-only `_with_stray_marks` idea for lettering: add blobs in line with the column (dots, glyph ends) within about 1.5 glyph sizes, and never a blob that belongs to another detected text region.
+None open.
 
 ## Low
 
 ### Straightened titles on coloured art have nowhere to render
 dosei/2: the slanted cover title "魔法使い入門" is now read correctly ("INTRO TO MAGIC USE"), but the renderer finds no safe surface on the teal cover (`no safe non-bubble surface`) and restores the Japanese. The reading also misses "魔", which a see-through balloon covers.
 - Likely fix: for a straightened unit, render the English rotated by the same slant over the erased glyphs, as `_render_vertical_sfx` does for columns.
+
+### Dots detected as their own unit after an SFX stay
+dotei2/3: the "。。。" after カララ (now "RUSTLE" drawn along the column) is a separate detected "．．．" unit, so `_lettering_trailing_marks` does not take it (it only takes detector pixels no unit claimed), and the dots stay below the English. Same for the second dot after はぁっ ("WHOA") on almarosso/26.
+- Likely fix: merge a punctuation-only unit into the lettering unit it continues (in line, within one glyph size), so its dots join that unit's LaMa mask.
+- Tried before LaMa: growing the erase mask into ink touching it took in hair (dotei2/23) and half erased neighbouring lettering (almarosso/26).
