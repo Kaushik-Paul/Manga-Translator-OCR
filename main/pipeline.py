@@ -229,7 +229,8 @@ def prepare_page(
             empty_ocr_units += 1
             continue
         in_balloon = region_idx < len(group_regions) and groups[region_idx].bubble is not None
-        if not in_balloon and _is_unsure_lettering_reading(text, confidence):
+        floor = _MIN_BALLOON_OCR_CONFIDENCE if in_balloon else _MIN_LETTERING_OCR_CONFIDENCE
+        if _is_unsure_lettering_reading(text, confidence, floor):
             # Stylised SFX and logos come out as plausible but wrong kana.
             # Leaving the original lettering is better than a wrong word.
             unsure_ocr_units += 1
@@ -4339,6 +4340,10 @@ _OCR_PUNCT_RE = re.compile(r"[\s…．.。、・,:;!?！？♡♥❤～〜ー\-]
 # balloons is treated as a guess. Measured on almarosso/26+37, takemama/3 and
 # dotei2/20: misread SFX and logos scored 0.12-0.58, correct reads 0.67+.
 _MIN_LETTERING_OCR_CONFIDENCE = 0.6
+# Inside balloons dialogue reads at 0.77+ on the test pages; a short reading
+# below this is lettering on the art that a balloon estimate took in
+# (hige/7: プルル read as "それではなく、" at 0.44).
+_MIN_BALLOON_OCR_CONFIDENCE = 0.5
 # Longer readings are real lines (narration, captions), where a few hard
 # kanji can pull the mean down without the line being wrong.
 _MAX_UNSURE_LETTERING_CHARS = 16
@@ -4478,9 +4483,11 @@ def _merge_lettering_fragments(
     return result, left_alone
 
 
-def _is_unsure_lettering_reading(text: str, confidence: float | None) -> bool:
-    """True when an OCR reading of balloon-less lettering is likely a guess."""
-    if confidence is None or confidence >= _MIN_LETTERING_OCR_CONFIDENCE:
+def _is_unsure_lettering_reading(
+    text: str, confidence: float | None, floor: float = _MIN_LETTERING_OCR_CONFIDENCE
+) -> bool:
+    """True when a short OCR reading's confidence is under ``floor`` (likely a guess)."""
+    if confidence is None or confidence >= floor:
         return False
     return len(_OCR_PUNCT_RE.sub("", text)) <= _MAX_UNSURE_LETTERING_CHARS
 
