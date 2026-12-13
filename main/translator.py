@@ -43,7 +43,7 @@ _WRITING_RULES = """## Writing the English
 - Fit the bubble: concise but complete. The hint "~N words" is a soft size guide; only shorten when a line is far over it, and never drop meaning to hit it.
 - ALL CAPS, as in professional English manga lettering.
 - Trailing off and hesitation use three dots: "I... I CAN'T TAKE IT ANYMORE..."
-- Drop Japanese honorifics (-SAN, -KUN, -CHAN, -SAMA, -SENPAI). "Tanaka-san" becomes "TANAKA" or "MR. TANAKA".
+- Drop Japanese honorifics (-SAN, -KUN, -CHAN, -SAMA, -SENPAI). "Tanaka-san" becomes "TANAKA" or "MR. TANAKA". 田中さんの奥さん is "MRS. TANAKA" (never "MRS. TANAKA'S WIFE"), 田中さんの娘 is "MR. TANAKA'S DAUGHTER".
 - Translate set phrases by meaning: お疲れ様 is "GOOD WORK", いただきます is "LET'S EAT", やばい is "OH NO", "THIS IS BAD" or "DAMN".
 - Never write romaji such as "GABAA", "ZUKI" or "KAKU". Every Japanese word or sound becomes English.
 
