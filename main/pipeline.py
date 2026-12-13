@@ -67,6 +67,8 @@ class RenderTextUnit:
     glyph_mask: np.ndarray | None = None
     # Mean token probability of the OCR reading (None when unknown).
     ocr_confidence: float | None = None
+    # Slant (degrees, counter-clockwise) of lettering read straightened.
+    tilt: float | None = None
 
 
 @dataclass
@@ -201,7 +203,7 @@ def prepare_page(
     # Run OCR on Modal with up to 3 parallel calls
     def _ocr_one(
         task: tuple[int, int, TextRegion],
-    ) -> tuple[int, int, TextRegion, str, float | None]:
+    ) -> tuple[int, int, TextRegion, str, float | None, float | None]:
         region_idx, sub_idx, ocr_region = task
         reading = ocr_engine.extract_reading(ocr_region.cropped, ocr_region.mask)
         refined = lettering.get(region_idx)
@@ -212,9 +214,10 @@ def prepare_page(
             ]
             reading = _vote_lettering_reading(readings + [reading])
         in_balloon = region_idx < len(group_regions) and groups[region_idx].bubble is not None
+        tilt = None
         if not in_balloon:
-            reading = _deskewed_reading(ocr_engine, ocr_region, reading)
-        return region_idx, sub_idx, ocr_region, reading.text.strip(), reading.confidence
+            reading, tilt = _deskewed_reading(ocr_engine, ocr_region, reading)
+        return region_idx, sub_idx, ocr_region, reading.text.strip(), reading.confidence, tilt
 
     if len(all_ocr_tasks) > 1:
         from concurrent.futures import ThreadPoolExecutor
@@ -232,7 +235,7 @@ def prepare_page(
 
     empty_ocr_units = 0
     unsure_ocr_units = 0
-    for region_idx, sub_idx, ocr_region, text, confidence in ocr_results:
+    for region_idx, sub_idx, ocr_region, text, confidence, tilt in ocr_results:
         if not text:
             empty_ocr_units += 1
             continue
@@ -302,6 +305,7 @@ def prepare_page(
                     page_height=image.shape[0],
                     glyph_mask=glyph_mask,
                     ocr_confidence=confidence,
+                    tilt=tilt,
                 )
             )
         else:
@@ -324,6 +328,7 @@ def prepare_page(
                     parent_region_index=region_idx,
                     glyph_mask=glyph_mask,
                     ocr_confidence=confidence,
+                    tilt=tilt,
                 )
             )
         inpaint_region_indices.add(region_idx)
@@ -661,6 +666,18 @@ def finish_page(
                     unit=unit,
                     rendered_pixel_mask=rendered_pixel_mask,
                 )
+            if not did_render and unit.tilt is not None:
+                # Slanted lettering (a book title) on coloured art has no
+                # flat box for the upright renderers: draw along its slant.
+                tilted_result, tilted_did_render = _render_tilted_lettering(
+                    result, translated, unit
+                )
+                if tilted_did_render and not _render_collides_with_previous(
+                    rendered_result=tilted_result,
+                    result=result,
+                    rendered_pixel_mask=rendered_pixel_mask,
+                ):
+                    rendered_result, did_render = tilted_result, True
             if did_render:
                 rendered_units += 1
                 changed = np.any(rendered_result != result, axis=2)
@@ -1028,6 +1045,74 @@ def _drawn_letter_size(drawn: np.ndarray, across: bool) -> int:
         return 0
     side = cv2.CC_STAT_WIDTH if across else cv2.CC_STAT_HEIGHT
     return int(np.median(stats[:, side]))
+
+
+def _render_tilted_lettering(
+    result: np.ndarray, text: str, unit: RenderTextUnit
+) -> tuple[np.ndarray, bool]:
+    """Draw ``text`` along a slanted unit's line, as its glyphs were drawn.
+
+    The region is rotated upright (as for its OCR reading), the English is
+    drawn in the straightened glyphs' box, and the drawing is rotated back
+    and blended over the page.
+    """
+    region = unit.region
+    if unit.tilt is None or region.mask is None:
+        return result, False
+    img_h, img_w = result.shape[:2]
+    x1, y1 = max(0, region.x), max(0, region.y)
+    x2, y2 = min(img_w, region.x + region.w), min(img_h, region.y + region.h)
+    if x2 - x1 < 8 or y2 - y1 < 8:
+        return result, False
+    crop = result[y1:y2, x1:x2]
+    mask = region.mask[y1 - region.y : y2 - region.y, x1 - region.x : x2 - region.x]
+    h, w = crop.shape[:2]
+    matrix = cv2.getRotationMatrix2D((w / 2, h / 2), unit.tilt, 1.0)
+    cos, sin = abs(matrix[0, 0]), abs(matrix[0, 1])
+    new_w, new_h = int(h * sin + w * cos), int(h * cos + w * sin)
+    matrix[0, 2] += new_w / 2 - w / 2
+    matrix[1, 2] += new_h / 2 - h / 2
+    rotated = cv2.warpAffine(
+        crop, matrix, (new_w, new_h), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE
+    )
+    rotated_mask = cv2.warpAffine(mask, matrix, (new_w, new_h), flags=cv2.INTER_NEAREST)
+    ys, xs = np.nonzero(rotated_mask)
+    if ys.size == 0:
+        return result, False
+    bx1, by1, bx2, by2 = int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1
+    # The straightened glyph box acts as the "balloon": the balloon renderer
+    # fits and centres the lines in it and picks black or white lettering
+    # from the surface under it.
+    drawn, did_render = render_text_in_bubble(
+        rotated,
+        text,
+        bx1,
+        by1,
+        np.full((by2 - by1, bx2 - bx1), 255, dtype=np.uint8),
+        max_font_size=_source_glyph_font_size(unit),
+        text_color=unit.text_color,
+        page_height=img_h,
+    )
+    if not did_render:
+        return result, False
+
+    inverse = cv2.invertAffineTransform(matrix)
+    changed = np.any(drawn != rotated, axis=2).astype(np.float32)
+    alpha = cv2.warpAffine(changed, inverse, (w, h), flags=cv2.INTER_LINEAR)[..., None]
+    back = cv2.warpAffine(drawn, inverse, (w, h), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
+    out = result.copy()
+    blended = crop.astype(np.float32) * (1 - alpha) + back.astype(np.float32) * alpha
+    out[y1:y2, x1:x2] = np.clip(blended, 0, 255).astype(np.uint8)
+    logger.debug(
+        "Tilted render (%.0f deg): box=(%d,%d,%d,%d) text='%s'",
+        unit.tilt,
+        x1,
+        y1,
+        w,
+        h,
+        " ".join(text.split())[:40],
+    )
+    return out, True
 
 
 def _lettering_erase_window(
@@ -4022,13 +4107,18 @@ def _rotate_expanded(image: np.ndarray, degrees: float, border: int) -> np.ndarr
     )
 
 
-def _deskewed_reading(ocr_engine, region: TextRegion, reading: OCRReading) -> OCRReading:
-    """Read a slanted text block again straightened; keep the surer reading."""
+def _deskewed_reading(
+    ocr_engine, region: TextRegion, reading: OCRReading
+) -> tuple[OCRReading, float | None]:
+    """Read a slanted text block again straightened; keep the surer reading.
+
+    Returns the reading and, when the straightened one won, the slant.
+    """
     if region.mask is None or region.mask.shape[:2] != region.cropped.shape[:2]:
-        return reading
+        return reading, None
     tilt = _text_block_tilt(region.mask > 0)
     if tilt is None:
-        return reading
+        return reading, None
     straight = ocr_engine.extract_reading(
         _rotate_expanded(region.cropped, tilt, cv2.BORDER_REPLICATE),
         _rotate_expanded(region.mask, tilt, cv2.BORDER_CONSTANT),
@@ -4047,7 +4137,7 @@ def _deskewed_reading(ocr_engine, region: TextRegion, reading: OCRReading) -> OC
             "?" if straight.confidence is None else f"{straight.confidence:.2f}",
             straight.text[:40],
         )
-        return reading
+        return reading, None
     logger.debug(
         "  Text at (%d,%d) tilted %.0f deg, read straightened: '%s' (conf=%.2f) over '%s'.",
         region.x,
@@ -4057,7 +4147,7 @@ def _deskewed_reading(ocr_engine, region: TextRegion, reading: OCRReading) -> OC
         straight.confidence,
         reading.text[:40],
     )
-    return straight
+    return straight, tilt
 
 
 def _ocr_view_of_group_region(region: TextRegion, text_mask: np.ndarray) -> TextRegion:
