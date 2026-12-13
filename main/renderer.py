@@ -5473,6 +5473,13 @@ def _without_flourish(text: str) -> str:
     return (plain[: match.start()].rstrip() + mark).strip()
 
 
+# The condensed face replaces the default one when the default size is within
+# this factor of the readable minimum and the condensed face is this much
+# bigger.  Text of a comfortable size keeps the default face.
+_NARROW_FACE_SMALL_FACTOR = 1.4
+_NARROW_FACE_GAIN = 1.15
+
+
 def render_text_in_bubble(
     image: NDArray,
     text: str,
@@ -5562,11 +5569,27 @@ def render_text_in_bubble(
         return None
 
     def _search(text: str):
+        narrow_face = _NARROW_DIALOGUE_FONT_PATH
         for margin in (base_margin, base_margin * 0.5, 1.0):
             found = _attempt(text, margin, range(max_size, floor - 1, -1))
             if found is not None:
+                size = int(getattr(found[0], "size", 0))
+                if (
+                    narrow_face
+                    and narrow_face != font_file
+                    and size < floor * _NARROW_FACE_SMALL_FACTOR
+                ):
+                    # A long word bound by a narrow balloon's width: the
+                    # condensed face can be much bigger in the same room.
+                    wider = _attempt(
+                        text,
+                        margin,
+                        range(max_size, int(size * _NARROW_FACE_GAIN) - 1, -1),
+                        narrow_face,
+                    )
+                    if wider is not None:
+                        return wider
                 return found
-        narrow_face = _NARROW_DIALOGUE_FONT_PATH
         if narrow_face and narrow_face != font_file:
             # Narrow balloons: a condensed lettering face keeps the text at a
             # readable size instead of shrinking the wide default face.
