@@ -13,13 +13,14 @@ Decided against: sending the page image to the model (a vision model). It would 
 
 ## High
 
-### Outlined SFX on the art erase badly
-White-outlined lettering drawn over the art (no balloon) leaves white patches, grey smears or bits of panel border behind. Examples: dotei2/23 (ガチャッ crossing the door edge and panel border), dotei2/5 (キィッ), dotei2/3 (カララ), almarosso/26 (はぁ, ビクッ heart).
-- Cause: Telea inpainting can't rebuild art under thick lettering, and `_paper_fill_color` takes the lettering's own white outline for paper (ガチャッ gets `paper=[255 255 255]` and is stamped white).
-- Tried: skipping the paper fill when the ring beyond the glyphs is not mostly paper (`clip_mask is None` units only). White patches became grey smears dragged from the panel border and gutter. Mixed, not merged.
-- Likely fix: an ML inpainter (LaMa, as in comic-translate and manga-image-translator) on Modal for balloon-less lettering. Until then, leaving lettering that touches a panel border untouched may beat a smeared erase.
+None open.
 
 ## Medium
+
+### Lettering bits the detector misses stay behind
+The detector mask misses small parts of lettering: the dots after it ("ジャリ。。" on dotei2/5, "カララ。。。" on dotei2/3, "ザザ：" on dotei2/23) and sometimes the end of the last glyph and its outline (the bottom of カララ, the "に" ending dosei/2's slanted cover line). They stay when the rest is erased, and LaMa continues the ink it finds at the mask edge, so a missed piece of white outline becomes a column of ghost blobs (dotei2/3).
+- Tried: adding to the LaMa mask the near-black and near-white bits that touch it and are smaller than a glyph. It fixed dotei2/3, but took in dark hair next to ガチャッ (dotei2/23, repainted orange) and the white outlines of neighbouring untouched lettering (ゾ and は on almarosso/26, half erased). Near-white only, closer and smaller: still half erased は and ゾ. Not merged.
+- Likely fix: the balloon-only `_with_stray_marks` idea for lettering: add blobs in line with the column (dots, glyph ends) within about 1.5 glyph sizes, and never a blob that belongs to another detected text region.
 
 ### SFX translations are tiny next to big vertical lettering
 A tall SFX column gets a small horizontal English word: "CREAK" for the big キィッ on dotei2/5 and dotei2/23, "RUSTLE..." for カララ on dotei2/3. Rule 2 (text size follows the source).
@@ -43,13 +44,6 @@ hige/7: the left stroke of "はぁ" touches the balloon outline, so the erase re
 - Likely fix: in `_bubble_clip_for_region`, keep a few pixels inside the balloon outline out of the erase mask, even where the glyph footprint reaches it.
 
 ## Low
-
-### Trailing dots of SFX stay behind
-The detector mask misses the small dots after lettering, so they stay when the rest is erased: "ジャリ。。" on dotei2/5, "カララ。。。" on dotei2/3, "ザザ：" on dotei2/23. The same happens to a last glyph: the "に" ending dosei/2's slanted cover line stays as a white hook.
-- Likely fix: the balloon-only `_with_stray_marks` idea for lettering: add dot-shaped blobs in line with the column, within about 1.5 glyph sizes, to the erase mask.
-
-### Smudge where translucent balloons overlap
-dosei/2: an orange ghost appears in the "昨日もコンビニのお姉さんに…" balloon where it overlaps the "マジだって！" balloon. Likely from `_surface_background` sampling the wrong surface.
 
 ### Straightened titles on coloured art have nowhere to render
 dosei/2: the slanted cover title "魔法使い入門" is now read correctly ("INTRO TO MAGIC USE"), but the renderer finds no safe surface on the teal cover (`no safe non-bubble surface`) and restores the Japanese. The reading also misses "魔", which a see-through balloon covers.
