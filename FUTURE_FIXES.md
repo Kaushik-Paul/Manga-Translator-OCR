@@ -36,9 +36,6 @@ Tall thin balloons only fit one short word per line, so long words push the size
 - Tried: a "narrow: words of max N letters" hint in the line tag. The flash model ignored it (still "GOOD EVENING~", "YOURSELF").
 - Likely fix: one focused follow-up LLM call, only for lines whose render fell to the floor size, asking for a shorter version with that word-length limit.
 
-### "立花さんの奥さん" becomes "MRS. TACHIBANA'S WIFE"
-dotei2/23. 〜さんの奥さん is "Mr. X's wife" or just "MRS. X". A one-line example in `_WRITING_RULES` would likely fix it.
-
 ### Erasing a glyph fused with the balloon outline breaks the outline
 hige/7: the left stroke of "はぁ" touches the balloon outline, so the erase removes part of the outline and leaves a grey smear, and "HAAH" touches the edge.
 - Likely fix: in `_bubble_clip_for_region`, keep a few pixels inside the balloon outline out of the erase mask, even where the glyph footprint reaches it.
