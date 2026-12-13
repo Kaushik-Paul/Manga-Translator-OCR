@@ -19,6 +19,7 @@ from PIL import Image as PILImage
 
 from .config import Settings, settings
 from .detector import TextRegion, detect_text_layout, extract_regions_from_mask
+from .inpainter import get_inpainter
 from .layout import BubbleMask, TextGroup, group_text_by_bubbles
 from .ocr import OCRReading, get_ocr_engine
 from .renderer import (
@@ -454,7 +455,10 @@ def finish_page(
     # Erase only OCR units that have renderable replacements. A detector parent
     # may contain Japanese glyphs for which OCR produced no unit; erasing its
     # entire mask would create blank balloons with no possible replacement.
-    for unit, should_inpaint in zip(units, inpaintable_unit_mask):
+    # Lettering on the art (no balloon) is also rebuilt with LaMa below.
+    lettering_mask = np.zeros(result.shape[:2], dtype=np.uint8)
+    lettering_windows: dict[int, tuple[int, int, np.ndarray]] = {}
+    for unit_idx, (unit, should_inpaint) in enumerate(zip(units, inpaintable_unit_mask)):
         if not should_inpaint:
             continue
         region = unit.region
@@ -467,6 +471,20 @@ def finish_page(
             region.mask,
             clip_mask=_bubble_clip_for_region(unit.bubble, region),
         )
+        if unit.bubble is None:
+            window = _lettering_erase_window(image, unit)
+            if window is not None:
+                lettering_windows[unit_idx] = window
+                _paint_window(lettering_mask, window, 255)
+    # The renderers read the erased pixels to place text (flat surfaces,
+    # balloon outlines), and LaMa's rebuilt art changes those decisions.  So
+    # text is laid out on the OpenCV erase as before, and the LaMa pixels
+    # replace it at the end wherever no text was drawn.
+    lettering_clean = (
+        get_inpainter().inpaint(result, lettering_mask)
+        if cv2.countNonZero(lettering_mask) > 0
+        else None
+    )
 
     # Second pass: render translated text onto the cleaned image
     rendered_pixel_mask = np.zeros(result.shape[:2], dtype=np.uint8)
@@ -620,6 +638,12 @@ def finish_page(
                     unit=unit,
                     protected_mask=rendered_pixel_mask,
                 )
+                if unit_idx in lettering_windows:
+                    _paint_window(lettering_mask, lettering_windows[unit_idx], 0)
+
+    if lettering_clean is not None:
+        rebuilt = (lettering_mask > 0) & ~_drawn_text_area(rendered_pixel_mask)
+        result[rebuilt] = lettering_clean[rebuilt]
 
     logger.info(
         "Page coverage: detected=%d, OCR=%d, rendered=%d, "
@@ -913,6 +937,41 @@ def _render_vertical_sfx(
         x1, y1, col_w, col_h, " ".join(line_text.split())[:40],
     )
     return out, True
+
+
+def _lettering_erase_window(
+    image: np.ndarray, unit: RenderTextUnit
+) -> tuple[int, int, np.ndarray] | None:
+    """Pixels erased for a unit (as `_restore_unit_source_text` sees them), as (x, y, mask)."""
+    region = unit.region
+    img_h, img_w = image.shape[:2]
+    x1, y1 = max(0, int(region.x)), max(0, int(region.y))
+    x2, y2 = min(img_w, int(region.x + region.w)), min(img_h, int(region.y + region.h))
+    if x2 <= x1 or y2 <= y1:
+        return None
+    if region.mask is None or region.mask.shape[:2] != (region.h, region.w):
+        return x1, y1, np.full((y2 - y1, x2 - x1), 255, dtype=np.uint8)
+    full_mask = build_inpaint_mask(region.cropped, region.mask)
+    return x1, y1, full_mask[y1 - region.y : y2 - region.y, x1 - region.x : x2 - region.x]
+
+
+def _drawn_text_area(rendered_pixel_mask: np.ndarray) -> np.ndarray:
+    """Pixels covered by drawn text, letter fills included.
+
+    The render loop marks only pixels that changed, so a white letter fill
+    drawn over a white erase is not marked; it is enclosed by the letter's
+    marked outline, so enclosed holes are added.
+    """
+    outside = np.pad((rendered_pixel_mask == 0).astype(np.uint8), 1, constant_values=1)
+    cv2.floodFill(outside, None, (0, 0), 2)
+    return (outside[1:-1, 1:-1] != 2)
+
+
+def _paint_window(page_mask: np.ndarray, window: tuple[int, int, np.ndarray], value: int) -> None:
+    """Set a window's masked pixels in a page-sized mask."""
+    x, y, mask = window
+    dst = page_mask[y : y + mask.shape[0], x : x + mask.shape[1]]
+    dst[mask > 0] = value
 
 
 def _restore_unit_source_text(
