@@ -5432,6 +5432,23 @@ def _layout_in_shape(
     return None
 
 
+_TRAILING_FLOURISH_RE = re.compile(r"(?:\.{2,}|[!?]{2,}|~)+$")
+
+
+def _without_flourish(text: str) -> str:
+    """``text`` without tildes and its trailing "..." or "!?" run.
+
+    A "!?" run keeps one mark, "?" when it has one.
+    """
+    plain = " ".join(text.replace("~", " ").split())
+    match = _TRAILING_FLOURISH_RE.search(plain)
+    if match is None:
+        return plain
+    run = match.group(0)
+    mark = "?" if "?" in run else "!" if "!" in run else ""
+    return (plain[: match.start()].rstrip() + mark).strip()
+
+
 def render_text_in_bubble(
     image: NDArray,
     text: str,
@@ -5493,7 +5510,7 @@ def render_text_in_bubble(
         if 0 <= ax < bw and 0 <= ay < bh and inside[ay, ax]:
             anchor = (int(ax), int(ay))
 
-    def _attempt(margin: float, sizes: range, face: str | None = None):
+    def _attempt(text: str, margin: float, sizes: range, face: str | None = None):
         face = face or font_file
         inner = dist >= margin
         if int(np.count_nonzero(inner)) < 32:
@@ -5515,26 +5532,36 @@ def render_text_in_bubble(
         for size in sizes:
             font = ImageFont.truetype(face, size)
             stroke = max(1, size // 12)
-            layout = _layout_in_shape(clean, font, stroke, left, right, cy)
+            layout = _layout_in_shape(text, font, stroke, left, right, cy)
             if layout is not None:
                 return font, stroke, layout
         return None
 
-    found = None
-    for margin in (base_margin, base_margin * 0.5, 1.0):
-        found = _attempt(margin, range(max_size, floor - 1, -1))
-        if found is not None:
-            break
-    narrow_face = _NARROW_DIALOGUE_FONT_PATH
-    if found is None and narrow_face and narrow_face != font_file:
-        # Narrow balloons: a condensed lettering face keeps the text at a
-        # readable size instead of shrinking the wide default face.
-        for margin in (base_margin * 0.5, 1.0):
-            found = _attempt(margin, range(max_size, floor - 1, -1), narrow_face)
+    def _search(text: str):
+        for margin in (base_margin, base_margin * 0.5, 1.0):
+            found = _attempt(text, margin, range(max_size, floor - 1, -1))
             if found is not None:
-                break
+                return found
+        narrow_face = _NARROW_DIALOGUE_FONT_PATH
+        if narrow_face and narrow_face != font_file:
+            # Narrow balloons: a condensed lettering face keeps the text at a
+            # readable size instead of shrinking the wide default face.
+            for margin in (base_margin * 0.5, 1.0):
+                found = _attempt(text, margin, range(max_size, floor - 1, -1), narrow_face)
+                if found is not None:
+                    return found
+        return _attempt(text, 1.0, range(floor - 1, rescue_floor - 1, -1), narrow_face or font_file)
+
+    found = _search(clean)
     if found is None:
-        found = _attempt(1.0, range(floor - 1, rescue_floor - 1, -1), narrow_face or font_file)
+        # A thin balloon can be a few pixels short of a word plus its
+        # flourish ("EVENING~"); the plain words are better than no
+        # translation at all.
+        plain = _without_flourish(clean)
+        if plain and plain != clean:
+            found = _search(plain)
+            if found is not None:
+                clean = plain
     if found is None:
         return image, False
 
