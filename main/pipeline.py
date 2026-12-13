@@ -625,6 +625,21 @@ def finish_page(
                     rendered_pixel_mask=rendered_pixel_mask,
                 ):
                     rendered_result, did_render = vertical_result, True
+            elif (
+                did_render
+                and unit.bubble is None
+                and (
+                    _is_compact_sfx_render(translated)
+                    or (unit.style_hint == "sfx" and len(re.findall(r"[A-Za-z]+", translated)) <= 3)
+                )
+            ):
+                rendered_result = _prefer_vertical_sfx(
+                    result=result,
+                    horizontal=rendered_result,
+                    text=translated,
+                    unit=unit,
+                    rendered_pixel_mask=rendered_pixel_mask,
+                )
             if did_render:
                 rendered_units += 1
                 changed = np.any(rendered_result != result, axis=2)
@@ -885,6 +900,7 @@ def _render_vertical_sfx(
     result: np.ndarray,
     text: str,
     unit: RenderTextUnit,
+    min_aspect: float = _VERTICAL_SFX_MIN_ASPECT,
 ) -> tuple[np.ndarray, bool]:
     """Draw short SFX along a tall, narrow column, reading top to bottom.
 
@@ -898,7 +914,7 @@ def _render_vertical_sfx(
     x2 = min(img_w, int(region.x + region.w))
     y2 = min(img_h, int(region.y + region.h))
     col_w, col_h = x2 - x1, y2 - y1
-    if col_w < 16 or col_h < col_w * _VERTICAL_SFX_MIN_ASPECT:
+    if col_w < 16 or col_h < col_w * min_aspect:
         return result, False
 
     rotated = np.ascontiguousarray(
@@ -937,6 +953,60 @@ def _render_vertical_sfx(
         x1, y1, col_w, col_h, " ".join(line_text.split())[:40],
     )
     return out, True
+
+
+# The vertical render replaces a horizontal one whose letters are this many
+# times smaller.  A column only this much taller than wide qualifies: the
+# horizontal render exists, so the gain alone decides.
+_VERTICAL_SFX_GAIN = 1.8
+_VERTICAL_SFX_PREFER_ASPECT = 1.6
+
+
+def _prefer_vertical_sfx(
+    result: np.ndarray,
+    horizontal: np.ndarray,
+    text: str,
+    unit: RenderTextUnit,
+    rendered_pixel_mask: np.ndarray,
+) -> np.ndarray:
+    """The vertical render of a tall SFX column when the horizontal one is tiny.
+
+    A horizontal "CREAK" must fit the column's width, so next to big vertical
+    lettering it comes out a fraction of the source size.  Drawn along the
+    column it is as big as the column is wide.
+    """
+    vertical, did_render = _render_vertical_sfx(
+        result, text, unit, min_aspect=_VERTICAL_SFX_PREFER_ASPECT
+    )
+    if not did_render or _render_collides_with_previous(
+        rendered_result=vertical, result=result, rendered_pixel_mask=rendered_pixel_mask
+    ):
+        return horizontal
+    horizontal_size = _drawn_letter_size(np.any(horizontal != result, axis=2), across=False)
+    vertical_size = _drawn_letter_size(np.any(vertical != result, axis=2), across=True)
+    if horizontal_size <= 0 or vertical_size < horizontal_size * _VERTICAL_SFX_GAIN:
+        return horizontal
+    logger.debug(
+        "  Vertical SFX preferred for unit at (%d,%d): letters %d px instead of %d px.",
+        unit.region.x,
+        unit.region.y,
+        vertical_size,
+        horizontal_size,
+    )
+    return vertical
+
+
+def _drawn_letter_size(drawn: np.ndarray, across: bool) -> int:
+    """Median letter height of drawn text (its width when drawn rotated)."""
+    count, _, stats, _ = cv2.connectedComponentsWithStats(drawn.astype(np.uint8), connectivity=8)
+    if count <= 1:
+        return 0
+    stats = stats[1:]
+    stats = stats[stats[:, cv2.CC_STAT_AREA] >= 12]
+    if stats.size == 0:
+        return 0
+    side = cv2.CC_STAT_WIDTH if across else cv2.CC_STAT_HEIGHT
+    return int(np.median(stats[:, side]))
 
 
 def _lettering_erase_window(
