@@ -469,6 +469,9 @@ def finish_page(
     lettering_mask = np.zeros(result.shape[:2], dtype=np.uint8)
     lettering_windows: dict[int, list[tuple[int, int, np.ndarray]]] = {}
     orphan_text = _orphan_text_mask(prepared.text_mask, units)
+    # Units of punctuation only (the dots after an SFX detected on their own)
+    # never render; small ones can be taken as trailing marks.
+    dot_units = [u for u in units if u.region.mask is not None and not _reading_core(u.source_text)]
     for unit_idx, (unit, should_inpaint) in enumerate(zip(units, inpaintable_unit_mask)):
         if not should_inpaint:
             continue
@@ -487,7 +490,7 @@ def finish_page(
             if window is not None:
                 # Marks the unit's region missed (the dots after an SFX)
                 # are rebuilt by LaMa with it; the layout never sees them.
-                windows = [window] + _lettering_trailing_marks(orphan_text, unit)
+                windows = [window] + _lettering_trailing_marks(orphan_text, unit, dot_units)
                 lettering_windows[unit_idx] = windows
                 for part in windows:
                     _paint_window(lettering_mask, part, 255)
@@ -1072,12 +1075,20 @@ _TRAILING_MARK_REACH = 1.0
 _TRAILING_MARK_MAX_SHARE = 0.7
 _TRAILING_MARK_LANE = 0.3
 _TRAILING_MARK_GROW = 0.12
+_TRAILING_DOT_UNIT_MAX_SHARE = 1.2
 
 
 def _lettering_trailing_marks(
-    orphan_text: np.ndarray | None, unit: RenderTextUnit
+    orphan_text: np.ndarray | None,
+    unit: RenderTextUnit,
+    dot_units: list[RenderTextUnit] = (),
 ) -> list[tuple[int, int, np.ndarray]]:
-    """LaMa windows for marks continuing a lettering unit past its region."""
+    """LaMa windows for marks continuing a lettering unit past its region.
+
+    Besides unclaimed detector pixels, a punctuation-only unit counts when it
+    is no bigger than about one glyph of this lettering ("。。。" after
+    "カララ"); a bigger one is lettering of its own (a big "!" read as dots).
+    """
     region = unit.region
     if orphan_text is None or region.mask is None:
         return []
@@ -1103,8 +1114,19 @@ def _lettering_trailing_marks(
     sx2, sy2 = min(page_w, sx2), min(page_h, sy2)
     if sx2 <= sx1 or sy2 <= sy1:
         return []
+    marks = orphan_text[sy1:sy2, sx1:sx2].copy()
+    for dots in dot_units:
+        r = dots.region
+        if max(r.w, r.h) > glyph * _TRAILING_DOT_UNIT_MAX_SHARE:
+            continue
+        x1, y1 = max(sx1, r.x), max(sy1, r.y)
+        x2, y2 = min(sx2, r.x + r.w), min(sy2, r.y + r.h)
+        if x2 > x1 and y2 > y1:
+            marks[y1 - sy1 : y2 - sy1, x1 - sx1 : x2 - sx1] |= (
+                r.mask[y1 - r.y : y2 - r.y, x1 - r.x : x2 - r.x] > 0
+            )
     count, labels, stats, _ = cv2.connectedComponentsWithStats(
-        orphan_text[sy1:sy2, sx1:sx2].astype(np.uint8), connectivity=8
+        marks.astype(np.uint8), connectivity=8
     )
     pieces = []
     for k in range(1, count):

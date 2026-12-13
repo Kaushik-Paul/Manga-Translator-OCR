@@ -24,8 +24,3 @@ None open.
 ### Straightened titles on coloured art have nowhere to render
 dosei/2: the slanted cover title "魔法使い入門" is now read correctly ("INTRO TO MAGIC USE"), but the renderer finds no safe surface on the teal cover (`no safe non-bubble surface`) and restores the Japanese. The reading also misses "魔", which a see-through balloon covers.
 - Likely fix: for a straightened unit, render the English rotated by the same slant over the erased glyphs, as `_render_vertical_sfx` does for columns.
-
-### Dots detected as their own unit after an SFX stay
-dotei2/3: the "。。。" after カララ (now "RUSTLE" drawn along the column) is a separate detected "．．．" unit, so `_lettering_trailing_marks` does not take it (it only takes detector pixels no unit claimed), and the dots stay below the English. Same for the second dot after はぁっ ("WHOA") on almarosso/26.
-- Likely fix: merge a punctuation-only unit into the lettering unit it continues (in line, within one glyph size), so its dots join that unit's LaMa mask.
-- Tried before LaMa: growing the erase mask into ink touching it took in hair (dotei2/23) and half erased neighbouring lettering (almarosso/26).
