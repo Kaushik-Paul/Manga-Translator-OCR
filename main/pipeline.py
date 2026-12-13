@@ -202,6 +202,9 @@ def prepare_page(
                 ocr_engine.extract_reading(view, ocr_region.mask) for view in views
             ]
             reading = _vote_lettering_reading(readings + [reading])
+        in_balloon = region_idx < len(group_regions) and groups[region_idx].bubble is not None
+        if not in_balloon:
+            reading = _deskewed_reading(ocr_engine, ocr_region, reading)
         return region_idx, sub_idx, ocr_region, reading.text.strip(), reading.confidence
 
     if len(all_ocr_tasks) > 1:
@@ -3697,6 +3700,94 @@ def _with_stray_marks(
         mask[py - y1 : py - y1 + h, px - x1 : px - x1 + w][blob] = 255
     logger.debug("Balloon text at (%d,%d): %d stray mark(s) added to the erase mask.", region.x, region.y, len(marks))
     return TextRegion(x=x1, y=y1, w=x2 - x1, h=y2 - y1, cropped=image[y1:y2, x1:x2].copy(), mask=mask)
+
+
+# Lettering on the art is often drawn at a slant (a book cover, a sign).
+# manga-ocr reads only upright lines and turns a slanted one into plausible
+# nonsense: dosei/2's cover tilted 25 degrees reads as an unrelated sentence
+# (conf 0.56), and straightened reads correctly (conf 0.99).
+_MIN_DESKEW_DEGREES = 6.0
+_MAX_DESKEW_DEGREES = 40.0
+# Variance ratio of the glyphs' long and short axes below which a block is
+# too round for its slant to be measured.
+_MIN_DESKEW_ELONGATION = 4.0
+# The straightened reading must beat the plain one by this much.
+_DESKEW_CONFIDENCE_GAIN = 0.1
+# Only lines of text are read straightened.  A short slanted SFX is often one
+# piece of a bigger SFX (one "ドキ" of "ドキドキ"); reading it alone would
+# half erase the lettering, so it keeps its plain reading.
+_MIN_DESKEW_READING_CHARS = 5
+
+
+def _text_block_tilt(mask: np.ndarray) -> float | None:
+    """Degrees a text block's long axis leans off the nearest image axis.
+
+    Positive when it leans clockwise of the axis.  None when the block is
+    upright, too round to tell, or leans so far that its axis is ambiguous.
+    """
+    ys, xs = np.nonzero(mask)
+    if xs.size < 50:
+        return None
+    variances, axes = np.linalg.eigh(np.cov(np.stack([xs, ys]).astype(np.float64)))
+    if variances[0] <= 0 or variances[1] / variances[0] < _MIN_DESKEW_ELONGATION:
+        return None
+    axis_x, axis_y = axes[:, 1]
+    angle = float(np.degrees(np.arctan2(axis_y, axis_x)))
+    tilt = (angle + 45.0) % 90.0 - 45.0
+    if not _MIN_DESKEW_DEGREES <= abs(tilt) <= _MAX_DESKEW_DEGREES:
+        return None
+    return tilt
+
+
+def _rotate_expanded(image: np.ndarray, degrees: float, border: int) -> np.ndarray:
+    """Rotate an image counter-clockwise, growing the canvas to keep every pixel."""
+    h, w = image.shape[:2]
+    matrix = cv2.getRotationMatrix2D((w / 2, h / 2), degrees, 1.0)
+    cos, sin = abs(matrix[0, 0]), abs(matrix[0, 1])
+    new_w, new_h = int(h * sin + w * cos), int(h * cos + w * sin)
+    matrix[0, 2] += new_w / 2 - w / 2
+    matrix[1, 2] += new_h / 2 - h / 2
+    return cv2.warpAffine(
+        image, matrix, (new_w, new_h), flags=cv2.INTER_CUBIC, borderMode=border
+    )
+
+
+def _deskewed_reading(ocr_engine, region: TextRegion, reading: OCRReading) -> OCRReading:
+    """Read a slanted text block again straightened; keep the surer reading."""
+    if region.mask is None or region.mask.shape[:2] != region.cropped.shape[:2]:
+        return reading
+    tilt = _text_block_tilt(region.mask > 0)
+    if tilt is None:
+        return reading
+    straight = ocr_engine.extract_reading(
+        _rotate_expanded(region.cropped, tilt, cv2.BORDER_REPLICATE),
+        _rotate_expanded(region.mask, tilt, cv2.BORDER_CONSTANT),
+    )
+    base_confidence = reading.confidence if reading.confidence is not None else 0.0
+    if (
+        len(_reading_core(straight.text)) < _MIN_DESKEW_READING_CHARS
+        or straight.confidence is None
+        or straight.confidence < base_confidence + _DESKEW_CONFIDENCE_GAIN
+    ):
+        logger.debug(
+            "  Text at (%d,%d) tilted %.0f deg; straightened reading not surer (conf=%s): '%s'",
+            region.x,
+            region.y,
+            tilt,
+            "?" if straight.confidence is None else f"{straight.confidence:.2f}",
+            straight.text[:40],
+        )
+        return reading
+    logger.debug(
+        "  Text at (%d,%d) tilted %.0f deg, read straightened: '%s' (conf=%.2f) over '%s'.",
+        region.x,
+        region.y,
+        tilt,
+        straight.text[:40],
+        straight.confidence,
+        reading.text[:40],
+    )
+    return straight
 
 
 def _ocr_view_of_group_region(region: TextRegion, text_mask: np.ndarray) -> TextRegion:
