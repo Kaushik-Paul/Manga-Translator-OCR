@@ -31,10 +31,6 @@ Tall thin balloons fit one short word per line, so the longest word sets the siz
 hige/7: the interior of the balloon "YOU'RE GETTING TURNED ON BY YOUR OWN MOTHER..." (259x538) reaches past its left outline, so the first letters of "YOU'RE", "GETTING" and "TURNED" sit on the woman's hair. Same on master before the condensed-face change, a little more visible with bigger text.
 - Look at the fill and `_include_text_footprint` for this balloon; the bubble detector's box may also clip it.
 
-### Unsure readings of lettering inside a false balloon get translated
-hige/7: the プルル lettering on the art sits in a 345x695 "balloon" (the bubble estimate covers the art), is read as "それではなく、" at confidence 0.44 and becomes "IT'S NOT THAT...". The erase leaves smudges on the skin. The 0.6 confidence floor (`_MIN_LETTERING_OCR_CONFIDENCE`) only applies outside balloons.
-- Likely fix: apply the floor to short balloon readings too when the balloon is much bigger than its text, or when the reading is under about 0.5.
-
 ## Low
 
 ### Straightened titles on coloured art have nowhere to render
