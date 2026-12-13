@@ -5624,6 +5624,7 @@ def render_text_in_bubble(
     avoid_mask: NDArray | None = None,
     font_path: str | None = None,
     text_center: tuple[int, int] | None = None,
+    page_height: int | None = None,
 ) -> tuple[NDArray, bool]:
     """Render ``text`` inside a segmented balloon interior.
 
@@ -5641,6 +5642,8 @@ def render_text_in_bubble(
             interior's centre is far from it (the fill leaked out of the
             balloon, for example into outlined SFX), the text is centred on
             the glyphs instead, which always sit in the real balloon.
+        page_height: Height of the page the sizes are relative to, when
+            ``image`` is only a crop of it.
 
     Returns:
         (image, rendered) - the input image unchanged when nothing fits.
@@ -5651,7 +5654,7 @@ def render_text_in_bubble(
         bubble_x,
         bubble_y,
         bubble_mask,
-        page_h,
+        page_height or page_h,
         max_font_size=max_font_size,
         avoid_mask=avoid_mask,
         font_path=font_path,
