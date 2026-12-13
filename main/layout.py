@@ -481,7 +481,7 @@ def group_text_by_bubbles(
 
     # --- 2b. detected balloon boxes: fallback fills and splits ---
     box_fills, split_fills = _apply_bubble_boxes(
-        bubbles or [], all_fills, comp_fill, comp_block, stats, (page_h, page_w)
+        bubbles or [], all_fills, comp_fill, comp_block, candidate_boxes, stats, (page_h, page_w)
     )
 
     # --- 3. build units: split blocks across balloons, merge blocks sharing one ---
@@ -607,6 +607,11 @@ _MAX_BUBBLE_BOX_PAGE_SHARE = 0.25
 # A flood fill is split between two detected balloons only when each holds
 # at least this share of the fill's glyph pixels.
 _MIN_SPLIT_SHARE = 0.2
+# A glyph's smallest balloon box "cuts" its text block when it holds less
+# than this share of the block; a higher-scoring box holding at least
+# _WHOLE_BLOCK_SHARE of the block is then taken instead.
+_CUT_BLOCK_SHARE = 0.6
+_WHOLE_BLOCK_SHARE = 0.9
 
 
 def _box_interior(box: DetectedBlock) -> NDArray:
@@ -647,6 +652,7 @@ def _apply_bubble_boxes(
     all_fills: list[_Fill],
     comp_fill: NDArray,
     comp_block: NDArray,
+    block_boxes: list[tuple[int, int, int, int]],
     stats: NDArray,
     page_shape: tuple[int, int],
 ) -> tuple[set[int], set[int]]:
@@ -656,6 +662,9 @@ def _apply_bubble_boxes(
       gets that box's interior as its fill (see-through balloons).
     - A valid fill whose glyphs sit in two or more balloon boxes is split, one
       fill per box (touching balloons that the flood fill joined).
+    - Of the boxes around a glyph, the smallest wins, unless it cuts the
+      glyph's text block in two and a higher-scoring box holds the whole
+      block (a stray box over part of a big see-through balloon).
 
     Appends the box fills to `all_fills`, updates `comp_fill` in place and
     returns the indices of the box fills and of the fills that were split.
@@ -669,11 +678,35 @@ def _apply_bubble_boxes(
     if not boxes:
         return set(), set()
 
+    def block_share(box_idx: int, block: tuple[int, int, int, int]) -> float:
+        b = boxes[box_idx]
+        bx1, by1, bx2, by2 = block
+        iw = max(0, min(b.x2, bx2) - max(b.x1, bx1))
+        ih = max(0, min(b.y2, by2) - max(b.y1, by1))
+        return iw * ih / max(1, (bx2 - bx1) * (by2 - by1))
+
     def containing_box(cid: int) -> int | None:
         cx = stats[cid, cv2.CC_STAT_LEFT] + stats[cid, cv2.CC_STAT_WIDTH] / 2.0
         cy = stats[cid, cv2.CC_STAT_TOP] + stats[cid, cv2.CC_STAT_HEIGHT] / 2.0
         hits = [i for i, b in enumerate(boxes) if b.x1 <= cx < b.x2 and b.y1 <= cy < b.y2]
-        return min(hits, key=lambda i: boxes[i].w * boxes[i].h) if hits else None
+        if not hits:
+            return None
+        hits.sort(key=lambda i: boxes[i].w * boxes[i].h)
+        best = hits[0]
+        block = block_boxes[int(comp_block[cid])]
+        if block_share(best, block) < _CUT_BLOCK_SHARE:
+            for i in hits[1:]:
+                if (
+                    boxes[i].score > boxes[best].score
+                    and block_share(i, block) >= _WHOLE_BLOCK_SHARE
+                ):
+                    logger.debug(
+                        "Layout: balloon box %s cuts its text block; using %s.",
+                        (boxes[best].x1, boxes[best].y1, boxes[best].x2, boxes[best].y2),
+                        (boxes[i].x1, boxes[i].y1, boxes[i].x2, boxes[i].y2),
+                    )
+                    return i
+        return best
 
     box_fill_of: dict[int, int] = {}
 
