@@ -48,6 +48,10 @@ _WEBP_METHOD = 6  # slower but best compression
 _JPEG_QUALITY = 85
 
 
+class OCRServiceError(RuntimeError):
+    """The Modal OCR service failed on every text region of a page."""
+
+
 @dataclass
 class RenderTextUnit:
     """A renderable text unit, potentially split from a larger detected region."""
@@ -203,9 +207,10 @@ def prepare_page(
     # Run OCR on Modal with up to 3 parallel calls
     def _ocr_one(
         task: tuple[int, int, TextRegion],
-    ) -> tuple[int, int, TextRegion, str, float | None, float | None]:
+    ) -> tuple[int, int, TextRegion, str, float | None, float | None, str | None]:
         region_idx, sub_idx, ocr_region = task
         reading = ocr_engine.extract_reading(ocr_region.cropped, ocr_region.mask)
+        service_error = reading.error
         refined = lettering.get(region_idx)
         if refined is not None:
             views = _lettering_ocr_views(ocr_region.cropped, refined.glyph_lab)
@@ -217,7 +222,15 @@ def prepare_page(
         tilt = None
         if not in_balloon:
             reading, tilt = _deskewed_reading(ocr_engine, ocr_region, reading)
-        return region_idx, sub_idx, ocr_region, reading.text.strip(), reading.confidence, tilt
+        return (
+            region_idx,
+            sub_idx,
+            ocr_region,
+            reading.text.strip(),
+            reading.confidence,
+            tilt,
+            service_error,
+        )
 
     if len(all_ocr_tasks) > 1:
         from concurrent.futures import ThreadPoolExecutor
@@ -233,9 +246,18 @@ def prepare_page(
     else:
         ocr_results = [_ocr_one(t) for t in all_ocr_tasks]
 
+    service_errors = [result[6] for result in ocr_results if result[6] is not None]
+    if ocr_results and len(service_errors) == len(ocr_results):
+        # A broken or outdated OCR service must fail the page loudly; saving
+        # the untranslated original would look like a finished translation.
+        raise OCRServiceError(
+            f"OCR service failed on all {len(ocr_results)} text region(s) of "
+            f"{image_path.name}: {service_errors[0]}"
+        )
+
     empty_ocr_units = 0
     unsure_ocr_units = 0
-    for region_idx, sub_idx, ocr_region, text, confidence, tilt in ocr_results:
+    for region_idx, sub_idx, ocr_region, text, confidence, tilt, _ in ocr_results:
         if not text:
             empty_ocr_units += 1
             continue

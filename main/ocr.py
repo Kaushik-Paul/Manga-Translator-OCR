@@ -28,11 +28,14 @@ class OCRReading:
 
     `confidence` is the mean and `min_confidence` the lowest probability of
     the generated tokens; both are None when the service gave no scores.
+    `error` holds the message when the Modal call itself failed, so callers
+    can tell a broken service from a crop with no text.
     """
 
     text: str
     confidence: float | None = None
     min_confidence: float | None = None
+    error: str | None = None
 
 
 class ModalOCREngine:
@@ -92,7 +95,7 @@ class ModalOCREngine:
             return _reading_from_service(self._modal_ocr.ocr_scored.remote(png_bytes))
         except Exception as e:
             logger.warning("Modal OCR call failed: %s", e)
-            return OCRReading("")
+            return OCRReading("", error=str(e))
 
     @staticmethod
     def _encode_png(image: NDArray) -> bytes:
