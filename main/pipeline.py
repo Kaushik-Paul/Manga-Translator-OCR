@@ -469,7 +469,7 @@ def finish_page(
             region.w,
             region.h,
             region.mask,
-            clip_mask=_bubble_clip_for_region(unit.bubble, region),
+            clip_mask=_bubble_clip_for_region(unit.bubble, region, image),
         )
         if unit.bubble is None:
             window = _lettering_erase_window(image, unit)
@@ -3893,7 +3893,9 @@ def _bubble_context_region(
     )
 
 
-def _bubble_clip_for_region(bubble: BubbleMask | None, region: TextRegion) -> np.ndarray | None:
+def _bubble_clip_for_region(
+    bubble: BubbleMask | None, region: TextRegion, image: np.ndarray | None = None
+) -> np.ndarray | None:
     """Balloon interior (slightly grown) projected into ``region`` coordinates."""
     if bubble is None:
         return None
@@ -3913,7 +3915,84 @@ def _bubble_clip_for_region(bubble: BubbleMask | None, region: TextRegion) -> np
     # balloon estimate falls short of them.
     if region.mask is not None:
         clip[cv2.dilate(region.mask, np.ones((3, 3), np.uint8)) > 0] = 255
+    if image is not None:
+        clip[_balloon_outline_ink(image, bubble, region) > 0] = 0
     return clip
+
+
+# How far (px) inside and outside the balloon interior's edge the outline is
+# looked for, and how much of the edge one outline stroke must line.
+_OUTLINE_BAND_PX = 3
+_MIN_OUTLINE_SHARE = 0.25
+
+
+def _balloon_outline_ink(
+    image: np.ndarray, bubble: BubbleMask, region: TextRegion
+) -> np.ndarray:
+    """Balloon outline ink, in ``region`` coordinates.
+
+    The balloon interior can take in part of the outline (the glyph footprint
+    added to it is closed with a box, and fills leak into thin outlines), and
+    the erase halo grown around the glyphs then cuts the outline and lets the
+    art behind it into the balloon.  Ink outside the detector's glyph mask
+    belongs to the outline when it joins one stroke lining a large share of
+    the interior's edge.  Glyph pixels are left out, so a glyph touching the
+    outline is still erased.  See-through balloons (an inset ellipse over the
+    art) have no such stroke, so nothing is kept there.
+    """
+    page_h, page_w = image.shape[:2]
+    out = np.zeros((region.h, region.w), dtype=np.uint8)
+    pad = _OUTLINE_BAND_PX + 1
+    bx1, by1 = max(0, bubble.x - pad), max(0, bubble.y - pad)
+    bx2 = min(page_w, bubble.x + bubble.w + pad)
+    by2 = min(page_h, bubble.y + bubble.h + pad)
+    interior = np.zeros((by2 - by1, bx2 - bx1), dtype=np.uint8)
+    interior[
+        bubble.y - by1 : bubble.y - by1 + bubble.h, bubble.x - bx1 : bubble.x - bx1 + bubble.w
+    ] = bubble.mask
+    interior = (interior > 0).astype(np.uint8)
+    gray = cv2.cvtColor(image[by1:by2, bx1:bx2], cv2.COLOR_BGR2GRAY)
+    paper = gray[interior > 0]
+    if paper.size == 0:
+        return out
+    ink = gray < float(np.percentile(paper, 90)) * 0.75
+
+    band = cv2.getStructuringElement(
+        cv2.MORPH_ELLIPSE, (2 * _OUTLINE_BAND_PX + 1, 2 * _OUTLINE_BAND_PX + 1)
+    )
+    ring_out = (cv2.dilate(interior, band) > 0) & (interior == 0)
+    glyphs = np.zeros_like(interior)
+    gx1, gy1 = max(region.x, bx1), max(region.y, by1)
+    gx2, gy2 = min(region.x + region.w, bx2), min(region.y + region.h, by2)
+    if region.mask is not None and gx2 > gx1 and gy2 > gy1:
+        glyphs[gy1 - by1 : gy2 - by1, gx1 - bx1 : gx2 - bx1] = region.mask[
+            gy1 - region.y : gy2 - region.y, gx1 - region.x : gx2 - region.x
+        ]
+    glyphs = cv2.dilate(glyphs, np.ones((3, 3), np.uint8)) > 0
+    candidates = (ink & ~glyphs).astype(np.uint8)
+    count, labels = cv2.connectedComponents(candidates, connectivity=8)
+    if count <= 1:
+        return out
+    contours, _ = cv2.findContours(interior, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    perimeter = sum(len(c) for c in contours)
+    ring_counts = np.bincount(labels[ring_out], minlength=count)
+    # A ring of _OUTLINE_BAND_PX pixels lines each perimeter pixel.
+    outline_ids = np.flatnonzero(
+        ring_counts >= _MIN_OUTLINE_SHARE * _OUTLINE_BAND_PX * perimeter
+    )
+    outline_ids = outline_ids[outline_ids > 0]
+    if outline_ids.size == 0:
+        return out
+    keep = np.isin(labels, outline_ids)
+
+    x1, y1 = max(region.x, bx1), max(region.y, by1)
+    x2 = min(region.x + region.w, bx2)
+    y2 = min(region.y + region.h, by2)
+    if x2 > x1 and y2 > y1:
+        out[y1 - region.y : y2 - region.y, x1 - region.x : x2 - region.x] = (
+            keep[y1 - by1 : y2 - by1, x1 - bx1 : x2 - bx1].astype(np.uint8) * 255
+        )
+    return out
 
 
 def _bubble_avoid_masks(
