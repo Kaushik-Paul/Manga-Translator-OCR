@@ -81,6 +81,8 @@ class PreparedPage:
     empty_ocr_units: int = 0
     # Lettering left untouched because its OCR reading was unsure.
     unsure_ocr_units: int = 0
+    # The detector's page text mask, for marks no unit's region took in.
+    text_mask: np.ndarray | None = None
 
     def source_texts_in_reading_order(self) -> list[str]:
         return [self.units[i].source_text for i in _manga_reading_order(self.units)]
@@ -365,6 +367,7 @@ def prepare_page(
         detected_units=len(all_ocr_tasks),
         empty_ocr_units=empty_ocr_units,
         unsure_ocr_units=unsure_ocr_units,
+        text_mask=text_mask,
     )
 
 
@@ -464,7 +467,8 @@ def finish_page(
     # entire mask would create blank balloons with no possible replacement.
     # Lettering on the art (no balloon) is also rebuilt with LaMa below.
     lettering_mask = np.zeros(result.shape[:2], dtype=np.uint8)
-    lettering_windows: dict[int, tuple[int, int, np.ndarray]] = {}
+    lettering_windows: dict[int, list[tuple[int, int, np.ndarray]]] = {}
+    orphan_text = _orphan_text_mask(prepared.text_mask, units)
     for unit_idx, (unit, should_inpaint) in enumerate(zip(units, inpaintable_unit_mask)):
         if not should_inpaint:
             continue
@@ -481,8 +485,12 @@ def finish_page(
         if unit.bubble is None:
             window = _lettering_erase_window(image, unit)
             if window is not None:
-                lettering_windows[unit_idx] = window
-                _paint_window(lettering_mask, window, 255)
+                # Marks the unit's region missed (the dots after an SFX)
+                # are rebuilt by LaMa with it; the layout never sees them.
+                windows = [window] + _lettering_trailing_marks(orphan_text, unit)
+                lettering_windows[unit_idx] = windows
+                for part in windows:
+                    _paint_window(lettering_mask, part, 255)
     # The renderers read the erased pixels to place text (flat surfaces,
     # balloon outlines), and LaMa's rebuilt art changes those decisions.  So
     # text is laid out on the OpenCV erase as before, and the LaMa pixels
@@ -663,8 +671,8 @@ def finish_page(
                     unit=unit,
                     protected_mask=rendered_pixel_mask,
                 )
-                if unit_idx in lettering_windows:
-                    _paint_window(lettering_mask, lettering_windows[unit_idx], 0)
+                for part in lettering_windows.get(unit_idx, []):
+                    _paint_window(lettering_mask, part, 0)
 
     if lettering_clean is not None:
         rebuilt = (lettering_mask > 0) & ~_drawn_text_area(rendered_pixel_mask)
@@ -1033,6 +1041,107 @@ def _lettering_erase_window(
         return x1, y1, np.full((y2 - y1, x2 - x1), 255, dtype=np.uint8)
     full_mask = build_inpaint_mask(region.cropped, region.mask)
     return x1, y1, full_mask[y1 - region.y : y2 - region.y, x1 - region.x : x2 - region.x]
+
+
+def _orphan_text_mask(
+    text_mask: np.ndarray | None, units: list[RenderTextUnit]
+) -> np.ndarray | None:
+    """Detector text pixels that no unit's region mask took in."""
+    if text_mask is None:
+        return None
+    orphan = text_mask > 0
+    page_h, page_w = orphan.shape
+    for unit in units:
+        r = unit.region
+        if r.mask is None:
+            continue
+        x1, y1 = max(0, r.x), max(0, r.y)
+        x2, y2 = min(page_w, r.x + r.w), min(page_h, r.y + r.h)
+        if x2 <= x1 or y2 <= y1:
+            continue
+        claimed = r.mask[y1 - r.y : y2 - r.y, x1 - r.x : x2 - r.x] > 0
+        orphan[y1:y2, x1:x2] &= ~claimed
+    return orphan
+
+
+# Trailing marks of lettering (the dots after "ジャリ" or "ザザ"): pieces of the
+# detector's mask that no unit took, continuing the column (or row) within
+# this many glyph sizes of its end, each at most _TRAILING_MARK_MAX_SHARE of a
+# glyph and within _TRAILING_MARK_LANE of the column's sides.
+_TRAILING_MARK_REACH = 1.0
+_TRAILING_MARK_MAX_SHARE = 0.7
+_TRAILING_MARK_LANE = 0.3
+_TRAILING_MARK_GROW = 0.12
+
+
+def _lettering_trailing_marks(
+    orphan_text: np.ndarray | None, unit: RenderTextUnit
+) -> list[tuple[int, int, np.ndarray]]:
+    """LaMa windows for marks continuing a lettering unit past its region."""
+    region = unit.region
+    if orphan_text is None or region.mask is None:
+        return []
+    ys, xs = np.nonzero(region.mask)
+    chars = len(_reading_core(unit.source_text)) or 1
+    if ys.size == 0:
+        return []
+    gx1, gy1 = region.x + int(xs.min()), region.y + int(ys.min())
+    gx2, gy2 = region.x + int(xs.max()) + 1, region.y + int(ys.max()) + 1
+    glyph = ((gx2 - gx1) * (gy2 - gy1) / chars) ** 0.5
+    vertical = gy2 - gy1 >= gx2 - gx1
+    reach = glyph * _TRAILING_MARK_REACH
+    lane = glyph * _TRAILING_MARK_LANE
+    page_h, page_w = orphan_text.shape
+    # Search box past the column's end (below) or the row's end (right).
+    if vertical:
+        sx1, sx2 = int(gx1 - lane), int(gx2 + lane)
+        sy1, sy2 = int(gy2 - 0.3 * glyph), int(gy2 + 3 * reach)
+    else:
+        sx1, sx2 = int(gx2 - 0.3 * glyph), int(gx2 + 3 * reach)
+        sy1, sy2 = int(gy1 - lane), int(gy2 + lane)
+    sx1, sy1 = max(0, sx1), max(0, sy1)
+    sx2, sy2 = min(page_w, sx2), min(page_h, sy2)
+    if sx2 <= sx1 or sy2 <= sy1:
+        return []
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(
+        orphan_text[sy1:sy2, sx1:sx2].astype(np.uint8), connectivity=8
+    )
+    pieces = []
+    for k in range(1, count):
+        x, y, w, h, area = (int(v) for v in stats[k])
+        if area < 4 or max(w, h) > glyph * _TRAILING_MARK_MAX_SHARE:
+            continue
+        # Cut by the search box: part of something bigger.
+        if (x == 0 and sx1 > 0) or (y == 0 and sy1 > 0):
+            continue
+        if x + w == sx2 - sx1 or y + h == sy2 - sy1:
+            continue
+        near = (sy1 + y) if vertical else (sx1 + x)
+        far = (sy1 + y + h) if vertical else (sx1 + x + w)
+        pieces.append((near, far, k, x, y, w, h))
+    pieces.sort()
+    end = gy2 if vertical else gx2
+    grow = max(3, int(round(glyph * _TRAILING_MARK_GROW)))
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * grow + 1, 2 * grow + 1))
+    windows: list[tuple[int, int, np.ndarray]] = []
+    for near, far, k, x, y, w, h in pieces:
+        if near - end > reach:
+            break
+        x1, y1 = max(0, sx1 + x - grow), max(0, sy1 + y - grow)
+        x2, y2 = min(page_w, sx1 + x + w + grow), min(page_h, sy1 + y + h + grow)
+        piece = np.zeros((y2 - y1, x2 - x1), dtype=np.uint8)
+        piece[
+            sy1 + y - y1 : sy1 + y + h - y1, sx1 + x - x1 : sx1 + x + w - x1
+        ] = (labels[y : y + h, x : x + w] == k).astype(np.uint8) * 255
+        windows.append((x1, y1, cv2.dilate(piece, kernel)))
+        end = max(end, far)
+    if windows:
+        logger.debug(
+            "  Lettering '%s': %d trailing mark(s) past its region added to the LaMa mask.",
+            unit.source_text[:20],
+            len(windows),
+        )
+    return windows
 
 
 def _drawn_text_area(rendered_pixel_mask: np.ndarray) -> np.ndarray:
