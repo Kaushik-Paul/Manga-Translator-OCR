@@ -22,11 +22,6 @@ The detector mask misses small parts of lettering: the dots after it ("ジャリ
 - Tried: adding to the LaMa mask the near-black and near-white bits that touch it and are smaller than a glyph. It fixed dotei2/3, but took in dark hair next to ガチャッ (dotei2/23, repainted orange) and the white outlines of neighbouring untouched lettering (ゾ and は on almarosso/26, half erased). Near-white only, closer and smaller: still half erased は and ゾ. Not merged.
 - Likely fix: the balloon-only `_with_stray_marks` idea for lettering: add blobs in line with the column (dots, glyph ends) within about 1.5 glyph sizes, and never a blob that belongs to another detected text region.
 
-### Narrow balloons still force small text
-Tall thin balloons fit one short word per line, so the longest word sets the size. Since the condensed face (CCWildWordsRoman) takes over near the floor size, dotei2/3 "THE NIGHT ROADS ARE DARK, SO BE CAREFUL." (106 px wide) went from 14 to 17 and dosei/41 "COMMAND MODE!" (149 px) from 19 to 24, still well under the ~40 px source glyphs.
-- Tried: a "narrow: words of max N letters" hint in the line tag. The flash model ignored it (still "GOOD EVENING~", "YOURSELF").
-- Likely fix: one focused follow-up LLM call, only for lines whose render is near the floor size, asking for a shorter version with that word-length limit.
-
 ## Low
 
 ### Straightened titles on coloured art have nowhere to render

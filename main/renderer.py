@@ -5473,57 +5473,33 @@ def _without_flourish(text: str) -> str:
     return (plain[: match.start()].rstrip() + mark).strip()
 
 
-# The condensed face replaces the default one when the default size is within
-# this factor of the readable minimum and the condensed face is this much
-# bigger.  Text of a comfortable size keeps the default face.
-_NARROW_FACE_SMALL_FACTOR = 1.4
-_NARROW_FACE_GAIN = 1.15
-
-
-def render_text_in_bubble(
-    image: NDArray,
+def _fit_text_in_bubble(
     text: str,
     bubble_x: int,
     bubble_y: int,
     bubble_mask: NDArray,
+    page_h: int,
     *,
     max_font_size: int,
-    text_color: tuple[int, int, int] | None = None,
     avoid_mask: NDArray | None = None,
     font_path: str | None = None,
     text_center: tuple[int, int] | None = None,
-) -> tuple[NDArray, bool]:
-    """Render ``text`` inside a segmented balloon interior.
+):
+    """Font, stroke and line layout of ``text`` in a balloon, or None.
 
-    Args:
-        image: Page image (BGR), already inpainted.
-        text: Translated text.
-        bubble_x, bubble_y: Page position of ``bubble_mask``.
-        bubble_mask: uint8 balloon interior (non-zero = inside).
-        max_font_size: Upper bound for the font size (from source glyph size).
-        text_color: Detected chromatic text colour (RGB) or None.
-        avoid_mask: Optional uint8 mask, same shape as ``bubble_mask``, of
-            pixels that must stay free (e.g. a neighbouring balloon).
-        font_path: Font override; defaults to the dialogue font.
-        text_center: Page position of the source glyphs' centre. When the
-            interior's centre is far from it (the fill leaked out of the
-            balloon, for example into outlined SFX), the text is centred on
-            the glyphs instead, which always sit in the real balloon.
-
-    Returns:
-        (image, rendered) - the input image unchanged when nothing fits.
+    Returns ``(clean_text, inside_mask, (font, stroke, layout))``; see
+    `render_text_in_bubble` for the arguments.
     """
     font_file = font_path or _DIALOGUE_FONT_PATH or _DEFAULT_FONT_PATH
     clean = " ".join(_sanitize_for_font(text, font_file).split())
     if not clean or not font_file:
-        return image, False
+        return None
 
-    page_h, page_w = image.shape[:2]
     inside = bubble_mask > 0
     if avoid_mask is not None and avoid_mask.shape == bubble_mask.shape:
         inside &= avoid_mask == 0
     if int(np.count_nonzero(inside)) < 64:
-        return image, False
+        return None
 
     # Pad with background so the crop edge counts as balloon boundary (the
     # mask is cropped tight to the balloon bbox).
@@ -5610,8 +5586,81 @@ def render_text_in_bubble(
             if found is not None:
                 clean = plain
     if found is None:
-        return image, False
+        return None
+    return clean, inside, found
 
+
+def bubble_text_size(
+    text: str,
+    bubble_x: int,
+    bubble_y: int,
+    bubble_mask: NDArray,
+    page_h: int,
+    **kwargs,
+) -> int:
+    """Font size `render_text_in_bubble` would use for ``text`` (0 if it does not fit)."""
+    fitted = _fit_text_in_bubble(text, bubble_x, bubble_y, bubble_mask, page_h, **kwargs)
+    if fitted is None:
+        return 0
+    return int(getattr(fitted[2][0], "size", 0))
+
+
+# The condensed face replaces the default one when the default size is within
+# this factor of the readable minimum and the condensed face is this much
+# bigger.  Text of a comfortable size keeps the default face.
+_NARROW_FACE_SMALL_FACTOR = 1.4
+_NARROW_FACE_GAIN = 1.15
+
+
+def render_text_in_bubble(
+    image: NDArray,
+    text: str,
+    bubble_x: int,
+    bubble_y: int,
+    bubble_mask: NDArray,
+    *,
+    max_font_size: int,
+    text_color: tuple[int, int, int] | None = None,
+    avoid_mask: NDArray | None = None,
+    font_path: str | None = None,
+    text_center: tuple[int, int] | None = None,
+) -> tuple[NDArray, bool]:
+    """Render ``text`` inside a segmented balloon interior.
+
+    Args:
+        image: Page image (BGR), already inpainted.
+        text: Translated text.
+        bubble_x, bubble_y: Page position of ``bubble_mask``.
+        bubble_mask: uint8 balloon interior (non-zero = inside).
+        max_font_size: Upper bound for the font size (from source glyph size).
+        text_color: Detected chromatic text colour (RGB) or None.
+        avoid_mask: Optional uint8 mask, same shape as ``bubble_mask``, of
+            pixels that must stay free (e.g. a neighbouring balloon).
+        font_path: Font override; defaults to the dialogue font.
+        text_center: Page position of the source glyphs' centre. When the
+            interior's centre is far from it (the fill leaked out of the
+            balloon, for example into outlined SFX), the text is centred on
+            the glyphs instead, which always sit in the real balloon.
+
+    Returns:
+        (image, rendered) - the input image unchanged when nothing fits.
+    """
+    page_h, page_w = image.shape[:2]
+    fitted = _fit_text_in_bubble(
+        text,
+        bubble_x,
+        bubble_y,
+        bubble_mask,
+        page_h,
+        max_font_size=max_font_size,
+        avoid_mask=avoid_mask,
+        font_path=font_path,
+        text_center=text_center,
+    )
+    if fitted is None:
+        return image, False
+    clean, inside, found = fitted
+    bh, bw = inside.shape
     font, stroke, (lines, centers, tops, _line_h) = found
 
     # Colour: black text on light paper / white on dark paper, unless the
