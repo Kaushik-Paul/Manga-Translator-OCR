@@ -158,6 +158,7 @@ Every page costs Modal compute and LLM tokens, and takes time.
 - **Fixes must be generic.** They must improve translation quality across manga, not just on the reported pages. Do not add a change that fixes the examples but makes other pages worse.
 - **Always compare against a baseline.** Run the same pages on unchanged `master` (stash your changes or use a separate worktree) into `output/<task>-before/`, then with your change into `output/<task>-after/`, and look at both. Regressions often come from collision luck in the older renderer path, not from your change, and only a baseline tells them apart.
 - Iterate in small steps until the result is clearly better. If it is not, refine the change and check again. In the PR, report before and after per page.
+- **Clean up when done.** Once the task's PRs are merged and the before/after results are no longer needed, delete your experiment folders under `output/` (`output/<task>-before/`, `output/<task>-after/` and the like) and any debug images or scratch files you wrote. Keep `output/<set>/` (the user's own translated output) and `output/raw-upload-temp/` (used by the app). Look at a folder before deleting it. A session of A/B runs left over 40 experiment folders behind.
 
 ## Pipeline notes
 - Balloon-aware path: the detector's text blocks and mask go to `layout.group_text_by_bubbles`, which produces one unit per balloon, rendered by `renderer.render_text_in_bubble`. Glyphs outside any balloon go through the older region path in `pipeline.py` / `renderer.py`.
