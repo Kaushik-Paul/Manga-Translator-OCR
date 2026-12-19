@@ -528,6 +528,9 @@ def finish_page(
                 # Marks the unit's region missed (the dots after an SFX)
                 # are rebuilt by LaMa with it; the layout never sees them.
                 windows = [window] + _lettering_trailing_marks(orphan_text, unit, dot_units)
+                strokes = _lettering_ink_strokes(image, unit, prepared.text_mask)
+                if strokes is not None:
+                    windows.append(strokes)
                 lettering_windows[unit_idx] = windows
                 for part in windows:
                     _paint_window(lettering_mask, part, 255)
@@ -1166,6 +1169,60 @@ def _lettering_erase_window(
         return x1, y1, np.full((y2 - y1, x2 - x1), 255, dtype=np.uint8)
     full_mask = build_inpaint_mask(region.cropped, region.mask)
     return x1, y1, full_mask[y1 - region.y : y2 - region.y, x1 - region.x : x2 - region.x]
+
+
+# Coloured lettering's strokes the detector mask missed: pixels of its ink
+# colour (Lab distance) within this share of its region's thickness.
+_INK_STROKE_REACH = 0.3
+_INK_STROKE_MAX_DIFF = 30.0
+
+
+def _lettering_ink_strokes(
+    image: np.ndarray, unit: RenderTextUnit, text_mask: np.ndarray | None
+) -> tuple[int, int, np.ndarray] | None:
+    """LaMa window for coloured lettering strokes next to a unit's mask.
+
+    The detector mask can miss thin strokes (kaki/15: the lower stroke of
+    each ニ in a red ニヤ ニヤ ニヤ row), which were left beside the English.
+    Only chromatic ink: black ink would take in the art's lines. A stroke
+    lying more on other lettering's detector mask than on this unit's is
+    that lettering (dosei/30: a pink SFX left alone beside "NGH" was half
+    erased).
+    """
+    region = unit.region
+    if region.mask is None or region.mask.shape[:2] != (region.h, region.w):
+        return None
+    ink = _lettering_ink_lab(image, unit)
+    if ink is None or float(np.hypot(ink[1] - 128.0, ink[2] - 128.0)) < _LETTERING_MIN_CHROMA:
+        return None
+    img_h, img_w = image.shape[:2]
+    reach = max(3, int(round(_INK_STROKE_REACH * min(region.w, region.h))))
+    x1, y1 = max(0, region.x - reach), max(0, region.y - reach)
+    x2 = min(img_w, region.x + region.w + reach)
+    y2 = min(img_h, region.y + region.h + reach)
+    local = np.zeros((y2 - y1, x2 - x1), dtype=np.uint8)
+    rx1, ry1 = max(region.x, 0), max(region.y, 0)
+    rx2, ry2 = min(region.x + region.w, img_w), min(region.y + region.h, img_h)
+    local[ry1 - y1 : ry2 - y1, rx1 - x1 : rx2 - x1] = region.mask[
+        ry1 - region.y : ry2 - region.y, rx1 - region.x : rx2 - region.x
+    ]
+    near = cv2.dilate((local > 0).astype(np.uint8), _ellipse(2 * reach + 1)) > 0
+    lab = cv2.cvtColor(image[y1:y2, x1:x2], cv2.COLOR_BGR2Lab).astype(np.float32)
+    close = np.linalg.norm(lab - ink, axis=2) < _INK_STROKE_MAX_DIFF
+    strokes = (near & close).astype(np.uint8) * 255
+    if text_mask is not None and text_mask.shape[:2] == (img_h, img_w):
+        own = local > 0
+        foreign = (text_mask[y1:y2, x1:x2] > 0) & ~own
+        n, labels = cv2.connectedComponents(strokes, connectivity=8)
+        for c in range(1, n):
+            piece = labels == c
+            if np.count_nonzero(piece & foreign) > np.count_nonzero(piece & own):
+                strokes[piece] = 0
+    if not np.any(strokes):
+        return None
+    # Their anti-aliased edges and glow too: LaMa continues any ink left at
+    # the mask edge.
+    return x1, y1, cv2.dilate(strokes, _ellipse(9))
 
 
 def _orphan_text_mask(
