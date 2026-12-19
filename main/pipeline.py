@@ -4712,6 +4712,11 @@ _OCR_PUNCT_RE = re.compile(r"[\s…．.。、・,:;!?！？♡♥❤～〜ー\-]
 # Mean token probability below which manga-ocr's reading of lettering outside
 # balloons is treated as a guess. Measured on almarosso/26+37, takemama/3 and
 # dotei2/20: misread SFX and logos scored 0.12-0.58, correct reads 0.67+.
+# A punctuation-only reading counts as a cut-off lettering piece when its box
+# is at least this tall and wide (fraction of page height): dots are smaller.
+_MIN_PUNCT_FRAGMENT_RATIO = 0.02
+# Lettering this short beside such a piece is likely part of the same SFX.
+_MAX_SFX_PIECE_CHARS = 3
 _MIN_LETTERING_OCR_CONFIDENCE = 0.6
 # Inside balloons dialogue reads at 0.77+ on the test pages; a short reading
 # below this is lettering on the art that a balloon estimate took in
@@ -4770,15 +4775,27 @@ def _merge_lettering_fragments(
     a lone one-character SFX.  Merged units get their own parent region
     (appended to `regions`).
 
+    A glyph-sized piece read as punctuation only is a fragment too: the
+    "シッ" of a "ギシッ" cut in two reads as "．．．" and stayed on the page
+    next to the translated "ギ".  When its merge fails it stays a dot unit
+    (never rendered), as before.
+
     Returns the new unit list and the number of fragments left untouched.
     """
     settled: set[int] = set()  # ids of fragments kept as they are
+    min_glyph = max(16, int(image.shape[0] * _MIN_PUNCT_FRAGMENT_RATIO))
+
+    def is_punct_piece(unit: RenderTextUnit) -> bool:
+        return (
+            not _reading_core(unit.source_text)
+            and min(unit.region.w, unit.region.h) >= min_glyph
+        )
 
     def is_fragment(unit: RenderTextUnit) -> bool:
         return (
             unit.bubble is None
             and id(unit) not in settled
-            and len(_reading_core(unit.source_text)) == 1
+            and (len(_reading_core(unit.source_text)) == 1 or is_punct_piece(unit))
         )
 
     if not any(is_fragment(u) for u in units):
@@ -4837,13 +4854,40 @@ def _merge_lettering_fragments(
                     text[:40],
                     reading.confidence,
                 )
+            else:
+                logger.debug(
+                    "  Lettering fragment '%s' with '%s' read '%s' (conf=%s); not merged.",
+                    fragment.source_text,
+                    neighbour.source_text[:20],
+                    text[:40],
+                    "?" if reading.confidence is None else f"{reading.confidence:.2f}",
+                )
         if merged is not None:
             position = min(result.index(fragment), result.index(neighbour))
             result = [u for u in result if u is not fragment and u is not neighbour]
             result.insert(position, merged)
             continue
-        if neighbour is None and fragment.style_hint != "sfx":
-            # A lone one-character line (a moan such as "ん") is a real line.
+        if (
+            is_punct_piece(fragment)
+            and neighbour is not None
+            and len(_reading_core(neighbour.source_text)) <= _MAX_SFX_PIECE_CHARS
+        ):
+            # The piece and the short lettering beside it cannot be read
+            # together, so the neighbour's reading covers only part of one
+            # SFX ("キャ" of an unreadable "ギシッ"): leave both untouched
+            # rather than half translate it.
+            logger.debug(
+                "  Left lettering '%s' alone: its piece '%s' does not read with it.",
+                neighbour.source_text,
+                fragment.source_text,
+            )
+            settled.add(id(fragment))
+            result.remove(neighbour)
+            left_alone += 1
+            continue
+        if is_punct_piece(fragment) or (neighbour is None and fragment.style_hint != "sfx"):
+            # A lone one-character line (a moan such as "ん") is a real line;
+            # dots stay for the trailing-mark erase.
             settled.add(id(fragment))
             continue
         logger.debug(
