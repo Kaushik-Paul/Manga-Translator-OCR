@@ -13,7 +13,6 @@ Decided against: sending the page image to the model (a vision model). It would 
 
 ## High
 
-- **One see-through balloon's column split into two units.** futari/37: わかった？ in a translucent balloon over a shirt is read as わか and った？, translated as "YOU" and "GOT IT?" and drawn far apart in the same balloon. A drawn line of the art probably cuts the balloon's fill in two, and each half becomes a balloon unit. Likely fix: in `layout.group_text_by_bubbles`, join balloon units whose glyphs belong to one detector text block and sit in the same detected balloon box.
 - **First glyph of a column taken by the touching balloon above.** kaki/4: two touching balloons hold キケン？ and 大丈夫 おしりぅぇ; 大 goes to the upper unit, so they read キケン？大 and 丈夫おしりうぇ and come out as "DANGER? BIG" and "STURDY BUTT WHE". Likely fix: when `_apply_bubble_boxes` splits a fill per detected balloon, assign glyphs by text block (a block's glyphs stay together) or by which balloon's interior holds the glyph's centre, not by the smallest box around it.
 - **Thin coloured SFX row half erased.** kaki/15: two rows of red ニヤ ニヤ ニヤ above a crowd. Both read ニャニヤニヤ; the left row becomes a big black "GRIN GRIN GRIN", the right row is read as dialogue, only its middle is erased (ニヤ and ーヤ stay) and a tiny stacked "GRIN GRIN GRIN" is drawn there. Likely fix: give the same reading the same style ("sfx" when another unit with that text is SFX, or for repeated short kana), and erase the whole row (the detector mask covers only part of the thin strokes; grow it to the lettering colour along the row like `_lettering_trailing_marks`).
 
@@ -28,5 +27,6 @@ Decided against: sending the page image to the model (a vision model). It would 
 
 ## Low
 
+- **See-through balloons over busy art erase to smudges.** futari/63: お母さんには言わないで in a translucent balloon across a panel border; the erase leaves pale and smeared patches over the window and the white border band (a small red smear too). futari/37: a pale notch where the ? touched the sleeve edge. Likely fix: rebuild balloon units whose erase found a non-paper surface (`_surface_background`) with LaMa as well, like lettering on the art.
 - **Commas drawn in vertical SFX.** hige/5: ぐぐっ… is read as んぐっ、んっ、 and drawn vertically as "MMGH, MMH,". Likely fix: strip commas from SFX render text (`_render_vertical_sfx` and the horizontal SFX path).
 - **Stroke left beside a translated moan.** dosei/55 top left: あぁっ becomes "OH!" with the top stroke of the first あ left above it. Likely fix: check whether the stroke is in the detector mask; if not, extend `_lettering_trailing_marks`-style mask growth to pieces touching the region's edge.
