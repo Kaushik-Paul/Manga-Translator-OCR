@@ -3329,8 +3329,21 @@ def _is_effect_like_source(clean: str, kana_count: int, kanji_count: int) -> boo
     if kana_count <= 8 and any(ch in clean for ch in "っッぁぃぅぇぉァィゥェォー〜～"):
         return True
 
-    return kana_count <= 8 and re.search(r"([\u3040-\u30ff])\1", kana) is not None
+    if kana_count <= 8 and re.search(r"([\u3040-\u30ff])\1", kana) is not None:
+        return True
 
+    # One short sound said over and over (ニヤニヤ, ドキドキ). Small kana count
+    # as large: OCR mixes them up (kaki/15: of two ニヤニヤニヤ rows read as
+    # ニャニヤニヤ, one was taken for dialogue and drawn unlike the other).
+    return (
+        kana_count <= 12
+        and re.fullmatch(r"(.{1,3})\1+", kana.translate(_SMALL_TO_LARGE_KANA)) is not None
+    )
+
+
+_SMALL_TO_LARGE_KANA = str.maketrans(
+    "ぁぃぅぇぉっゃゅょゎァィゥェォッャュョヮ", "あいうえおつやゆよわアイウエオツヤユヨワ"
+)
 
 
 _SFX_LABEL_RE = re.compile(
