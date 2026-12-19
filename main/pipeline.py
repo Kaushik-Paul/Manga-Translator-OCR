@@ -23,6 +23,7 @@ from .inpainter import get_inpainter
 from .layout import BubbleMask, TextGroup, group_text_by_bubbles
 from .ocr import OCRReading, get_ocr_engine
 from .renderer import (
+    bubble_letter_budget,
     bubble_min_font_size,
     build_inpaint_mask,
     detect_text_color,
@@ -590,6 +591,9 @@ def finish_page(
                 allow_bubble_expansion=True,
                 return_status=True,
                 max_font_size=_source_glyph_font_size(unit),
+                # A balloon's line keeps its meaning: the box fitters'
+                # shortening keeps only the words that fit.
+                keep_all_words=unit.bubble is not None,
             )
             if did_render and _render_collides_with_previous(
                 rendered_result=rendered_result,
@@ -619,6 +623,7 @@ def finish_page(
                     allow_bubble_expansion=False,
                     return_status=True,
                     max_font_size=_source_glyph_font_size(unit),
+                    keep_all_words=unit.bubble is not None,
                 )
                 if retry_did_render and not _render_collides_with_previous(
                     rendered_result=retry_result,
@@ -649,6 +654,7 @@ def finish_page(
                     allow_bubble_expansion=False,
                     return_status=True,
                     max_font_size=_source_glyph_font_size(unit),
+                    keep_all_words=unit.bubble is not None,
                 )
                 if sfx_did_render and not _render_collides_with_previous(
                     rendered_result=sfx_result,
@@ -4256,34 +4262,56 @@ def _shorten_narrow_balloon_lines(
     focused follow-up asks for words a few letters shorter.
     """
     floor = bubble_min_font_size(page_h)
-    candidates: list[tuple[int, int, int]] = []
+    candidates: list[tuple[int, int, int, int]] = []
     for idx, (unit, text, ok) in enumerate(zip(units, texts, renderable)):
         if not ok or unit.bubble is None or unit.style_hint == "sfx":
             continue
         words = re.findall(r"[A-Za-z']+", text)
         longest = max((len(w) for w in words), default=0)
-        if longest <= _MIN_SHORTEN_WORD:
+        if not words:
             continue
         size = _balloon_text_size(unit, text, avoid_masks.get(idx), page_h)
         if size >= floor * _SHORTEN_SIZE_FACTOR:
             continue
-        candidates.append((idx, size, max(_MIN_SHORTEN_WORD, longest - 2)))
+        limit = max(_MIN_SHORTEN_WORD, longest - 2)
+        total = 0
+        if size == 0:
+            # Fits at no size: the balloon's width, not the current wording,
+            # sets the limits ("PUTTING" can never fit a 52 px balloon).
+            per_line, total = bubble_letter_budget(
+                unit.bubble.mask, page_h, avoid_masks.get(idx)
+            )
+            if per_line >= 2:
+                limit = min(longest - 1, per_line)
+            total = max(1, total)
+        elif longest <= _MIN_SHORTEN_WORD:
+            continue
+        if limit < 2:
+            continue
+        candidates.append((idx, size, limit, total))
     if not candidates:
         return texts
 
     rewrites = shorten_for_narrow_balloons(
-        [(units[idx].source_text, texts[idx], limit) for idx, _, limit in candidates],
+        [
+            (units[idx].source_text, texts[idx], limit, total)
+            for idx, _, limit, total in candidates
+        ],
         model=cfg.active_translation_model,
     )
     result = list(texts)
-    for (idx, size, limit), rewrite in zip(candidates, rewrites):
+    for (idx, size, limit, _total), rewrite in zip(candidates, rewrites):
         rewrite = _sanitize_translated_text(text=rewrite) if rewrite else ""
         new_size = (
             _balloon_text_size(units[idx], rewrite, avoid_masks.get(idx), page_h)
             if rewrite
             else 0
         )
-        keep = new_size > 0 and new_size >= max(size * _SHORTEN_GAIN, size + 2)
+        keep = (
+            new_size > 0
+            and new_size >= max(size * _SHORTEN_GAIN, size + 2)
+            and not _cuts_a_word_short(texts[idx], rewrite)
+        )
         logger.debug(
             "  Narrow balloon line (size %d, max %d letters): '%s' -> '%s' (size %d)%s",
             size,
@@ -4296,6 +4324,17 @@ def _shorten_narrow_balloon_lines(
         if keep:
             result[idx] = rewrite
     return result
+
+
+def _cuts_a_word_short(original: str, rewrite: str) -> bool:
+    """True when ``rewrite`` trails off mid-word ("VAGINA..." as "VAG...")."""
+    original_words = set(re.findall(r"[A-Z']+", original.upper()))
+    for cut in re.findall(r"([A-Z']{2,})(?:\.\.\.|…)", rewrite.upper()):
+        if cut not in original_words and any(
+            word.startswith(cut) and word != cut for word in original_words
+        ):
+            return True
+    return False
 
 
 def _bubble_clip_for_region(
