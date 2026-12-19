@@ -557,7 +557,13 @@ def group_text_by_bubbles(
     # balloon unit when its glyphs are a sensible share of the "balloon".
     groups: list[TextGroup] = []
     claimed = np.zeros(n, dtype=bool)
+    chroma: NDArray | None = None
     for key, ids in units.items():
+        if key[0] == "bubble" and len(ids) > 1:
+            if chroma is None:
+                lab = cv2.cvtColor(image, cv2.COLOR_BGR2LAB).astype(np.float32)
+                chroma = np.hypot(lab[..., 1] - 128.0, lab[..., 2] - 128.0)
+            ids = _without_colour_lettering(ids, labels, stats, chroma)
         gx1, gy1, gx2, gy2 = _bbox_of(stats, ids)
         local = labels[gy1:gy2, gx1:gx2]
         gmask = np.isin(local, ids).astype(np.uint8) * 255
@@ -600,6 +606,62 @@ def group_text_by_bubbles(
         int(residual_ids.size),
     )
     return groups, residual
+
+
+# Big lettering is "foreign" to a balloon's text when its ink is at least this
+# much more colourful (Lab chroma) than the text, and at least this colourful.
+_FOREIGN_CHROMA_GAP = 30.0
+_FOREIGN_MIN_CHROMA = 40.0
+# ...and when its largest piece is this many times the text's glyph size.
+_FOREIGN_SIZE_FACTOR = 2.0
+
+
+def _without_colour_lettering(
+    ids: list[int], labels: NDArray, stats: NDArray, chroma: NDArray
+) -> list[int]:
+    """A balloon unit's glyph components without coloured SFX lettering.
+
+    A see-through balloon's box ellipse and its text block's box can take in
+    strokes of a big coloured SFX beside the balloon (dosei/30: pink グボッ
+    over the balloon's tail); they were erased with the balloon's text and
+    left blotches.  Components far more colourful than the rest of the
+    unit's text are dropped when they include a piece much bigger than its
+    glyphs, so they go to the lettering path instead.  A coloured word in
+    dark dialogue is glyph-sized and stays.
+    """
+    if len(ids) < 2:
+        return ids
+    ink = {}
+    for cid in ids:
+        x, y, w, h = (int(v) for v in stats[cid, :4])
+        local = labels[y : y + h, x : x + w] == cid
+        ink[cid] = float(np.percentile(chroma[y : y + h, x : x + w][local], 80))
+    areas = {cid: int(stats[cid, cv2.CC_STAT_AREA]) for cid in ids}
+    order = sorted(ids, key=lambda c: ink[c])
+    half, seen, reference = sum(areas.values()) / 2.0, 0, ink[order[-1]]
+    for cid in order:
+        seen += areas[cid]
+        if seen >= half:
+            reference = ink[cid]
+            break
+    foreign = [
+        c
+        for c in ids
+        if ink[c] >= _FOREIGN_MIN_CHROMA and ink[c] - reference >= _FOREIGN_CHROMA_GAP
+    ]
+    if not foreign:
+        return ids
+    kept = [c for c in ids if c not in foreign]
+    if sum(areas[c] for c in kept) < sum(areas[c] for c in foreign):
+        return ids
+    glyph = float(np.median([max(stats[c, 2], stats[c, 3]) for c in kept]))
+    biggest = max(max(stats[c, 2], stats[c, 3]) for c in foreign)
+    if biggest < _FOREIGN_SIZE_FACTOR * glyph:
+        return ids
+    logger.debug(
+        "Layout: %d coloured lettering piece(s) left out of a balloon unit.", len(foreign)
+    )
+    return kept
 
 
 # Balloon boxes larger than this share of the page are panels, not balloons.
