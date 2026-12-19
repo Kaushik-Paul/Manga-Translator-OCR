@@ -13,7 +13,7 @@ Decided against: sending the page image to the model (a vision model). It would 
 
 ## High
 
-- **Merged SFX column misread as another word.** dotei2/14 panel 4: the column ギシ… is cut into ギ, シ and the dots; the merge reads ギャ + dots as ギャン… (0.72) and it is drawn as "GRRGH..." or "NGAAH...", a moan where the page has a bed creak. Likely fix: when a merged reading is barely over the floor (under 0.8), read the union through the lettering views (`_lettering_ocr_views`) as well and keep it only if two views agree; else leave the pieces alone.
+None open.
 
 ## Medium
 

@@ -4731,6 +4731,9 @@ _MAX_SFX_PIECE_CHARS = 3
 _MAX_SFX_PARTNER_GAP = 4.0
 _MAX_SFX_PARTNER_SIZE_RATIO = 1.6
 _MAX_SFX_PARTNER_INK_DIFF = 25.0
+# A merged lettering reading under this must read the same with the art
+# whited out (_merge_reading_holds).
+_MIN_SURE_MERGE_CONFIDENCE = 0.8
 _MIN_LETTERING_OCR_CONFIDENCE = 0.6
 # Single-view (or disagreeing) readings of SFX-length lettering on the art
 # need this much: wrong SFX reads reached 0.71, correct ones without agreeing
@@ -4851,6 +4854,7 @@ def _merge_lettering_fragments(
                 and not _is_unsure_lettering_reading(
                     text, reading.confidence, _lettering_floor(text)
                 )
+                and _merge_reading_holds(ocr_engine, union, core, reading.confidence)
             ):
                 regions.append(union)
                 parent_index = len(regions) - 1
@@ -4931,6 +4935,34 @@ def _merge_lettering_fragments(
             left_alone += 1
 
     return result, left_alone
+
+
+def _merge_reading_holds(
+    ocr_engine, union: TextRegion, core: str, confidence: float
+) -> bool:
+    """True when a merged lettering reading is sure, or reads the same without the art.
+
+    manga-ocr read a slanted ギシ… column as ギャン… (0.72); with the art
+    around the strokes whited out it read ギャッ…, while a correct merge
+    (あぁっ, 0.79) reads the same in every view.  Readings under
+    _MIN_SURE_MERGE_CONFIDENCE must survive that second view.
+    """
+    if confidence >= _MIN_SURE_MERGE_CONFIDENCE:
+        return True
+    if union.mask is None or union.mask.shape[:2] != union.cropped.shape[:2]:
+        return False
+    keep = cv2.dilate((union.mask > 0).astype(np.uint8), np.ones((3, 3), np.uint8))
+    view = union.cropped.copy()
+    view[keep == 0] = 255
+    second = ocr_engine.extract_reading(view, union.mask)
+    agrees = _reading_core(second.text.strip()) == core
+    if not agrees:
+        logger.debug(
+            "  Merged lettering read '%s' without the art, not '%s'.",
+            second.text.strip()[:40],
+            core,
+        )
+    return agrees
 
 
 def _lettering_ink_lab(image: np.ndarray, unit: RenderTextUnit) -> np.ndarray | None:
