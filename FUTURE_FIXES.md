@@ -13,7 +13,7 @@ Decided against: sending the page image to the model (a vision model). It would 
 
 ## High
 
-- **Thin coloured SFX row half erased.** kaki/15: two rows of red ニヤ ニヤ ニヤ above a crowd. Both read ニャニヤニヤ; the left row becomes a big black "GRIN GRIN GRIN", the right row is read as dialogue, only its middle is erased (ニヤ and ーヤ stay) and a tiny stacked "GRIN GRIN GRIN" is drawn there. Likely fix: give the same reading the same style ("sfx" when another unit with that text is SFX, or for repeated short kana), and erase the whole row (the detector mask covers only part of the thin strokes; grow it to the lettering colour along the row like `_lettering_trailing_marks`).
+- **Pink SFX half erased beside its translation.** dosei/30 left edge: the pink うっ (read くっ, 0.89) becomes "NGH", but its region covers only the top strokes; the つ body and the small っ below stay, now partly erased by `_lettering_ink_strokes` (before: not erased at all). Likely fix: grow a lettering unit's region to the detector-mask pieces and same-coloured strokes that continue its column before OCR, or leave the whole SFX alone when its region covers under about half of that ink.
 
 ## Medium
 
