@@ -2174,6 +2174,8 @@ def _resolve_sfx_box(
         ccy = (cy1 + cy2) // 2
         if abs(ccx - pcx) <= neighbor_dist and abs(ccy - pcy) <= neighbor_dist:
             selected.append((cx1, cy1, cx2, cy2))
+    if max(w, h) >= _SFX_LINE_ASPECT * min(w, h):
+        selected = _sfx_line_components(selected, components, horizontal=w >= h)
 
     tx1 = min(item[0] for item in selected)
     ty1 = min(item[1] for item in selected)
@@ -2204,6 +2206,45 @@ def _resolve_sfx_box(
         by2 = min(h, cy + half)
 
     return (x + bx1, y + by1, max(1, bx2 - bx1), max(1, by2 - by1))
+
+
+# A lettering region this many times longer than thick is a line of SFX.
+_SFX_LINE_ASPECT = 2.5
+# Glyph clusters along it join when the gap is at most this many line
+# thicknesses.
+_SFX_LINE_GAP = 1.5
+
+
+def _sfx_line_components(
+    selected: list[tuple[int, int, int, int]],
+    components: list[tuple[int, int, int, int, float]],
+    horizontal: bool,
+) -> list[tuple[int, int, int, int]]:
+    """``selected`` plus the glyph clusters continuing it along its line.
+
+    A row of repeated SFX (kaki/15: ニヤ ニヤ ニヤ) is several clusters; the
+    box around the biggest one alone drew "GRIN GRIN GRIN" stacked and tiny.
+    """
+    chosen = list(selected)
+    rest = [c[:4] for c in components if c[:4] not in chosen]
+    changed = True
+    while changed:
+        changed = False
+        x1 = min(c[0] for c in chosen)
+        y1 = min(c[1] for c in chosen)
+        x2 = max(c[2] for c in chosen)
+        y2 = max(c[3] for c in chosen)
+        lo, hi = (y1, y2) if horizontal else (x1, x2)
+        for c in list(rest):
+            centre = (c[1] + c[3]) / 2.0 if horizontal else (c[0] + c[2]) / 2.0
+            if not lo <= centre <= hi:
+                continue
+            gap = max(c[0] - x2, x1 - c[2]) if horizontal else max(c[1] - y2, y1 - c[3])
+            if gap <= _SFX_LINE_GAP * (hi - lo):
+                chosen.append(c)
+                rest.remove(c)
+                changed = True
+    return chosen
 
 
 def _mask_centroid(
