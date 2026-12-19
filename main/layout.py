@@ -799,9 +799,11 @@ def _apply_bubble_boxes(
       gets that box's interior as its fill (see-through balloons).
     - A valid fill whose glyphs sit in two or more balloon boxes is split, one
       fill per box (touching balloons that the flood fill joined).
-    - Of the boxes around a glyph, the smallest wins, unless it cuts the
-      glyph's text block in two and a higher-scoring box holds the whole
-      block (a stray box over part of a big see-through balloon).
+    - Of the boxes around a glyph, the smallest whose inscribed ellipse
+      holds the glyph's centre wins (the smallest box when none does),
+      unless it cuts the glyph's text block in two and a higher-scoring box
+      holds the whole block (a stray box over part of a big see-through
+      balloon).
 
     - Fills of one text block whose glyphs all sit in one balloon box, and
       that lie inside that box, are one balloon that a line of the art cut
@@ -833,7 +835,17 @@ def _apply_bubble_boxes(
         hits = [i for i, b in enumerate(boxes) if b.x1 <= cx < b.x2 and b.y1 <= cy < b.y2]
         if not hits:
             return None
-        hits.sort(key=lambda i: boxes[i].w * boxes[i].h)
+
+        def in_ellipse(i: int) -> bool:
+            b = boxes[i]
+            dx = (cx - (b.x1 + b.x2) / 2.0) / max(1.0, b.w / 2.0)
+            dy = (cy - (b.y1 + b.y2) / 2.0) / max(1.0, b.h / 2.0)
+            return dx * dx + dy * dy <= 1.0
+
+        # Touching balloons' boxes overlap; a glyph in the overlap belongs to
+        # the balloon whose round interior holds it (kaki/4: 大 of 大丈夫 in
+        # the corner of the box above was read with キケン？).
+        hits.sort(key=lambda i: (not in_ellipse(i), boxes[i].w * boxes[i].h))
         best = hits[0]
         block = block_boxes[int(comp_block[cid])]
         if block_share(best, block) < _CUT_BLOCK_SHARE:

@@ -13,7 +13,6 @@ Decided against: sending the page image to the model (a vision model). It would 
 
 ## High
 
-- **First glyph of a column taken by the touching balloon above.** kaki/4: two touching balloons hold キケン？ and 大丈夫 おしりぅぇ; 大 goes to the upper unit, so they read キケン？大 and 丈夫おしりうぇ and come out as "DANGER? BIG" and "STURDY BUTT WHE". Likely fix: when `_apply_bubble_boxes` splits a fill per detected balloon, assign glyphs by text block (a block's glyphs stay together) or by which balloon's interior holds the glyph's centre, not by the smallest box around it.
 - **Thin coloured SFX row half erased.** kaki/15: two rows of red ニヤ ニヤ ニヤ above a crowd. Both read ニャニヤニヤ; the left row becomes a big black "GRIN GRIN GRIN", the right row is read as dialogue, only its middle is erased (ニヤ and ーヤ stay) and a tiny stacked "GRIN GRIN GRIN" is drawn there. Likely fix: give the same reading the same style ("sfx" when another unit with that text is SFX, or for repeated short kana), and erase the whole row (the detector mask covers only part of the thin strokes; grow it to the lettering colour along the row like `_lettering_trailing_marks`).
 
 ## Medium
