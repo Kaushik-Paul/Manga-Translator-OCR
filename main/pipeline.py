@@ -208,17 +208,18 @@ def prepare_page(
     # Run OCR on Modal with up to 3 parallel calls
     def _ocr_one(
         task: tuple[int, int, TextRegion],
-    ) -> tuple[int, int, TextRegion, str, float | None, float | None, str | None]:
+    ) -> tuple[int, int, TextRegion, str, float | None, float | None, str | None, bool]:
         region_idx, sub_idx, ocr_region = task
         reading = ocr_engine.extract_reading(ocr_region.cropped, ocr_region.mask)
         service_error = reading.error
+        views_agree = False
         refined = lettering.get(region_idx)
         if refined is not None:
             views = _lettering_ocr_views(ocr_region.cropped, refined.glyph_lab)
             readings = [
                 ocr_engine.extract_reading(view, ocr_region.mask) for view in views
             ]
-            reading = _vote_lettering_reading(readings + [reading])
+            reading, views_agree = _vote_lettering_reading(readings + [reading])
         in_balloon = region_idx < len(group_regions) and groups[region_idx].bubble is not None
         tilt = None
         if not in_balloon:
@@ -231,6 +232,7 @@ def prepare_page(
             reading.confidence,
             tilt,
             service_error,
+            views_agree,
         )
 
     if len(all_ocr_tasks) > 1:
@@ -258,12 +260,17 @@ def prepare_page(
 
     empty_ocr_units = 0
     unsure_ocr_units = 0
-    for region_idx, sub_idx, ocr_region, text, confidence, tilt, _ in ocr_results:
+    for region_idx, sub_idx, ocr_region, text, confidence, tilt, _, views_agree in ocr_results:
         if not text:
             empty_ocr_units += 1
             continue
         in_balloon = region_idx < len(group_regions) and groups[region_idx].bubble is not None
-        floor = _MIN_BALLOON_OCR_CONFIDENCE if in_balloon else _MIN_LETTERING_OCR_CONFIDENCE
+        if in_balloon:
+            floor = _MIN_BALLOON_OCR_CONFIDENCE
+        elif views_agree:
+            floor = _MIN_LETTERING_OCR_CONFIDENCE
+        else:
+            floor = _lettering_floor(text)
         if _is_unsure_lettering_reading(text, confidence, floor):
             # Stylised SFX and logos come out as plausible but wrong kana.
             # Leaving the original lettering is better than a wrong word.
@@ -4718,6 +4725,11 @@ _MIN_PUNCT_FRAGMENT_RATIO = 0.02
 # Lettering this short beside such a piece is likely part of the same SFX.
 _MAX_SFX_PIECE_CHARS = 3
 _MIN_LETTERING_OCR_CONFIDENCE = 0.6
+# Single-view (or disagreeing) readings of SFX-length lettering on the art
+# need this much: wrong SFX reads reached 0.71, correct ones without agreeing
+# views 0.72+ (see _lettering_floor).
+_MIN_SFX_OCR_CONFIDENCE = 0.72
+_MAX_SFX_READING_CHARS = 4
 # Inside balloons dialogue reads at 0.77+ on the test pages; a short reading
 # below this is lettering on the art that a balloon estimate took in
 # (hige/7: プルル read as "それではなく、" at 0.44).
@@ -4829,7 +4841,9 @@ def _merge_lettering_fragments(
                 reading.confidence is not None
                 and len(core) >= 2
                 and len(core) >= len(_reading_core(neighbour.source_text))
-                and not _is_unsure_lettering_reading(text, reading.confidence)
+                and not _is_unsure_lettering_reading(
+                    text, reading.confidence, _lettering_floor(text)
+                )
             ):
                 regions.append(union)
                 parent_index = len(regions) - 1
@@ -4909,17 +4923,49 @@ def _is_unsure_lettering_reading(
     return len(_OCR_PUNCT_RE.sub("", text)) <= _MAX_UNSURE_LETTERING_CHARS
 
 
-def _vote_lettering_reading(readings: list[OCRReading]) -> OCRReading:
+def _lettering_floor(text: str) -> float:
+    """Confidence floor for a single-view reading of lettering on the art.
+
+    SFX-length readings need more: stylised SFX misread as other kana came
+    in at 0.60-0.71 (ぬぷっ as あぶっ, ずにゅう as いくらい), while correct
+    SFX reads under 0.72 had views that agreed.
+    """
+    if 0 < len(_reading_core(text)) <= _MAX_SFX_READING_CHARS:
+        return _MIN_SFX_OCR_CONFIDENCE
+    return _MIN_LETTERING_OCR_CONFIDENCE
+
+
+def _vote_lettering_reading(readings: list[OCRReading]) -> tuple[OCRReading, bool]:
     """_vote_lettering_ocr over OCR readings, keeping the confidence.
 
     When several views give the chosen text, the best confidence counts.
+    When no two views agree, the surest SFX-like reading wins (the first
+    view read ぬぷっ as あぶっ at 0.70, another view had ぬぷっ at 0.76).
+    Returns the reading and whether two views agreed on it.
     """
     texts = [r.text.strip() for r in readings]
+    norms = [_OCR_PUNCT_RE.sub("", t) for t in texts]
+    agreed = any(
+        norms[i] and norms[i] == norms[j]
+        for i in range(len(norms))
+        for j in range(i + 1, len(norms))
+    )
+    if not agreed:
+        sfx_like = [
+            r
+            for r, norm in zip(readings, norms)
+            if 2 <= len(norm) <= 6
+            and all(_is_kana_char(ch) for ch in norm)
+            and r.confidence is not None
+        ]
+        if sfx_like:
+            best = max(sfx_like, key=lambda r: r.confidence or 0.0)
+            return OCRReading(best.text.strip(), best.confidence), False
     chosen = _vote_lettering_ocr(texts)
     confidences = [
         r.confidence for r, t in zip(readings, texts) if t == chosen and r.confidence is not None
     ]
-    return OCRReading(chosen, max(confidences) if confidences else None)
+    return OCRReading(chosen, max(confidences) if confidences else None), agreed
 
 
 def _vote_lettering_ocr(candidates: list[str]) -> str:
