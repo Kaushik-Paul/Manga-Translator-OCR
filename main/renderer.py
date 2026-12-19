@@ -12,6 +12,7 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 import re
+import string
 
 import cv2
 import numpy as np
@@ -598,6 +599,7 @@ def render_text_on_image(
     allow_bubble_expansion: bool = True,
     return_status: bool = False,
     max_font_size: int | None = None,
+    keep_all_words: bool = False,
 ) -> NDArray | tuple[NDArray, bool]:
     """
     Render translated text within a bounding box on the image.
@@ -614,6 +616,9 @@ def render_text_on_image(
         max_font_size: Optional upper bound for the font size, e.g. from the
             source glyph size, so short text never balloons past the lettering
             it replaces.
+        keep_all_words: Fail instead of drawing a shortened text that lost
+            words (the fitting fallbacks keep only the words that fit, which
+            can turn "I'M PUTTING IT IN." into "IT IN.").
 
     Returns:
         Modified image with text rendered.
@@ -625,6 +630,7 @@ def render_text_on_image(
 
     if not text.strip():
         return _return(image, False)
+    requested_text = text
 
     result = image.copy()
     if style_hint in {"dialogue", "sfx"}:
@@ -1477,8 +1483,27 @@ def render_text_on_image(
         )
     ):
         return _skip_render("dialogue placed on non-contrasting surface")
+    if keep_all_words and _dropped_words(requested_text, text):
+        return _skip_render("shortened text lost words")
 
     return _return(rendered, True)
+
+
+def _dialogue_words(text: str) -> list[str]:
+    """Words of ``text`` with stutters ("R-RIGHT") and hyphens folded."""
+    folded = re.sub(r"\b([A-Za-z])-(?=\1)", "", text.upper(), flags=re.IGNORECASE)
+    return re.findall(r"[A-Z0-9']+", folded.replace("-", " "))
+
+
+def _dropped_words(requested: str, drawn: str) -> bool:
+    """True when ``drawn`` is missing a word of ``requested``."""
+    remaining = _dialogue_words(drawn)
+    for word in _dialogue_words(requested):
+        if word in remaining:
+            remaining.remove(word)
+        else:
+            return True
+    return False
 
 
 def _dialogue_render_has_contrast(
@@ -5588,6 +5613,50 @@ def _fit_text_in_bubble(
     if found is None:
         return None
     return clean, inside, found
+
+
+def bubble_letter_budget(
+    bubble_mask: NDArray,
+    page_h: int,
+    avoid_mask: NDArray | None = None,
+) -> tuple[int, int]:
+    """Letters that fit a balloon at the readable minimum size.
+
+    Returns ``(per_line, total)``: the most characters one line can hold and
+    the sum over all lines stacked in the balloon.  Measured in the condensed
+    face with the smallest margin `_fit_text_in_bubble` tries, so a rewrite
+    within these limits can fit where the default face would not.
+    """
+    inside = bubble_mask > 0
+    if avoid_mask is not None and avoid_mask.shape == bubble_mask.shape:
+        inside &= avoid_mask == 0
+    face = _NARROW_DIALOGUE_FONT_PATH or _DIALOGUE_FONT_PATH or _DEFAULT_FONT_PATH
+    if not face or int(np.count_nonzero(inside)) < 64:
+        return 0, 0
+    inside_u8 = np.pad(inside.astype(np.uint8), 1)
+    dist = cv2.distanceTransform(inside_u8, cv2.DIST_L2, 5)[1:-1, 1:-1]
+    bh, bw = inside.shape
+    inner = dist >= float(np.clip(min(bw, bh) * 0.07, 3, 18)) * 0.5
+    if not inner.any():
+        return 0, 0
+    ys, xs = np.nonzero(inner)
+    left, right = _row_spans(inner, int(round(xs.mean())))
+    size = bubble_min_font_size(page_h)
+    font = ImageFont.truetype(face, size)
+    stroke = max(1, size // 12)
+    letter_w = font.getlength(string.ascii_uppercase) / 26
+    ascent, descent = font.getmetrics()
+    line_h = ascent + descent + 2 * stroke
+    pitch = line_h + max(1, int(round(size * 0.08)))
+    widths = (right - left).astype(np.int64)
+    per_line = 0
+    total = 0
+    for top in range(int(ys.min()), int(ys.max()) - line_h + 2, pitch):
+        band = int(widths[top : top + line_h].min()) - 2 * stroke
+        letters = max(0, int(band // letter_w))
+        per_line = max(per_line, letters)
+        total += letters
+    return per_line, total
 
 
 def bubble_text_size(
