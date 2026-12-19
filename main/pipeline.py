@@ -4724,6 +4724,13 @@ _OCR_PUNCT_RE = re.compile(r"[\s…．.。、・,:;!?！？♡♥❤～〜ー\-]
 _MIN_PUNCT_FRAGMENT_RATIO = 0.02
 # Lettering this short beside such a piece is likely part of the same SFX.
 _MAX_SFX_PIECE_CHARS = 3
+# A one-character SFX fragment that cannot be merged takes along short SFX
+# lettering up to this many glyph sizes away (art can sit between the pieces),
+# with glyphs at most this many times bigger or smaller and ink this close
+# (Lab distance, OpenCV 8-bit scale).
+_MAX_SFX_PARTNER_GAP = 4.0
+_MAX_SFX_PARTNER_SIZE_RATIO = 1.6
+_MAX_SFX_PARTNER_INK_DIFF = 25.0
 _MIN_LETTERING_OCR_CONFIDENCE = 0.6
 # Single-view (or disagreeing) readings of SFX-length lettering on the art
 # need this much: wrong SFX reads reached 0.71, correct ones without agreeing
@@ -4910,8 +4917,75 @@ def _merge_lettering_fragments(
         )
         result.remove(fragment)
         left_alone += 1
+        partner = _distant_sfx_partner(fragment, result, image)
+        if partner is not None:
+            # The rest of the same SFX, drawn further along with art between
+            # (dotei2/14: "ギ" and "シッ" around a body). Translating it alone
+            # half replaces the SFX, and its reading is often wrong anyway.
+            logger.debug(
+                "  Left lettering '%s' alone too: same SFX as fragment '%s'.",
+                partner.source_text,
+                fragment.source_text,
+            )
+            result.remove(partner)
+            left_alone += 1
 
     return result, left_alone
+
+
+def _lettering_ink_lab(image: np.ndarray, unit: RenderTextUnit) -> np.ndarray | None:
+    """Median Lab colour of a lettering unit's ink (the darker half of its mask)."""
+    region = unit.region
+    mask = unit.glyph_mask if unit.glyph_mask is not None else region.mask
+    if mask is None or mask.shape[:2] != (region.h, region.w):
+        return None
+    crop = image[region.y : region.y + region.h, region.x : region.x + region.w]
+    pixels = crop[mask > 0]
+    if len(pixels) < 20:
+        return None
+    lab = cv2.cvtColor(pixels.reshape(-1, 1, 3), cv2.COLOR_BGR2Lab).reshape(-1, 3)
+    lab = lab.astype(np.float32)
+    ink = lab[lab[:, 0] <= np.median(lab[:, 0])]
+    return np.median(ink, axis=0)
+
+
+def _distant_sfx_partner(
+    fragment: RenderTextUnit, units: list[RenderTextUnit], image: np.ndarray
+) -> RenderTextUnit | None:
+    """Short SFX lettering that is likely the rest of a one-character fragment's SFX.
+
+    A partner sits outside balloons within a few glyph sizes, reads as an
+    SFX piece (2 or 3 characters), has glyphs of a similar size and ink of
+    the same colour.  The nearest such unit is returned.
+    """
+    if fragment.bubble is not None or fragment.style_hint != "sfx":
+        return None
+    fragment_lab = _lettering_ink_lab(image, fragment)
+    if fragment_lab is None:
+        return None
+    size = max(fragment.region.w, fragment.region.h)
+    glyph = min(fragment.region.w, fragment.region.h)
+    best: tuple[int, RenderTextUnit] | None = None
+    for unit in units:
+        if (
+            unit is fragment
+            or unit.bubble is not None
+            or unit.style_hint != "sfx"
+            or not 2 <= len(_reading_core(unit.source_text)) <= _MAX_SFX_PIECE_CHARS
+        ):
+            continue
+        gap = _box_gap(unit.region, fragment.region)
+        if gap > size * _MAX_SFX_PARTNER_GAP:
+            continue
+        ratio = min(unit.region.w, unit.region.h) / max(1, glyph)
+        if not 1 / _MAX_SFX_PARTNER_SIZE_RATIO <= ratio <= _MAX_SFX_PARTNER_SIZE_RATIO:
+            continue
+        unit_lab = _lettering_ink_lab(image, unit)
+        if unit_lab is None or np.linalg.norm(unit_lab - fragment_lab) > _MAX_SFX_PARTNER_INK_DIFF:
+            continue
+        if best is None or gap < best[0]:
+            best = (gap, unit)
+    return None if best is None else best[1]
 
 
 def _is_unsure_lettering_reading(
