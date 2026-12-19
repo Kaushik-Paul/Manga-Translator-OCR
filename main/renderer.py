@@ -104,13 +104,38 @@ def _get_font_charset(font_path: str) -> set[int]:
                 else:
                     supported.add(int(part, 16))
     except Exception as e:
-        logger.debug("fc-query failed for %s: %s — using permissive fallback", font_path, e)
-        # Fallback: assume printable ASCII + common Latin-1 are safe
-        for cp in range(0x20, 0x7F):
-            supported.add(cp)
+        logger.debug("fc-query failed for %s: %s — checking glyphs with PIL", font_path, e)
+    if not supported:
+        # The Spaces image has no fontconfig. Assuming all ASCII drew "~" as a
+        # box in CCWildWordsRoman, which has no tilde ("TAKU~" -> "TAKU□").
+        supported = _pil_charset(font_path)
 
     _FONT_CHARSET_CACHE[font_path] = supported
     return supported
+
+
+def _pil_charset(font_path: str) -> set[int]:
+    """Printable ASCII and Latin-1 codepoints the font draws with a real glyph.
+
+    A missing character renders as the font's .notdef glyph, the same image
+    as a codepoint no font has.
+    """
+    try:
+        font = ImageFont.truetype(font_path, 32)
+    except OSError:
+        return set(range(0x20, 0x7F))
+
+    def drawn(ch: str) -> bytes:
+        image = Image.new("L", (64, 64), 0)
+        ImageDraw.Draw(image).text((8, 8), ch, font=font, fill=255)
+        return image.tobytes()
+
+    notdef = drawn(chr(0x10FFFD))
+    return {
+        cp
+        for cp in [*range(0x20, 0x7F), *range(0xA0, 0x100)]
+        if cp == 0x20 or drawn(chr(cp)) != notdef
+    }
 
 
 def _sanitize_for_font(text: str, font_path: str | None) -> str:
@@ -5571,6 +5596,11 @@ def _fit_text_in_bubble(
 
     def _search(text: str):
         narrow_face = _NARROW_DIALOGUE_FONT_PATH
+        # The condensed face lacks glyphs the default face has ("~"), so it
+        # gets its own cleaned text: "NOWADAYS~" was drawn as "NOWADAYS□".
+        narrow_text = (
+            " ".join(_sanitize_for_font(text, narrow_face).split()) if narrow_face else text
+        )
         for margin in (base_margin, base_margin * 0.5, 1.0):
             found = _attempt(text, margin, range(max_size, floor - 1, -1))
             if found is not None:
@@ -5583,7 +5613,7 @@ def _fit_text_in_bubble(
                     # A long word bound by a narrow balloon's width: the
                     # condensed face can be much bigger in the same room.
                     wider = _attempt(
-                        text,
+                        narrow_text,
                         margin,
                         range(max_size, int(size * _NARROW_FACE_GAIN) - 1, -1),
                         narrow_face,
@@ -5595,10 +5625,17 @@ def _fit_text_in_bubble(
             # Narrow balloons: a condensed lettering face keeps the text at a
             # readable size instead of shrinking the wide default face.
             for margin in (base_margin * 0.5, 1.0):
-                found = _attempt(text, margin, range(max_size, floor - 1, -1), narrow_face)
+                found = _attempt(
+                    narrow_text, margin, range(max_size, floor - 1, -1), narrow_face
+                )
                 if found is not None:
                     return found
-        return _attempt(text, 1.0, range(floor - 1, rescue_floor - 1, -1), narrow_face or font_file)
+        return _attempt(
+            narrow_text if narrow_face else text,
+            1.0,
+            range(floor - 1, rescue_floor - 1, -1),
+            narrow_face or font_file,
+        )
 
     found = _search(clean)
     if found is None:
