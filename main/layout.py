@@ -36,6 +36,10 @@ class BubbleMask:
     x: int
     y: int
     mask: NDArray
+    # Pieces of a balloon that a line of the art cut in two (bool masks in
+    # this mask's frame). Each piece can sit on its own surface (a shirt, the
+    # skin under it), so each is erased with its own paper colour.
+    parts: list[NDArray] = field(default_factory=list)
 
     @property
     def w(self) -> int:
@@ -354,6 +358,19 @@ def _union_fills(fills: list[_Fill]) -> BubbleMask:
     return BubbleMask(x=x1 + cx1, y=y1 + cy1, mask=canvas[cy1:cy2, cx1:cx2].copy())
 
 
+def _fill_in_frame(fill: _Fill, bubble: BubbleMask) -> NDArray:
+    """``fill``'s mask placed in ``bubble``'s frame (bool)."""
+    out = np.zeros(bubble.mask.shape[:2], dtype=bool)
+    x1, y1 = max(fill.x, bubble.x), max(fill.y, bubble.y)
+    x2 = min(fill.x + fill.mask.shape[1], bubble.x + bubble.w)
+    y2 = min(fill.y + fill.mask.shape[0], bubble.y + bubble.h)
+    if x2 > x1 and y2 > y1:
+        out[y1 - bubble.y : y2 - bubble.y, x1 - bubble.x : x2 - bubble.x] = fill.mask[
+            y1 - fill.y : y2 - fill.y, x1 - fill.x : x2 - fill.x
+        ]
+    return out
+
+
 def _include_text_footprint(
     bubble: BubbleMask, text_mask: NDArray, tx: int, ty: int
 ) -> BubbleMask:
@@ -480,7 +497,7 @@ def group_text_by_bubbles(
             comp_fill[cid] = offset + fidx
 
     # --- 2b. detected balloon boxes: fallback fills and splits ---
-    box_fills, split_fills = _apply_bubble_boxes(
+    box_fills, split_fills, cut_fills = _apply_bubble_boxes(
         bubbles or [], all_fills, comp_fill, comp_block, candidate_boxes, stats, (page_h, page_w)
     )
 
@@ -502,6 +519,13 @@ def group_text_by_bubbles(
                 _share_inside_box(all_fills[j], all_fills[box_idx]) >= 0.6
             ):
                 uf.union(box_idx, j)
+    # One balloon cut in two by a line of the art: join its pieces and the
+    # box interior that bridges them.
+    for pieces, bridge in cut_fills:
+        for j in pieces:
+            uf.union(bridge, j)
+    cut_roots = {uf.find(bridge) for _, bridge in cut_fills}
+    bridges = {bridge for _, bridge in cut_fills}
 
     # unit key: ("bubble", root fill) or ("block", block index)
     unit_of_comp: dict[int, tuple[str, int]] = {}
@@ -576,6 +600,12 @@ def group_text_by_bubbles(
                 bubble = None
             else:
                 bubble = _include_text_footprint(bubble, gmask, gx1, gy1)
+                if root in cut_roots:
+                    bubble.parts = [
+                        _fill_in_frame(all_fills[f], bubble)
+                        for f in members
+                        if f not in bridges
+                    ]
         groups.append(
             TextGroup(
                 x1=gx1, y1=gy1, x2=gx2, y2=gy2,
@@ -674,6 +704,9 @@ _MIN_SPLIT_SHARE = 0.2
 # _WHOLE_BLOCK_SHARE of the block is then taken instead.
 _CUT_BLOCK_SHARE = 0.6
 _WHOLE_BLOCK_SHARE = 0.9
+# Fills of one text block in one balloon box are joined when each has this
+# share of its pixels inside the box.
+_JOIN_FILL_SHARE_IN_BOX = 0.6
 
 
 def _box_interior(box: DetectedBlock) -> NDArray:
@@ -770,8 +803,13 @@ def _apply_bubble_boxes(
       glyph's text block in two and a higher-scoring box holds the whole
       block (a stray box over part of a big see-through balloon).
 
+    - Fills of one text block whose glyphs all sit in one balloon box, and
+      that lie inside that box, are one balloon that a line of the art cut
+      in two (a see-through balloon over a sleeve).
+
     Appends the box fills to `all_fills`, updates `comp_fill` in place and
-    returns the indices of the box fills and of the fills that were split.
+    returns the indices of the box fills, of the fills that were split, and
+    the cut balloons to join (see `_cut_balloon_fills`).
     """
     page_h, page_w = page_shape
     boxes = [
@@ -780,7 +818,7 @@ def _apply_bubble_boxes(
         if b.w * b.h <= _MAX_BUBBLE_BOX_PAGE_SHARE * page_h * page_w
     ]
     if not boxes:
-        return set(), set()
+        return set(), set(), []
 
     def block_share(box_idx: int, block: tuple[int, int, int, int]) -> float:
         b = boxes[box_idx]
@@ -861,7 +899,51 @@ def _apply_bubble_boxes(
             comp_fill[c] = box_fill(box_idx)
     if split_fills:
         logger.debug("Layout: split %d fill(s) across detected balloons.", len(split_fills))
-    return set(box_fill_of.values()), split_fills
+    return set(box_fill_of.values()), split_fills, _cut_balloon_fills(
+        comps, box_of, boxes, all_fills, comp_fill, comp_block
+    )
+
+
+def _cut_balloon_fills(
+    comps: list[int],
+    box_of: dict[int, int | None],
+    boxes: list[DetectedBlock],
+    all_fills: list[_Fill],
+    comp_fill: NDArray,
+    comp_block: NDArray,
+) -> list[tuple[set[int], int]]:
+    """Groups of fills that are one balloon cut in two by a line of the art.
+
+    The detector boxes one balloon's text as one block. When all of a block's
+    glyphs sit in one balloon box but in several fills that each lie inside
+    that box, the fills are parts of that balloon: futari/37's わかった？ was
+    split by a sleeve line into わか and った？, translated as two lines.
+    Returns (pieces, bridge) pairs: the fill indices of the pieces, and of
+    the box's interior, appended to `all_fills` to bridge the line between
+    them so the text is not fitted into one piece.
+    """
+    by_block: dict[int, list[int]] = {}
+    for c in comps:
+        by_block.setdefault(int(comp_block[c]), []).append(c)
+    groups: list[tuple[set[int], int]] = []
+    for cs in by_block.values():
+        hit = {box_of[c] for c in cs}
+        if len(hit) != 1 or None in hit:
+            continue
+        box = boxes[next(iter(hit))]
+        fills = {int(comp_fill[c]) for c in cs if comp_fill[c] >= 0 and all_fills[int(comp_fill[c])].valid}
+        if len(fills) < 2:
+            continue
+        rect = _Fill(x=box.x1, y=box.y1, mask=np.zeros((box.h, box.w), dtype=bool), valid=True)
+        if all(_share_inside_box(all_fills[f], rect) >= _JOIN_FILL_SHARE_IN_BOX for f in fills):
+            logger.debug(
+                "Layout: joined %d fills of one text block in balloon box %s.",
+                len(fills),
+                (box.x1, box.y1, box.x2, box.y2),
+            )
+            groups.append((fills, len(all_fills)))
+            all_fills.append(_Fill(x=box.x1, y=box.y1, mask=_box_interior(box), valid=True))
+    return groups
 
 
 def _mask_overlap(a: BubbleMask, b: BubbleMask) -> int:

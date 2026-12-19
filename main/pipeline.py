@@ -511,15 +511,17 @@ def finish_page(
         if not should_inpaint:
             continue
         region = unit.region
-        result = inpaint_text_region(
-            result,
-            region.x,
-            region.y,
-            region.w,
-            region.h,
-            region.mask,
-            clip_mask=_bubble_clip_for_region(unit.bubble, region, image),
-        )
+        clip = _bubble_clip_for_region(unit.bubble, region, image)
+        for part_clip in _clip_per_balloon_part(unit.bubble, region, clip):
+            result = inpaint_text_region(
+                result,
+                region.x,
+                region.y,
+                region.w,
+                region.h,
+                region.mask,
+                clip_mask=part_clip,
+            )
         if unit.bubble is None:
             window = _lettering_erase_window(image, unit)
             if window is not None:
@@ -4369,6 +4371,37 @@ def _bubble_clip_for_region(
     if image is not None:
         clip[_balloon_outline_ink(image, bubble, region) > 0] = 0
     return clip
+
+
+def _clip_per_balloon_part(
+    bubble: BubbleMask | None, region: TextRegion, clip: np.ndarray | None
+) -> list[np.ndarray | None]:
+    """``clip`` split by the nearest piece of a balloon cut in two.
+
+    A line of the art can cut a see-through balloon into pieces on different
+    surfaces (futari/37: a white sleeve over pink skin). One paper colour for
+    both left pale blotches, so each piece's glyphs are erased on their own.
+    """
+    if bubble is None or clip is None or len(bubble.parts) < 2:
+        return [clip]
+    distances = []
+    for part in bubble.parts:
+        local = np.zeros((region.h, region.w), dtype=np.uint8)
+        x1, y1 = max(region.x, bubble.x), max(region.y, bubble.y)
+        x2 = min(region.x + region.w, bubble.x + bubble.w)
+        y2 = min(region.y + region.h, bubble.y + bubble.h)
+        if x2 > x1 and y2 > y1:
+            local[y1 - region.y : y2 - region.y, x1 - region.x : x2 - region.x] = part[
+                y1 - bubble.y : y2 - bubble.y, x1 - bubble.x : x2 - bubble.x
+            ]
+        if not np.any(local):
+            continue
+        distances.append(cv2.distanceTransform((local == 0).astype(np.uint8), cv2.DIST_L2, 3))
+    if len(distances) < 2:
+        return [clip]
+    nearest = np.argmin(np.stack(distances), axis=0)
+    clips = [np.where(nearest == k, clip, 0).astype(np.uint8) for k in range(len(distances))]
+    return [c for c in clips if np.any(c)]
 
 
 # How far (px) inside and outside the balloon interior's edge the outline is
