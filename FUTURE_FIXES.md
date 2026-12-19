@@ -14,7 +14,6 @@ Decided against: sending the page image to the model (a vision model). It would 
 ## High
 
 - **SFX pieces far apart are read on their own.** dotei2/14 bottom right: ギ and シッ of one ギシッ sit about 3 glyph sizes apart (the body between them); ギ is left alone as a one-character fragment while シッ is read as ライツ (0.64) and translated ("RIGHT THERE", "LIGHTS"). Its three OCR views agree on the misread, so the SFX confidence floor does not catch it. `_merge_lettering_fragments` only looks within half a glyph size. Likely fix: for a one-character SFX fragment, also try a neighbour of the same colour further along its row or column (up to about 4 glyph sizes), reading the union with the art between masked out; or leave alone a short reading with more kana than the region has glyph blobs. Also, when a split column does merge, manga-ocr can misread it (dotei2/14 panel 4: ギシ… read as ギャン… → "GAAH...").
-- **Lettering next to a see-through balloon erased into blotches, nothing drawn.** dosei/30, bottom panel: the pink グボッ that overlaps the tail of the translucent balloon is wiped into grey-white rectangles and no English is drawn there (its own unit ボッ was left alone as unsure, 0.58). Likely cause: the balloon unit's erase takes in detector mask pixels of lettering that falls inside the balloon's box ellipse. Likely fix: keep mask components that belong to another unit (or to a left-alone unit) out of the balloon unit's erase.
 
 ## Medium
 
