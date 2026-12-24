@@ -620,6 +620,7 @@ def group_text_by_bubbles(
     groups = _absorb_text_inside_balloons(groups)
     groups = _merge_split_columns(groups)
     groups = _merge_narrow_overlapping_balloons(groups, page_h)
+    _recover_unmasked_balloon_ink(groups, image, binary)
 
     residual_ids = np.nonzero(valid_comp & ~claimed)[0]
     residual = (
@@ -1169,6 +1170,128 @@ def _merge_narrow_overlapping_balloons(
             if merged:
                 break
     return groups
+
+
+def _recover_unmasked_balloon_ink(
+    groups: list[TextGroup], image: NDArray, page_text_binary: NDArray
+) -> None:
+    """Recover unmasked glyph strokes inside clean paper balloons before OCR.
+
+    The detector mask occasionally drops part of a balloon's text (futari/18:
+    orange `ーン` below `ピンポ`), leaving those characters out of OCR and
+    unerased below the English translation.  Inside a plain-paper balloon, any
+    isolated stroke matching the unit's ink colour and surrounded by paper is
+    added to the group's text mask (and its bubble footprint).
+    """
+    if not groups:
+        return
+    page_h, page_w = image.shape[:2]
+    erode7 = np.ones((7, 7), np.uint8)
+    erode3 = np.ones((3, 3), np.uint8)
+    dilate11 = np.ones((11, 11), np.uint8)
+    for g in groups:
+        b = g.bubble
+        if b is None or b.w < 16 or b.h < 16:
+            continue
+        roi = image[b.y : b.y + b.h, b.x : b.x + b.w]
+        lab = cv2.cvtColor(roi, cv2.COLOR_BGR2Lab).astype(np.float32)
+
+        tm = np.zeros((b.h, b.w), dtype=bool)
+        ix1, iy1 = max(g.x1, b.x), max(g.y1, b.y)
+        ix2, iy2 = min(g.x2, b.x + b.w), min(g.y2, b.y + b.h)
+        if ix2 <= ix1 or iy2 <= iy1:
+            continue
+        tm[iy1 - b.y : iy2 - b.y, ix1 - b.x : ix2 - b.x] = (
+            g.text_mask[iy1 - g.y1 : iy2 - g.y1, ix1 - g.x1 : ix2 - g.x1] > 0
+        )
+        page_text = page_text_binary[b.y : b.y + b.h, b.x : b.x + b.w] > 0
+
+        inside = cv2.erode(b.mask, erode7) > 0
+        paper_sel = inside & ~page_text
+        if int(np.count_nonzero(paper_sel)) < 30:
+            continue
+        paper_lab = np.median(lab[paper_sel], axis=0)
+        clean_ratio = float(
+            np.mean(np.linalg.norm(lab[paper_sel] - paper_lab, axis=1) < 22.0)
+        )
+        if clean_ratio < 0.85:
+            continue
+
+        fg_in_tm = tm & (np.linalg.norm(lab - paper_lab, axis=2) > 25.0)
+        if int(np.count_nonzero(fg_in_tm)) < 20:
+            continue
+        ink_lab = np.median(lab[fg_in_tm], axis=0)
+        ink_chroma = float(np.hypot(ink_lab[1] - 128.0, ink_lab[2] - 128.0))
+        chromatic = ink_chroma >= 25.0
+
+        other_text = page_text & ~tm
+        if chromatic:
+            # Unmasked coloured glyphs can indent the flood fill; search the
+            # inset bubble box and rely on the surrounding paper ring to reject
+            # art outside the balloon outline.
+            search = np.zeros((b.h, b.w), dtype=bool)
+            margin = min(6, max(2, min(b.w, b.h) // 16))
+            search[margin : b.h - margin, margin : b.w - margin] = True
+            min_ring_paper = 0.55
+            edge_band = None
+        else:
+            search = inside
+            min_ring_paper = 0.70
+            edge_band = ~(cv2.erode(inside.astype(np.uint8), erode3) > 0)
+
+        cand = (np.linalg.norm(lab - ink_lab, axis=2) < 32.0) & search & ~other_text
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(
+            cand.astype(np.uint8), connectivity=8
+        )
+        added_mask = np.zeros((b.h, b.w), dtype=np.uint8)
+        added_count = 0
+        for c in range(1, count):
+            cx, cy, cw, ch, area = (int(v) for v in stats[c])
+            if area < 40 or min(cw, ch) < 5:
+                continue
+            piece = labels == c
+            if np.any(piece & tm):
+                continue
+            if edge_band is not None and np.any(piece & edge_band):
+                continue
+            piece_u8 = piece.astype(np.uint8)
+            ring = (cv2.dilate(piece_u8, dilate11) > 0) & ~(
+                cv2.dilate(piece_u8, erode3) > 0
+            )
+            if not np.any(ring):
+                continue
+            ring_clean = float(
+                np.mean(np.linalg.norm(lab[ring] - paper_lab, axis=1) < 28.0)
+            )
+            if ring_clean < min_ring_paper:
+                continue
+            added_mask[piece] = 255
+            added_count += 1
+
+        if added_count == 0:
+            continue
+
+        # Match detector-mask padding around strokes so anti-aliased edges erase cleanly.
+        added_mask = cv2.dilate(added_mask, erode3)
+        ays, axs = np.nonzero(added_mask)
+        ax1, ay1 = b.x + int(axs.min()), b.y + int(ays.min())
+        ax2, ay2 = b.x + int(axs.max()) + 1, b.y + int(ays.max()) + 1
+        nx1, ny1 = max(0, min(g.x1, ax1)), max(0, min(g.y1, ay1))
+        nx2, ny2 = min(page_w, max(g.x2, ax2)), min(page_h, max(g.y2, ay2))
+        merged_mask = np.zeros((ny2 - ny1, nx2 - nx1), dtype=np.uint8)
+        merged_mask[g.y1 - ny1 : g.y2 - ny1, g.x1 - nx1 : g.x2 - nx1] = g.text_mask
+        sub_added = added_mask[ay1 - b.y : ay2 - b.y, ax1 - b.x : ax2 - b.x]
+        dst = merged_mask[ay1 - ny1 : ay2 - ny1, ax1 - nx1 : ax2 - nx1]
+        np.maximum(dst, sub_added, out=dst)
+        g.x1, g.y1, g.x2, g.y2 = nx1, ny1, nx2, ny2
+        g.text_mask = merged_mask
+        g.bubble = _include_text_footprint(b, merged_mask, nx1, ny1)
+        logger.debug(
+            "Layout: recovered %d unmasked ink stroke(s) inside balloon at (%d,%d).",
+            added_count,
+            b.x,
+            b.y,
+        )
 
 
 def _continues_line(a: TextGroup, b: TextGroup) -> str | None:
