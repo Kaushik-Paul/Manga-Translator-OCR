@@ -5954,10 +5954,25 @@ def render_text_in_bubble(
     paper_luma = float(np.mean(cv2.cvtColor(paper.reshape(-1, 1, 3), cv2.COLOR_BGR2GRAY)))
     fill = (0, 0, 0) if paper_luma > 140 else (255, 255, 255)
     if text_color is not None:
-        tr, tg, tb = text_color
+        tr, tg, tb = (int(v) for v in text_color)
         luma = 0.299 * tr + 0.587 * tg + 0.114 * tb
-        if abs(luma - paper_luma) >= 70:
-            fill = (int(tr), int(tg), int(tb))
+        if paper_luma > 140:
+            if paper_luma - luma >= 150:
+                fill = (tr, tg, tb)
+            elif max(tr, tg, tb) - min(tr, tg, tb) >= 25 and luma > 1.0:
+                # Pale pastel ink (e.g. light blue on a bright translucent
+                # balloon in futari/59) washes out on light paper, especially
+                # at small font sizes; keep the hue while darkening enough to
+                # read crisply.
+                target = max(35.0, min(65.0, paper_luma - 150.0))
+                scale = target / luma
+                fill = (
+                    int(np.clip(round(tr * scale), 0, 255)),
+                    int(np.clip(round(tg * scale), 0, 255)),
+                    int(np.clip(round(tb * scale), 0, 255)),
+                )
+        elif luma - paper_luma >= 90:
+            fill = (tr, tg, tb)
     outline = _outline_color_for_text(fill)
 
     x1 = max(0, bubble_x)
