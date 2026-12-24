@@ -13,7 +13,7 @@ Decided against: sending the page image to the model (a vision model). It would 
 
 ## High
 
-- **Box renderer silently truncates balloon-less dialogue to half a sentence.** karamitsuku/175 (`"OF COURSE, YOU'RE AN..."`, `"TITTED WOMAN AND ABDUCT HER TO MY HOUSE..."`, `"NIGHT LONG RAPE WITH MY COCK"`), karamitsuku/55 (`"WHO TREATED ME LIKE A STALKER..."`, `"I WANT TO DUMP YEARS OF BUILT UP..."`), and kaki/145 (`"THAT HAND..."` for `んな手つきでーーーッ`). `finish_page` only passes `keep_all_words=True` when `unit.bubble is not None`, so narrow-rescue fitters silently drop words from free-floating dialogue. Likely fix: pass `keep_all_words=True` for balloon-less dialogue units too and pair it with horizontal box widening / narrow-line shortening so full sentences fit instead of dropping words.
+*(None right now.)*
 
 ## Medium
 
