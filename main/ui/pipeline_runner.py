@@ -4,7 +4,7 @@ Pipeline runner for the Gradio UI.
 Wraps the core translation pipeline with:
 - GCS download/upload
 - Per-image error handling (never stops on failure)
-- Batch parallel processing when Modal is enabled
+- Pages processed in parallel
 - Progress reporting via generator yields
 - Local file cleanup after upload
 """
@@ -14,7 +14,6 @@ from __future__ import annotations
 import logging
 import traceback
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -25,7 +24,13 @@ from ..gcp_storage import (
     generate_download_url,
     upload_translated_images,
 )
-from ..pipeline import PreparedPage, build_page_glossary, finish_page, prepare_page
+from ..pipeline import (
+    PreparedPage,
+    build_page_glossary,
+    finish_page,
+    map_pages,
+    prepare_page,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -57,9 +62,9 @@ def run_translation_pipeline(
     Yields progress strings like "Downloading images...", "2/20 images translated".
     The final yield is a TranslationResult.
 
-    `should_stop` is checked before each batch (or page): when it returns True
-    the remaining pages are skipped and nothing is uploaded. `on_progress`
-    receives the number of pages finished (translated or failed) so far.
+    `should_stop` is checked before each page: when it returns True the remaining
+    pages are skipped and nothing is uploaded. `on_progress` receives the number
+    of pages finished (translated or failed) so far.
     """
     cfg = config or settings
     out_dir = output_dir or cfg.output_dir
@@ -119,39 +124,44 @@ def run_translation_pipeline(
         _report_progress()
         return f"❌ {image_name} FAILED: {error}"
 
-    def _prepare_one(local_path: Path) -> tuple[Path, PreparedPage | None, Exception | None]:
+    def _prepare_one(
+        task: tuple[int, Path],
+    ) -> tuple[int, Path, PreparedPage | None, Exception | None]:
+        index, local_path = task
+        if _stop_requested():
+            return index, local_path, None, None
         try:
-            return local_path, prepare_page(local_path, config=translate_cfg), None
+            return index, local_path, prepare_page(local_path, config=translate_cfg), None
         except Exception as e:
-            return local_path, None, e
+            return index, local_path, None, e
 
-    def _finish_one(
-        task: tuple[PreparedPage, str | None],
-    ) -> tuple[Path, Path | None, Exception | None]:
-        prepared, notes = task
+    def _finish_one(prepared: PreparedPage) -> tuple[Path, Path | None, Exception | None]:
+        if _stop_requested():
+            return prepared.image_path, None, None
         try:
-            return prepared.image_path, finish_page(prepared, config=translate_cfg, glossary=notes), None
+            return prepared.image_path, finish_page(prepared, config=translate_cfg, glossary=glossary), None
         except Exception as e:
             return prepared.image_path, None, e
 
     max_workers = max(1, min(cfg.modal_max_parallel_pages, total))
     if max_workers > 1:
-        yield f"⚡ Using batched parallel processing ({max_workers} workers per batch)\n"
+        yield f"⚡ Working on up to {max_workers} pages at once\n"
 
     # Phase 1: detection and OCR of every page.
-    prepared_pages: list[PreparedPage] = []
-    for start in range(0, len(local_paths), max_workers):
-        if _stop_requested():
-            break
-        batch = local_paths[start : start + max_workers]
-        with ThreadPoolExecutor(max_workers=len(batch)) as pool:
-            batch_results = list(pool.map(_prepare_one, batch))
-        for local_path, prepared, error in batch_results:
-            if prepared is not None:
-                prepared_pages.append(prepared)
-            elif error is not None:
-                yield _fail(local_path.name, error)
-        yield f"📖 Read {min(start + len(batch), len(local_paths))}/{len(local_paths)} page(s)"
+    page_count = len(local_paths)
+    prepared_by_index: dict[int, PreparedPage] = {}
+    read_tasks = list(enumerate(local_paths))
+    for read_count, (index, local_path, prepared, error) in enumerate(
+        map_pages(_prepare_one, read_tasks, max_workers), start=1
+    ):
+        if prepared is not None:
+            prepared_by_index[index] = prepared
+        elif error is not None:
+            yield _fail(local_path.name, error)
+        if not result.stopped and (read_count % max_workers == 0 or read_count == page_count):
+            yield f"📖 Read {read_count}/{page_count} page(s)"
+    prepared_pages = [prepared_by_index[index] for index in sorted(prepared_by_index)]
+    prepared_by_index.clear()
 
     # One model call for character notes, so every page agrees on who is who.
     glossary: str | None = None
@@ -161,22 +171,14 @@ def run_translation_pipeline(
         glossary = build_page_glossary(prepared_pages, translate_cfg)
 
     # Phase 2: translation and rendering.
-    while prepared_pages and not _stop_requested():
-        # Finished pages leave the list, so their images can be freed.
-        batch, prepared_pages = prepared_pages[:max_workers], prepared_pages[max_workers:]
-        with ThreadPoolExecutor(max_workers=len(batch)) as pool:
-            batch_results = list(pool.map(_finish_one, [(page, glossary) for page in batch]))
-        for local_path, out, error in batch_results:
-            if out is not None:
-                translated_paths.append(out)
-                result.succeeded += 1
-                _report_progress()
-                yield (
-                    f"✅ {local_path.name} translated "
-                    f"({result.succeeded}/{total} done)"
-                )
-            elif error is not None:
-                yield _fail(local_path.name, error)
+    for local_path, out, error in map_pages(_finish_one, prepared_pages, max_workers):
+        if out is not None:
+            translated_paths.append(out)
+            result.succeeded += 1
+            _report_progress()
+            yield f"✅ {local_path.name} translated ({result.succeeded}/{total} done)"
+        elif error is not None:
+            yield _fail(local_path.name, error)
 
     if result.stopped:
         yield "⏹ Stopped. Nothing was uploaded."

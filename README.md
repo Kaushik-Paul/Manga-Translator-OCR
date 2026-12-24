@@ -82,7 +82,7 @@ HF_TOKEN="hf_xxx"
 # Optional: Max parallel LLM translation requests (set to 1 to fully serialize)
 TRANSLATION_MAX_CONCURRENT_CALLS="3"
 
-# Optional: max parallel pages per batch
+# Optional: max pages processed at once
 MODAL_MAX_PARALLEL_PAGES="2"
 
 # Required for the Gradio web UI: the password on its lock screen
