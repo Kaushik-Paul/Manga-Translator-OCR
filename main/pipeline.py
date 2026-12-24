@@ -6,12 +6,14 @@ Flow: Load image → Detect text (ML model) → OCR → Translate → Inpaint + 
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Callable, Iterator
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 import logging
 from pathlib import Path
 import re
 import time
+from typing import TypeVar
 
 import cv2
 import numpy as np
@@ -41,6 +43,10 @@ from .translator import (
 )
 
 logger = logging.getLogger(__name__)
+
+_Task = TypeVar("_Task")
+_Result = TypeVar("_Result")
+
 _IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tiff"}
 
 # WebP / JPEG quality targets that produce sizes close to professional scanlations.
@@ -807,6 +813,24 @@ def build_page_glossary(
     )
 
 
+def map_pages(
+    process: Callable[[_Task], _Result], tasks: list[_Task], max_workers: int
+) -> Iterator[_Result]:
+    """Run `process` on every task, `max_workers` at a time, yielding each
+    result as it finishes (not in task order).
+
+    The next page starts as soon as one is done, so a slow page holds nothing
+    up. `tasks` is emptied, so a finished page's image can be freed.
+    """
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        pending = {pool.submit(process, task) for task in tasks}
+        tasks.clear()
+        while pending:
+            done, pending = wait(pending, return_when=FIRST_COMPLETED)
+            while done:
+                yield done.pop().result()
+
+
 def translate_images(
     image_files: list[str | Path],
     config: Settings | None = None,
@@ -816,8 +840,8 @@ def translate_images(
 
     Every page is detected and OCR'd first, then one model call writes
     character notes for the chapter, then every page is translated and
-    rendered with those notes. Both phases run in batches of up to
-    MODAL_MAX_PARALLEL_PAGES parallel workers.
+    rendered with those notes. Both phases work on up to
+    MODAL_MAX_PARALLEL_PAGES pages at once.
     """
     cfg = config or settings
     files = [Path(f) for f in image_files]
@@ -830,12 +854,12 @@ def translate_images(
     max_workers = max(1, min(cfg.modal_max_parallel_pages, total))
     if max_workers > 1:
         logger.info(
-            "Using batched parallel page processing (%d workers per batch).",
+            "Processing up to %d pages in parallel.",
             max_workers,
         )
 
     # Phase 1: detection and OCR.
-    def _prepare_one(task: tuple[int, Path]) -> PreparedPage | None:
+    def _prepare_one(task: tuple[int, Path]) -> tuple[int, PreparedPage | None]:
         i, img_path = task
         started_at = time.monotonic()
         logger.info("Page %d/%d reading: %s", i, total, img_path.name)
@@ -843,7 +867,7 @@ def translate_images(
             prepared = prepare_page(img_path, config=cfg)
         except Exception as e:
             logger.error("Failed to process %s: %s", img_path.name, e)
-            return None
+            return i, None
         logger.info(
             "Page %d/%d read: %s, %d line(s) (%.1fs)",
             i,
@@ -852,28 +876,26 @@ def translate_images(
             len(prepared.units),
             time.monotonic() - started_at,
         )
-        return prepared
+        return i, prepared
 
-    tasks = list(enumerate(files, start=1))
-    prepared_pages: list[PreparedPage | None] = []
-    for start in range(0, total, max_workers):
-        batch = tasks[start : start + max_workers]
-        with ThreadPoolExecutor(max_workers=len(batch)) as pool:
-            prepared_pages.extend(pool.map(_prepare_one, batch))
+    prepared_by_number: dict[int, PreparedPage] = {}
+    for i, prepared in map_pages(_prepare_one, list(enumerate(files, start=1)), max_workers):
+        if prepared is not None:
+            prepared_by_number[i] = prepared
+    finish_tasks = sorted(prepared_by_number.items())
+    prepared_by_number.clear()
 
-    glossary = build_page_glossary(
-        [page for page in prepared_pages if page is not None], cfg
-    )
+    glossary = build_page_glossary([page for _, page in finish_tasks], cfg)
 
     # Phase 2: translation, erasing and rendering.
-    def _finish_one(task: tuple[int, PreparedPage]) -> Path | None:
+    def _finish_one(task: tuple[int, PreparedPage]) -> tuple[int, Path | None]:
         i, prepared = task
         started_at = time.monotonic()
         try:
             out = finish_page(prepared, config=cfg, glossary=glossary)
         except Exception as e:
             logger.error("Failed to process %s: %s", prepared.image_path.name, e)
-            return None
+            return i, None
         logger.info(
             "Page %d/%d finished: %s -> %s (%.1fs)",
             i,
@@ -882,18 +904,14 @@ def translate_images(
             out,
             time.monotonic() - started_at,
         )
-        return out
+        return i, out
 
-    finish_tasks = [
-        (i, page) for i, page in enumerate(prepared_pages, start=1) if page is not None
-    ]
-    prepared_pages.clear()
-    results: list[Path] = []
-    while finish_tasks:
-        # Finished pages leave the list, so their images can be freed.
-        batch, finish_tasks = finish_tasks[:max_workers], finish_tasks[max_workers:]
-        with ThreadPoolExecutor(max_workers=len(batch)) as pool:
-            results.extend(out for out in pool.map(_finish_one, batch) if out is not None)
+    outputs = {
+        i: out
+        for i, out in map_pages(_finish_one, finish_tasks, max_workers)
+        if out is not None
+    }
+    results = [outputs[i] for i in sorted(outputs)]
 
     logger.info("\nDone! Translated %d/%d images.", len(results), total)
     return results

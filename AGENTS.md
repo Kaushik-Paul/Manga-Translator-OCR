@@ -83,7 +83,7 @@ Use factory functions to get the right backend based on config:
 ### Translation Queue
 - `translation_queue.py` keeps an in-memory FIFO of jobs (folder + pages). One worker thread runs them one at a time, so the next job starts when the previous one finishes. The queue is lost on restart; raw pages stay in the bucket, so lost jobs are just added again.
 - "Translate" adds the loaded folder's picked pages to the queue. The "Choose a folder" card also has a ZIP dropzone: dropping ZIPs uploads them straight away and can queue each one with all its pages. The dropzone and Clear are locked while an upload runs. A ZIP whose folder already exists opens a "Replace it?" popup; replacing deletes the old raw pages and translated output (`upload_raw_manga_zip(replace=True)`). A queued or running folder is never replaced. A folder can be in the queue only once at a time, and a queued or running folder cannot be deleted.
-- Stop ends a running job after its current batch and uploads nothing. Clear empties the workspace and drops finished jobs, never queued or running ones.
+- Stop ends a running job after the pages in progress and uploads nothing. Clear empties the workspace and drops finished jobs, never queued or running ones.
 - The timer render skips parts that did not change (`queue_render_keys`), so ticks don't redraw the table or log for nothing.
 
 ### Lock Screen
@@ -102,7 +102,7 @@ The web UI opens on a lock screen and stays hidden until `GRADIO_ACTION_PASSWORD
 - "Downloaded" is a `downloaded-at` custom metadata key on the CBZ. The app sets it whenever it hands out the CBZ's link, from the Library tab or from a job's download button in the queue. A new run replaces the CBZ, which clears the mark. Patching metadata moves the object's `updated` time, so the translated time shown is `time_created`.
 
 ### Parallelism
-- Multiple pages: `ThreadPoolExecutor` with batch processing (configurable via `MODAL_MAX_PARALLEL_PAGES`), once for detection + OCR and once for translation + rendering (see "Chapter notes")
+- Multiple pages: `pipeline.map_pages` keeps up to `MODAL_MAX_PARALLEL_PAGES` pages in work and starts the next one as soon as one finishes, once for detection + OCR and once for translation + rendering (see "Chapter notes")
 - Multiple OCR sub-regions per page: parallel Modal calls (3 workers max)
 - LLM translation API: bounded by `BoundedSemaphore` (`TRANSLATION_MAX_CONCURRENT_CALLS`)
 
@@ -213,7 +213,7 @@ BASE_URL                  # Required OpenAI-compatible API root
 API_KEY                   # Required API key for the translation endpoint
 MODEL                     # Required translation model ID
 MODAL_TOKEN_ID / MODAL_TOKEN_SECRET  # Required: Modal credentials
-MODAL_MAX_PARALLEL_PAGES  # Pages processed in parallel per batch
+MODAL_MAX_PARALLEL_PAGES  # Pages processed at once
 TRANSLATION_MAX_CONCURRENT_CALLS  # LLM translation request concurrency
 GCP_SERVICE_ACCOUNT_BASE64
 GCP_BUCKET_NAME
