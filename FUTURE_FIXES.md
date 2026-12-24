@@ -13,7 +13,7 @@ Decided against: sending the page image to the model (a vision model). It would 
 
 ## High
 
-- **Kissing and cute SFX translated as unrelated dialogue or untranslated romaji.** kaki/72: three kissing SFX `ちゅっ` OCR'd as `ちゃっ` / `ちゃっ．．．` (`style_hint=sfx`, conf 0.85–0.98) are all translated as `"HEY..."` right over the couple's kissing faces; chotto/52: `きゃん` (`きゅん`) is rendered as untranslated romaji `"KYAN"` (not in `_ROMAJI_SFX_SET`). Likely fix: expand `_ROMAJI_SFX_SET` in `main/translator.py` (add `kyan`, `cha`, `chu`, etc.), add `ちゅっ / ちゃっ` ("SMOOCH") and `きゅん / きゃん` ("SQUEEZE" / "THROB") to `_WRITING_RULES`'s SFX list, and remind the translator that short `sfx` lines are sound effects, never conversational words like `"HEY..."`.
+*(No open High issues.)*
 
 ## Medium
 

@@ -49,9 +49,10 @@ _WRITING_RULES = """## Writing the English
 - Never write romaji such as "GABAA", "ZUKI" or "KAKU". Every Japanese word or sound becomes English.
 
 ## Sound effects (lines marked sfx, or plain sounds)
-- One to three punchy English words. Common ones:
-  ドキドキ "BA-DUMP", ドクン "THUMP", ゴクッ "GULP", ビクッ / ビクン "TWITCH", カクッ / ガクン "JOLT", ガタッ "CLATTER", バタン "SLAM", ガバッ "GRAB", ギュッ "SQUEEZE", もみ "GROPE", ペロ / れろ "LICK", ちゅっ "SMOOCH", じゅる / ずず "SLURP", ぐちゅ / ぬぷ "SQUELCH", パンパン "SLAP SLAP", ズキン "THROB", ゾクッ "SHIVER", ニヤ "GRIN", ハァハァ / ゼェ "PANT", シーン "SILENCE".
-- Moans and reactions are real lines, never "...": ん "MMH", あっ "AH", ひっ "EEK", くっ "NGH", イク / イっちゃう "I'M COMING"."""
+- Lines marked "sfx" are sound effects, NEVER conversational words like "HEY", "CRAP" or "SO".
+- One to three punchy English words. Common ones (OCR often blurs small kana, e.g. ちゃっ for ちゅっ, きゃん for きゅん):
+  ドキドキ "BA-DUMP", ドクン "THUMP", ゴクッ "GULP", ビクッ / ビクン "TWITCH", カクッ / ガクン "JOLT", ガタッ "CLATTER", バタン "SLAM", ガバッ "GRAB", ギュッ "SQUEEZE", きゅん / きゃん "SQUEEZE" or "THROB", もみ "GROPE", ペロ / れろ "LICK", ちゅっ / ちゃっ "SMOOCH", じゅる / ずず "SLURP", ぐちゅ / ぬぷ / ちゅぷ "SQUELCH", パンパン "SLAP SLAP", ズキン "THROB", ゾクッ "SHIVER", ニヤ "GRIN", ハァハァ / ゼェ "PANT", シーン "SILENCE".
+- Moans and reactions are real lines, never "...": ん "MMH", あっ "AH", ひっ "EEK", くっ "NGH", んほぉ "OHHH", イク / イっちゃう "I'M COMING"."""
 
 _OUTPUT_RULES = """## Output format
 - Exactly one output line per input line, with the same number: "[N] TRANSLATION". Never merge, split, reorder or skip lines.
@@ -634,11 +635,13 @@ _ROMAJI_SFX_SET = {
     "biku", "gaku", "bakku", "baku", "doki", "gata", "goku", "zuru",
     "piku", "gishi", "kachi", "pata", "bata",
     "zawa", "hiso", "shin", "pachi", "bashi", "dosa", "gara",
-    "kuru", "suru", "nuru", "furu", "muku", "gyu",
+    "kuru", "suru", "nuru", "furu", "muku", "gyu", "gyun",
     "gin", "bin", "jiwa", "fuwa", "buro", "giro",
     "iku", "ikun", "ikuu", "gaba", "gakun", "doku", "dokun", "zuki", "zukin",
     "kaku", "kakun", "jiji", "zubu", "zupu", "nyuru", "nyupu", "pyu", "byu",
-    "bikun", "biku", "kyun", "mogu", "momi", "chupa", "jupo", "jupu", "paku",
+    "bikun", "kyun", "kyan", "mogu", "momi", "chupa", "jupo", "jupu", "paku",
+    "cha", "chya", "chu", "chyu", "chupu", "nuchu", "kuchu", "guchu",
+    "juru", "pero", "rero", "zoku", "niya", "bishi", "pishi",
 }
 
 
@@ -774,10 +777,8 @@ def _postprocess_translation(text: str) -> str:
     # 3. A two-dot "ellipsis" is a lost dot: "..I" -> "...I".
     result = _TWO_DOT_RE.sub("...", result)
 
-    # 4. Uppercase short exclamations (≤4 words ending with ! or ...)
-    words = result.split()
-    if len(words) <= 4 and result.rstrip().endswith(("!", "!!", "!!!")):
-        result = result.upper()
+    # 4. Standard manga lettering is ALL CAPS.
+    result = result.upper()
 
     # 5. Convert remaining romaji SFX to ellipsis as last resort
     if _is_romaji_sfx(result):
