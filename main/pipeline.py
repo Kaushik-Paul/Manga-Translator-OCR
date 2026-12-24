@@ -4080,6 +4080,9 @@ def _strip_cjk_chars(text: str) -> str:
     return result
 
 
+_BALLOON_MOAN_SYMBOLS_RE = re.compile(r"[♡♥〜～]")
+
+
 def _is_renderable_unit(unit: RenderTextUnit, text: str) -> bool:
     """Render every translated Japanese unit except clear OCR/API noise."""
     if not _is_renderable_translation(text):
@@ -4087,10 +4090,17 @@ def _is_renderable_unit(unit: RenderTextUnit, text: str) -> bool:
 
     _, kana_count, kanji_count, _ = _script_profile(unit.source_text)
     if (kana_count + kanji_count) == 0:
-        # The Japanese pipeline occasionally OCRs panel marks or Latin sound
-        # lettering (for example "K,") as a text unit.  This narrow check avoids
-        # replacing non-Japanese artwork while retaining even one-character
-        # kana/kanji effects.
+        # Confirmed speech balloons occasionally hold pure heart/tilde moans
+        # (kaki/83: 〜…♡).  Keep them when the model produced a real English
+        # moan instead of bare dots, while still filtering stray panel marks
+        # or Latin art lettering outside balloons.
+        if (
+            unit.bubble is not None
+            and unit.bubble.confirmed
+            and _BALLOON_MOAN_SYMBOLS_RE.search(unit.source_text) is not None
+            and any(ch.isascii() and ch.isalpha() for ch in text)
+        ):
+            return True
         return False
 
     # Detection and OCR are the ownership signal.  Do not silently discard
