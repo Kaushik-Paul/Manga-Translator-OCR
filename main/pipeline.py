@@ -604,6 +604,7 @@ def finish_page(
                 unit_region=unit.region,
                 context_region=region,
             )
+            keep_all = unit.bubble is not None or unit.style_hint == "dialogue"
             rendered_result, did_render = render_text_on_image(
                 result,
                 translated,
@@ -617,9 +618,10 @@ def finish_page(
                 allow_bubble_expansion=True,
                 return_status=True,
                 max_font_size=_source_glyph_font_size(unit),
-                # A balloon's line keeps its meaning: the box fitters'
-                # shortening keeps only the words that fit.
-                keep_all_words=unit.bubble is not None,
+                # Dialogue (in balloons or on art) must keep its full meaning:
+                # the box fitters' shortening drops words; failing lets
+                # _render_art_dialogue widen the box so every word fits.
+                keep_all_words=keep_all,
             )
             if did_render and _render_collides_with_previous(
                 rendered_result=rendered_result,
@@ -649,7 +651,7 @@ def finish_page(
                     allow_bubble_expansion=False,
                     return_status=True,
                     max_font_size=_source_glyph_font_size(unit),
-                    keep_all_words=unit.bubble is not None,
+                    keep_all_words=keep_all,
                 )
                 if retry_did_render and not _render_collides_with_previous(
                     rendered_result=retry_result,
@@ -704,7 +706,7 @@ def finish_page(
                     allow_bubble_expansion=False,
                     return_status=True,
                     max_font_size=_source_glyph_font_size(unit),
-                    keep_all_words=unit.bubble is not None,
+                    keep_all_words=keep_all,
                 )
                 if sfx_did_render and not _render_collides_with_previous(
                     rendered_result=sfx_result,
