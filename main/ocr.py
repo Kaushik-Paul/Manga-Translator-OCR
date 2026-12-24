@@ -17,6 +17,8 @@ import numpy as np
 from numpy.typing import NDArray
 from PIL import Image
 
+from .config import settings
+
 logger = logging.getLogger(__name__)
 _MODAL_OCR_APP_NAME = "manga-ocr-service"
 _MODAL_OCR_CLS_NAME = "MangaOCRCPU"
@@ -238,9 +240,9 @@ class ModalOCREngine:
         return variants
 
 
-def get_ocr_engine(lang: str = "ja") -> ModalOCREngine:
+def get_ocr_engine(lang: str = "ja"):
     """
-    Return the shared Modal OCR engine.
+    Return the configured OCR engine (Modal by default, or local GPU/CPU).
 
     Args:
         lang: Source language. Only "ja" is supported for OCR.
@@ -250,6 +252,10 @@ def get_ocr_engine(lang: str = "ja") -> ModalOCREngine:
             "OCR language '%s' is not supported; falling back to manga-ocr (ja).",
             lang,
         )
+    if settings.model_backend == "local":
+        from .colab.local_models import LocalOCREngine
+
+        return LocalOCREngine()
     return ModalOCREngine()
 
 
