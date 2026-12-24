@@ -274,8 +274,12 @@ def prepare_page(
         if not text:
             empty_ocr_units += 1
             continue
-        in_balloon = region_idx < len(group_regions) and groups[region_idx].bubble is not None
-        if in_balloon:
+        in_confirmed_balloon = (
+            region_idx < len(group_regions)
+            and groups[region_idx].bubble is not None
+            and groups[region_idx].bubble.confirmed
+        )
+        if in_confirmed_balloon:
             floor = _MIN_BALLOON_OCR_CONFIDENCE
         elif views_agree:
             floor = _MIN_AGREED_LETTERING_OCR_CONFIDENCE
@@ -316,14 +320,18 @@ def prepare_page(
                 if refined is not None
                 else parent_region
             )
-            if group.bubble is not None:
+            if group.bubble is not None and group.bubble.confirmed:
                 style_hint = "dialogue"
                 unit_region = _with_stray_marks(
                     image, text_mask, unit_region, group.bubble, text
                 )
             else:
                 style_hint = _infer_unit_style(text, unit_region.w, unit_region.h)
-                if style_hint == "dialogue" and _is_short_colored_lettering(
+                if group.bubble is not None:
+                    unit_region = _with_stray_marks(
+                        image, text_mask, unit_region, group.bubble, text
+                    )
+                elif style_hint == "dialogue" and _is_short_colored_lettering(
                     text,
                     unit_region
                     if glyph_mask is None
