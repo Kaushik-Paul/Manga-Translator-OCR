@@ -619,6 +619,7 @@ def group_text_by_bubbles(
     _demote_surfaces_containing_balloons(groups)
     groups = _absorb_text_inside_balloons(groups)
     groups = _merge_split_columns(groups)
+    groups = _merge_narrow_overlapping_balloons(groups, page_h)
 
     residual_ids = np.nonzero(valid_comp & ~claimed)[0]
     residual = (
@@ -1106,6 +1107,62 @@ def _merge_split_columns(groups: list[TextGroup]) -> list[TextGroup]:
                         if a.bubble is None
                         else _union_bubble_masks(a.bubble, bubble_b)
                     )
+                groups = [g for g in groups if g is not b]
+                merged = True
+                break
+            if merged:
+                break
+    return groups
+
+
+def _merge_narrow_overlapping_balloons(
+    groups: list[TextGroup], page_h: int
+) -> list[TextGroup]:
+    """Merge pairs of ultra-narrow overlapping vertical pill balloons.
+
+    Some manga split one short sentence across two overlapping thin vertical
+    capsules (~30-40 px wide each on a ~1000 px page, e.g. karamitsuku/55's
+    handwritten red balloons).  Each capsule alone holds at most 2-3 English
+    letters at the readable minimum font size, so balloon rendering fails and
+    OCR misreads the split halves.  Merging them gives OCR the full sentence
+    and gives the renderer a ~60 px interior that fits shortened English.
+    """
+    min_font = max(12, int(round(page_h * 0.008)))
+    max_narrow_w = max(48, int(round(4.0 * min_font)))
+    merged = True
+    while merged:
+        merged = False
+        for i, a in enumerate(groups):
+            if a.bubble is None or a.bubble.w >= max_narrow_w:
+                continue
+            if a.bubble.h < 1.8 * a.bubble.w:
+                continue
+            for j in range(i + 1, len(groups)):
+                b = groups[j]
+                if b.bubble is None or b.bubble.w >= max_narrow_w:
+                    continue
+                if b.bubble.h < 1.8 * b.bubble.w:
+                    continue
+                ab, bb = a.bubble, b.bubble
+                ix = min(ab.x + ab.w, bb.x + bb.w) - max(ab.x, bb.x)
+                iy = min(ab.y + ab.h, bb.y + bb.h) - max(ab.y, bb.y)
+                if ix < 0.15 * min(ab.w, bb.w) or iy < 0.40 * min(ab.h, bb.h):
+                    continue
+                union_w = max(ab.x + ab.w, bb.x + bb.w) - min(ab.x, bb.x)
+                if union_w < max(ab.w, bb.w) + 0.25 * min(ab.w, bb.w):
+                    continue
+                bubble_b = b.bubble
+                _merge_group_into(a, b)
+                a.bubble = _union_bubble_masks(a.bubble, bubble_b)
+                logger.debug(
+                    "Layout: merged overlapping narrow balloons (%dx%d + %dx%d -> %dx%d).",
+                    ab.w,
+                    ab.h,
+                    bb.w,
+                    bb.h,
+                    a.bubble.w,
+                    a.bubble.h,
+                )
                 groups = [g for g in groups if g is not b]
                 merged = True
                 break
