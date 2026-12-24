@@ -625,6 +625,7 @@ def render_text_on_image(
     return_status: bool = False,
     max_font_size: int | None = None,
     keep_all_words: bool = False,
+    bg_image: NDArray | None = None,
 ) -> NDArray | tuple[NDArray, bool]:
     """
     Render translated text within a bounding box on the image.
@@ -966,10 +967,21 @@ def render_text_on_image(
         bubble_used=bubble_used,
     )
 
-    # Determine outline color from background brightness (original logic).
-    region = result[box_y : box_y + box_h, box_x : box_x + box_w]
+    # Determine outline color from background brightness. Use bg_image (e.g.
+    # LaMa-rebuilt background for art lettering) when provided so Telea smears
+    # do not flip dark art to black text, and restrict to the clip mask when
+    # one is active so adjacent balloons outside the mask do not skew luma.
+    luma_source = bg_image if bg_image is not None else result
+    region = luma_source[box_y : box_y + box_h, box_x : box_x + box_w]
     gray = cv2.cvtColor(region, cv2.COLOR_BGR2GRAY)
-    mean_brightness = np.mean(gray)
+    if (
+        box_clip_mask is not None
+        and box_clip_mask.shape[:2] == gray.shape[:2]
+        and np.any(box_clip_mask > 0)
+    ):
+        mean_brightness = float(np.mean(gray[box_clip_mask > 0]))
+    else:
+        mean_brightness = float(np.mean(gray))
     if mean_brightness > 140:
         outline_color = (255, 255, 255)
         brightness_color = (0, 0, 0)
@@ -5813,6 +5825,7 @@ def render_text_in_bubble(
     text_center: tuple[int, int] | None = None,
     page_height: int | None = None,
     min_stroke: int = 1,
+    bg_image: NDArray | None = None,
 ) -> tuple[NDArray, bool]:
     """Render ``text`` inside a segmented balloon interior.
 
@@ -5857,7 +5870,8 @@ def render_text_in_bubble(
 
     # Colour: black text on light paper / white on dark paper, unless the
     # source lettering was clearly coloured and still contrasts.
-    crop = image[bubble_y : bubble_y + bh, bubble_x : bubble_x + bw]
+    luma_source = bg_image if bg_image is not None else image
+    crop = luma_source[bubble_y : bubble_y + bh, bubble_x : bubble_x + bw]
     paper = crop[inside] if crop.shape[:2] == inside.shape else crop.reshape(-1, 3)
     paper_luma = float(np.mean(cv2.cvtColor(paper.reshape(-1, 1, 3), cv2.COLOR_BGR2GRAY)))
     fill = (0, 0, 0) if paper_luma > 140 else (255, 255, 255)
