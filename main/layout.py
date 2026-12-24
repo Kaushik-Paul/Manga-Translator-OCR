@@ -697,8 +697,10 @@ def _without_colour_lettering(
 # Balloon boxes larger than this share of the page are panels, not balloons.
 _MAX_BUBBLE_BOX_PAGE_SHARE = 0.25
 # A flood fill is split between two detected balloons only when each holds
-# at least this share of the fill's glyph pixels.
-_MIN_SPLIT_SHARE = 0.2
+# at least this share of the fill's glyph pixels and neither box covers more
+# than _MAX_SPLIT_BOX_OVERLAP of the other (ruling out nested/duplicate boxes).
+_MIN_SPLIT_SHARE = 0.08
+_MAX_SPLIT_BOX_OVERLAP = 0.5
 # A glyph's smallest balloon box "cuts" its text block when it holds less
 # than this share of the block; a higher-scoring box holding at least
 # _WHOLE_BLOCK_SHARE of the block is then taken instead.
@@ -784,6 +786,38 @@ def _clip_fill_to_box(
     return _Fill(x=fx1, y=fy1, mask=inside.copy(), valid=fill.valid)
 
 
+def _boxes_overlap_heavily(a: DetectedBlock, b: DetectedBlock) -> bool:
+    """True when one balloon box covers at least _MAX_SPLIT_BOX_OVERLAP of the other."""
+    iw = max(0, min(a.x2, b.x2) - max(a.x1, b.x1))
+    ih = max(0, min(a.y2, b.y2) - max(a.y1, b.y1))
+    if iw <= 0 or ih <= 0:
+        return False
+    min_area = max(1, min(a.w * a.h, b.w * b.h))
+    return (iw * ih) / min_area >= _MAX_SPLIT_BOX_OVERLAP
+
+
+def _split_box_fill(fill: _Fill, box: DetectedBlock) -> _Fill:
+    """Intersect a split flood fill with a detected balloon's interior ellipse.
+
+    Keeps the exact flood-filled outline on spiky or angular balloons while
+    cutting cleanly at the neck between touching balloons.  Falls back to the
+    inset ellipse when the flood fill barely covers the box.
+    """
+    ellipse = _box_interior(box)
+    fx1, fy1 = max(fill.x, box.x1), max(fill.y, box.y1)
+    fx2 = min(fill.x + fill.mask.shape[1], box.x2)
+    fy2 = min(fill.y + fill.mask.shape[0], box.y2)
+    if fx2 > fx1 and fy2 > fy1:
+        clipped = np.zeros_like(ellipse)
+        clipped[fy1 - box.y1 : fy2 - box.y1, fx1 - box.x1 : fx2 - box.x1] = (
+            fill.mask[fy1 - fill.y : fy2 - fill.y, fx1 - fill.x : fx2 - fill.x]
+            & ellipse[fy1 - box.y1 : fy2 - box.y1, fx1 - box.x1 : fx2 - box.x1]
+        )
+        if np.count_nonzero(clipped) >= 0.5 * np.count_nonzero(ellipse):
+            return _Fill(x=box.x1, y=box.y1, mask=clipped, valid=True)
+    return _Fill(x=box.x1, y=box.y1, mask=ellipse, valid=True)
+
+
 def _apply_bubble_boxes(
     bubbles: list[DetectedBlock],
     all_fills: list[_Fill],
@@ -863,6 +897,7 @@ def _apply_bubble_boxes(
         return best
 
     box_fill_of: dict[int, int] = {}
+    split_fill_of: dict[tuple[int, int], int] = {}
 
     def box_fill(box_idx: int) -> int:
         if box_idx not in box_fill_of:
@@ -870,6 +905,13 @@ def _apply_bubble_boxes(
             box_fill_of[box_idx] = len(all_fills)
             all_fills.append(_Fill(x=b.x1, y=b.y1, mask=_box_interior(b), valid=True))
         return box_fill_of[box_idx]
+
+    def split_box_fill(orig_fill_idx: int, box_idx: int) -> int:
+        key = (orig_fill_idx, box_idx)
+        if key not in split_fill_of:
+            split_fill_of[key] = len(all_fills)
+            all_fills.append(_split_box_fill(all_fills[orig_fill_idx], boxes[box_idx]))
+        return split_fill_of[key]
 
     comps = [int(c) for c in np.nonzero(comp_block >= 0)[0]]
     box_of = {c: containing_box(c) for c in comps}
@@ -886,11 +928,17 @@ def _apply_bubble_boxes(
         if box_of[c] is not None:
             per_box = by_fill.setdefault(f, {})
             per_box[box_of[c]] = per_box.get(box_of[c], 0) + px
-    split_fills = {
-        f
-        for f, per_box in by_fill.items()
-        if sum(1 for px in per_box.values() if px >= _MIN_SPLIT_SHARE * fill_pixels[f]) >= 2
-    }
+    split_fills: set[int] = set()
+    for f, per_box in by_fill.items():
+        qualifying = [
+            bi for bi, px in per_box.items() if px >= _MIN_SPLIT_SHARE * fill_pixels[f]
+        ]
+        if len(qualifying) >= 2 and any(
+            not _boxes_overlap_heavily(boxes[a], boxes[b])
+            for idx_a, a in enumerate(qualifying)
+            for b in qualifying[idx_a + 1 :]
+        ):
+            split_fills.add(f)
 
     # A fill whose glyphs all sit in one detected balloon but which spreads
     # far outside it leaked through the outline: keep only its part inside.
@@ -907,12 +955,18 @@ def _apply_bubble_boxes(
         if box_idx is None:
             continue
         f = int(comp_fill[c])
-        if f < 0 or not all_fills[f].valid or f in split_fills:
+        if f in split_fills:
+            comp_fill[c] = split_box_fill(f, box_idx)
+        elif f < 0 or not all_fills[f].valid:
             comp_fill[c] = box_fill(box_idx)
+    for f in split_fills:
+        all_fills[f].valid = False
     if split_fills:
         logger.debug("Layout: split %d fill(s) across detected balloons.", len(split_fills))
-    return set(box_fill_of.values()), split_fills, _cut_balloon_fills(
-        comps, box_of, boxes, all_fills, comp_fill, comp_block
+    return (
+        set(box_fill_of.values()) | set(split_fill_of.values()),
+        split_fills,
+        _cut_balloon_fills(comps, box_of, boxes, all_fills, comp_fill, comp_block),
     )
 
 
