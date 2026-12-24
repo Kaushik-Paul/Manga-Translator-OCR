@@ -52,7 +52,7 @@ _WRITING_RULES = """## Writing the English
 - Lines marked "sfx" are sound effects, NEVER conversational words like "HEY", "CRAP" or "SO".
 - One to three punchy English words. Common ones (OCR often blurs small kana, e.g. ちゃっ for ちゅっ, きゃん for きゅん):
   ドキドキ "BA-DUMP", ドクン "THUMP", ゴクッ "GULP", ビクッ / ビクン "TWITCH", カクッ / ガクン "JOLT", ガタッ "CLATTER", バタン "SLAM", ガバッ "GRAB", ギュッ "SQUEEZE", きゅん / きゃん "SQUEEZE" or "THROB", もみ "GROPE", ペロ / れろ "LICK", ちゅっ / ちゃっ "SMOOCH", じゅる / ずず "SLURP", ぐちゅ / ぬぷ / ちゅぷ "SQUELCH", パンパン "SLAP SLAP", ズキン "THROB", ゾクッ "SHIVER", ニヤ "GRIN", ハァハァ / ゼェ "PANT", シーン "SILENCE".
-- Moans and reactions are real lines, never "...": ん "MMH", あっ "AH", ひっ "EEK", くっ "NGH", んほぉ "OHHH", イク / イっちゃう "I'M COMING"."""
+- Moans and reactions are real lines, never "...": ん "MMH", あっ "AH", ひっ "EEK", くっ "NGH", んほぉ "OHHH", 〜…♡ / …♡ "MMH...", イク / イっちゃう "I'M COMING"."""
 
 _OUTPUT_RULES = """## Output format
 - Exactly one output line per input line, with the same number: "[N] TRANSLATION". Never merge, split, reorder or skip lines.
