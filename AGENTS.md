@@ -225,6 +225,7 @@ MODAL_TOKEN_ID / MODAL_TOKEN_SECRET  # Required for default Modal backend
 TRANSLATION_BACKEND       # "modal" (default) or "colab" (GCS queue + Colab GPU)
 COLAB_OAUTH_TOKEN_JSON    # Optional Space secret: Google Colab OAuth refresh token JSON for autonomous Spaces
 COLAB_GPU                 # Primary Colab GPU ("T4" default, or "L4")
+COLAB_HIGH_MEM            # Request High-RAM shape on Colab (default true; 8 CPUs on T4, ignored on L4)
 COLAB_IDLE_STOP_SECONDS   # Seconds with 0 live pool leases before unassigning managed VM (default 300)
 MODEL_BACKEND             # "modal" (default) or "local" (in-process GPU/CPU, set by Colab worker)
 MODAL_MAX_PARALLEL_PAGES  # Pages processed at once
