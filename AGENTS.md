@@ -16,7 +16,7 @@ Manga Translator OCR is an end-to-end pipeline that translates Japanese manga/do
 ## Deployment Targets
 - Hugging Face Spaces (Gradio deploy) or a local run of the UI/CLI
 - By default (`TRANSLATION_BACKEND=modal`, `MODEL_BACKEND=modal`), Modal.com runs detection, OCR and LaMa inpainting
-- Optional Colab GPU mode (`main/colab/`): set `TRANSLATION_BACKEND=colab` in Space secrets so the Space queues jobs in GCS (`colab-queue/`), and run `uv run python -m main.colab.runner --watch` (or `--install-service`) on a local machine signed into `google-colab-cli`. The Colab worker runs with `MODEL_BACKEND=local`, keeping all three models loaded in GPU VRAM with batched OCR. Unsetting `TRANSLATION_BACKEND` reverts immediately to Modal, and deleting `main/colab/` removes the feature cleanly
+- Optional Colab GPU mode (`main/colab/`): set `TRANSLATION_BACKEND=colab` and `COLAB_OAUTH_TOKEN_JSON` in Space secrets so the Space runs autonomously against a shared Colab GPU VM (`/content/pool/` contract shared with `colorizer`, no laptop daemon needed). Falls back to `uv run python -m main.colab.runner --watch` when `COLAB_OAUTH_TOKEN_JSON` is not set. Unsetting `TRANSLATION_BACKEND` reverts immediately to Modal, and deleting `main/colab/` removes the feature cleanly
 
 ## Key Constraints
 - Source language is Japanese only (`source_lang = "ja"`)
@@ -40,11 +40,14 @@ manga-translator-ocr/
 │   ├── model_client.py          # OpenAI-compatible chat-completions client
 │   ├── renderer.py              # Inpainting (cv2), text rendering (PIL), font/bubble logic
 │   ├── gcp_storage.py           # GCS download/upload, presigned URLs, ZIP handling, library listing
-│   ├── colab/                   # Optional flag-controlled Colab GPU backend & GCS queue
+│   ├── colab/                   # Optional flag-controlled Colab GPU backend & shared pool
 │   │   ├── local_models.py      # Local GPU/CPU detector, batched manga-ocr, LaMa (`MODEL_BACKEND=local`)
+│   │   ├── pool.py              # Headless Space-to-Space shared Colab GPU pool client (`/content/pool/`)
+│   │   ├── space_dispatcher.py  # Autonomous Space dispatcher + safe idle shutdown timer
 │   │   ├── queue.py             # GCS-backed TranslationQueue drop-in (`TRANSLATION_BACKEND=colab`)
-│   │   ├── worker.py            # Remote Colab VM worker (keeps models warm in VRAM)
-│   │   └── runner.py            # Local launcher & background watcher (`colab` CLI + systemd)
+│   │   ├── worker.py            # Shared-pool Colab VM coordinator (`/content/pool/gpu.lock`, leases, VRAM handoff)
+│   │   ├── gpu_turn.py          # Isolated GPU worker subprocess (`/content/venvs/translator`, `worker.pid`)
+│   │   └── runner.py            # Optional local launcher & systemd watcher
 │   ├── fonts/                   # Bundled comic fonts (animeace2.otf, CCWildWordsRoman.ttf, CJK fonts), tracked in git
 │   ├── scripts/                 # Deployment and utility scripts
 │   │   ├── modal_ocr_service.py     # Modal CPU OCR service definition
@@ -219,9 +222,11 @@ BASE_URL                  # Required OpenAI-compatible API root
 API_KEY                   # Required API key for the translation endpoint
 MODEL                     # Required translation model ID
 MODAL_TOKEN_ID / MODAL_TOKEN_SECRET  # Required for default Modal backend
-TRANSLATION_BACKEND       # "modal" (default) or "colab" (GCS-backed queue for Colab GPU worker)
-MODEL_BACKEND             # "modal" (default) or "local" (in-process GPU/CPU, set by Colab worker)
+TRANSLATION_BACKEND       # "modal" (default) or "colab" (GCS queue + Colab GPU)
+COLAB_OAUTH_TOKEN_JSON    # Optional Space secret: Google Colab OAuth refresh token JSON for autonomous Spaces
 COLAB_GPU                 # Primary Colab GPU ("T4" default, or "L4")
+COLAB_IDLE_STOP_SECONDS   # Seconds with 0 live pool leases before unassigning managed VM (default 300)
+MODEL_BACKEND             # "modal" (default) or "local" (in-process GPU/CPU, set by Colab worker)
 MODAL_MAX_PARALLEL_PAGES  # Pages processed at once
 TRANSLATION_MAX_CONCURRENT_CALLS  # LLM translation request concurrency
 GCP_SERVICE_ACCOUNT_BASE64

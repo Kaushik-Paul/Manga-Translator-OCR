@@ -246,7 +246,7 @@ def _create_queue():
         from ..colab.queue import GCSTranslationQueue
 
         logger.info("Using GCS-backed translation queue (TRANSLATION_BACKEND=colab).")
-        return GCSTranslationQueue()
+        return GCSTranslationQueue(start_dispatcher=True)
     return TranslationQueue()
 
 
