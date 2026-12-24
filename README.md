@@ -86,9 +86,11 @@ TRANSLATION_MAX_CONCURRENT_CALLS="3"
 MODAL_MAX_PARALLEL_PAGES="2"
 
 # Optional: switch the Gradio queue from Modal ("modal", default) to Google Colab GPU ("colab")
-# Set as a Space secret to toggle back and forth without code changes.
+# Set as Space secrets/variables to toggle back and forth without code changes.
 TRANSLATION_BACKEND="modal"
+COLAB_OAUTH_TOKEN_JSON=""
 COLAB_GPU="T4"
+COLAB_IDLE_STOP_SECONDS="300"
 
 # Required for the Gradio web UI: the password on its lock screen
 GRADIO_ACTION_PASSWORD="change-this-password"

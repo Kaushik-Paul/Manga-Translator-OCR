@@ -1,354 +1,444 @@
 """
-Remote worker script executed inside a Google Colab GPU VM.
+Shared-pool coordinator executed inside a Google Colab VM kernel.
 
-Launched by `main/colab/runner.py` via `colab exec -f main/colab/worker.py`.
-Bootstraps the runtime environment, loads detector + OCR + LaMa once into GPU
-VRAM, drains every queued job in GCS (`GCSTranslationQueue`), waits briefly
-for follow-up jobs while models remain warm, then exits so the caller stops
-the VM and billing stops immediately.
+Follows the v2 HF Space-to-Space Shared Colab GPU Harness Spec:
+- Workspace: `/content/translator/`
+- Per-project venv: `/content/venvs/translator` (`--system-site-packages`)
+- GPU subprocess PID: `/content/translator/worker.pid` (never loads models in
+  Jupyter kernel globals; killed on handoff so 100% of T4 VRAM is freed)
+- Pool coordination under `/content/pool/`:
+  - `leases/translator.json` (TTL 180s, refreshed in background while active)
+  - `gpu.lock` (`fcntl.flock(LOCK_EX)` held only during active GPU turns)
+  - `state.json` (`last_project`, `last_used_at`, `stopping`)
+
+Can be launched either by `main/colab/space_dispatcher.py` (with base64 JSON
+payload passed in `COLAB_WORKER_PAYLOAD_B64`) or by the legacy laptop
+`main/colab/runner.py` (with `/content/worker.env`).
 """
 
 from __future__ import annotations
 
 import base64
+import fcntl
+import glob
 import json
-import logging
 import os
+import signal
 import subprocess
 import sys
 import tarfile
+import threading
 import time
 from pathlib import Path
 
-_WORK_DIR = Path("/tmp/manga_colab_worker")
-_ENV_FILE = Path("/content/worker.env")
-_DEFAULT_IDLE_SECONDS = 120
-_DEFAULT_COLAB_PARALLEL_PAGES = 4
-_LOG_FLUSH_INTERVAL_SECONDS = 3.0
-_STOP_CHECK_INTERVAL_SECONDS = 3.0
+_POOL_DIR = Path("/content/pool")
+_LEASES_DIR = _POOL_DIR / "leases"
+_LOCK_PATH = _POOL_DIR / "gpu.lock"
+_STATE_PATH = _POOL_DIR / "state.json"
+
+_PROJECT_NAME = "translator"
+_PROJECT_DIR = Path("/content/translator")
+_VENV_DIR = Path("/content/venvs/translator")
+_WORKER_PID_PATH = _PROJECT_DIR / "worker.pid"
+_LEASE_PATH = _LEASES_DIR / f"{_PROJECT_NAME}.json"
+_LEASE_TTL_SECONDS = 180
+_LEASE_REFRESH_SECONDS = 30
+_LEGACY_ENV_FILE = Path("/content/worker.env")
 
 
-def _load_env_file(path: Path) -> None:
+def _atomic_write_json(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(data), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _read_json(path: Path) -> dict:
     if not path.exists():
-        return
-    for line in path.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, value = line.split("=", 1)
-        os.environ[key.strip()] = value.strip()
+        return {}
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
 
 
-def _bootstrap_code() -> None:
-    """Download the repo code tarball from GCS and extract into _WORK_DIR."""
+def _load_runtime_env() -> dict[str, str]:
+    """Load worker env either from in-memory payload or legacy /content/worker.env."""
+    env = dict(os.environ)
+    b64_payload = env.pop("COLAB_WORKER_PAYLOAD_B64", "").strip()
+    if b64_payload:
+        loaded = json.loads(base64.b64decode(b64_payload).decode("utf-8"))
+        for k, v in loaded.items():
+            if v is not None:
+                env[str(k)] = str(v)
+    elif _LEGACY_ENV_FILE.exists():
+        for line in _LEGACY_ENV_FILE.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            env[k.strip()] = v.strip()
+
+    env["MODEL_BACKEND"] = "local"
+    env["TRANSLATION_BACKEND"] = "colab"
+    if not env.get("HF_TOKEN"):
+        env["HF_HUB_DISABLE_IMPLICIT_TOKEN"] = "1"
+    return env
+
+
+def _sync_code_bundle(env: dict[str, str]) -> None:
     from google.cloud import storage
     from google.oauth2 import service_account
 
-    _WORK_DIR.mkdir(parents=True, exist_ok=True)
-    bundle_blob = os.environ.get("COLAB_BUNDLE_BLOB", "").strip()
+    bundle_blob = env.get("COLAB_BUNDLE_BLOB", "").strip()
     if not bundle_blob:
-        raise RuntimeError("COLAB_BUNDLE_BLOB is not set in /content/worker.env.")
+        raise RuntimeError("COLAB_BUNDLE_BLOB is not set.")
 
-    sa_info = json.loads(base64.b64decode(os.environ["GCP_SERVICE_ACCOUNT_BASE64"]))
+    _PROJECT_DIR.mkdir(parents=True, exist_ok=True)
+    sa_info = json.loads(base64.b64decode(env["GCP_SERVICE_ACCOUNT_BASE64"]))
     creds = service_account.Credentials.from_service_account_info(sa_info)
     client = storage.Client(credentials=creds, project=creds.project_id)
-    bucket_name = os.environ.get("GCP_BUCKET_NAME", "").strip() or "manga-ocr-translation"
+    bucket_name = env.get("GCP_BUCKET_NAME", "").strip() or "manga-ocr-translation"
     bucket = client.bucket(bucket_name)
 
-    tar_path = _WORK_DIR / "bundle.tar.gz"
+    tar_path = _PROJECT_DIR / "bundle.tar.gz"
     t0 = time.monotonic()
     bucket.blob(bundle_blob).download_to_filename(str(tar_path))
     with tarfile.open(tar_path, "r:gz") as tf:
-        tf.extractall(_WORK_DIR, filter="data")
+        tf.extractall(_PROJECT_DIR, filter="data")
     tar_path.unlink(missing_ok=True)
-    print(f"[worker] Code bundle ready in {time.monotonic() - t0:.1f}s.", flush=True)
-
-    os.chdir(_WORK_DIR)
-    if str(_WORK_DIR) not in sys.path:
-        sys.path.insert(0, str(_WORK_DIR))
+    print(f"[worker] Code synced to {_PROJECT_DIR} in {time.monotonic() - t0:.1f}s.", flush=True)
 
 
-def _ensure_dependencies() -> None:
-    """Install the small set of packages missing from stock Colab VMs."""
-    missing: list[str] = []
-    for mod, pkg in (
-        ("onnxruntime", "onnxruntime-gpu"),
-        ("jaconv", "jaconv"),
-        ("fugashi", "fugashi"),
-        ("unidic_lite", "unidic-lite"),
-    ):
-        try:
-            __import__(mod)
-        except ImportError:
-            missing.append(pkg)
-    if not missing:
+def _ensure_venv() -> Path:
+    """Create `/content/venvs/translator` (--system-site-packages) once per VM."""
+    import shutil
+
+    venv_python = _VENV_DIR / "bin" / "python"
+    uv_bin = shutil.which("uv")
+    if not venv_python.exists():
+        t0 = time.monotonic()
+        print(f"[worker] Creating venv {_VENV_DIR} (--system-site-packages)...", flush=True)
+        _VENV_DIR.parent.mkdir(parents=True, exist_ok=True)
+        created = False
+        if uv_bin:
+            proc = subprocess.run(
+                [uv_bin, "venv", "--system-site-packages", "--python", sys.executable, str(_VENV_DIR)],
+                capture_output=True,
+                text=True,
+            )
+            created = proc.returncode == 0
+        if not created:
+            proc = subprocess.run(
+                [sys.executable, "-m", "venv", "--system-site-packages", str(_VENV_DIR)],
+                capture_output=True,
+                text=True,
+            )
+            created = proc.returncode == 0
+        if not created:
+            # Debian/Colab images often omit ensurepip; --without-pip still creates a valid venv.
+            subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "venv",
+                    "--system-site-packages",
+                    "--without-pip",
+                    str(_VENV_DIR),
+                ],
+                check=True,
+            )
+        print(f"[worker] Venv ready in {time.monotonic() - t0:.1f}s.", flush=True)
+
+    probe = subprocess.run(
+        [
+            str(venv_python),
+            "-c",
+            "import onnxruntime, jaconv, fugashi, unidic_lite",
+        ],
+        capture_output=True,
+    )
+    if probe.returncode != 0:
+        t0 = time.monotonic()
+        pkgs = ["onnxruntime-gpu", "jaconv", "fugashi", "unidic-lite"]
+        print(f"[worker] Installing {', '.join(pkgs)} into {_VENV_DIR}...", flush=True)
+        venv_pip = _VENV_DIR / "bin" / "pip"
+        if uv_bin:
+            subprocess.run(
+                [uv_bin, "pip", "install", "--python", str(venv_python), "-q", *pkgs],
+                check=True,
+            )
+        elif venv_pip.exists():
+            subprocess.run([str(venv_pip), "install", "-q", *pkgs], check=True)
+        else:
+            subprocess.run(
+                [sys.executable, "-m", "pip", "install", "--python", str(venv_python), "-q", *pkgs],
+                check=True,
+            )
+        print(f"[worker] Packages installed in {time.monotonic() - t0:.1f}s.", flush=True)
+    return venv_python
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def _kill_pid(pid: int, label: str) -> None:
+    if not _pid_alive(pid):
         return
-    t0 = time.monotonic()
-    print(f"[worker] Installing {', '.join(missing)}...", flush=True)
-    subprocess.run(
-        [sys.executable, "-m", "pip", "install", "-q", *missing],
-        check=True,
-    )
-    print(f"[worker] Packages installed in {time.monotonic() - t0:.1f}s.", flush=True)
-
-
-def _int_env(name: str, default: int) -> int:
+    print(f"[worker] Stopping {label} (pid={pid}) to free GPU VRAM...", flush=True)
     try:
-        value = int(os.environ.get(name, str(default)))
-        return value if value >= 0 else default
-    except ValueError:
-        return default
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        return
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline and _pid_alive(pid):
+        time.sleep(0.2)
+    if _pid_alive(pid):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
 
 
-def _run_job(queue, job, cfg, out_dir: Path) -> None:
-    import traceback
-
-    from main.colab.queue import DONE, FAILED, STOPPED
-    from main.config import Settings
-    from main.gcp_storage import (
-        cleanup_local_files,
-        download_images,
-        generate_download_url,
-        upload_translated_images,
-    )
-    from main.pipeline import (
-        PreparedPage,
-        build_page_glossary,
-        finish_page,
-        map_pages,
-        prepare_page,
-    )
-
-    last_flush = 0.0
-    last_stop_check = 0.0
-    stop_cached = False
-
-    def should_stop() -> bool:
-        nonlocal last_stop_check, stop_cached
-        if stop_cached:
-            return True
-        now = time.monotonic()
-        if (now - last_stop_check) >= _STOP_CHECK_INTERVAL_SECONDS:
-            last_stop_check = now
-            stop_cached = queue.is_stop_requested(job.id)
-        return stop_cached
-
-    def flush(force: bool = False) -> None:
-        nonlocal last_flush
-        now = time.monotonic()
-        if force or (now - last_flush) >= _LOG_FLUSH_INTERVAL_SECONDS:
-            queue.update_job(job)
-            last_flush = now
-
-    def emit(line: str, force: bool = False) -> None:
-        job.log_lines.append(line)
-        print(f"[worker:{job.folder_name}] {line}", flush=True)
-        flush(force=force)
-
-    succeeded = 0
-    failed_images: list[str] = []
-    has_archive = False
-    stopped = False
-    status = FAILED
-
-    def _fail(image_name: str, error: Exception) -> None:
-        failed_images.append(image_name)
-        tb = "".join(traceback.format_exception(error))
-        logging.error("Failed to translate %s: %s\n%s", image_name, error, tb)
-        job.done_pages = succeeded + len(failed_images)
-        emit(f"❌ {image_name} FAILED: {error}", force=True)
-
-    try:
-        folder_name = job.folder_name
-        total = job.total
-        emit(f"📥 Downloading {total} image(s) from GCS...", force=True)
-        local_paths = download_images(folder_name, job.pages, out_dir)
-        if not local_paths:
-            emit("❌ No images were downloaded successfully.", force=True)
-            return
-        emit(f"✅ Downloaded {len(local_paths)} image(s). Starting translation...\n")
-
-        translated_dir = out_dir / "translated" / folder_name
-        translated_dir.mkdir(parents=True, exist_ok=True)
-        translate_cfg = Settings(
-            base_url=cfg.base_url,
-            api_key=cfg.api_key,
-            model=cfg.model,
-            translation_max_concurrent_calls=cfg.translation_max_concurrent_calls,
-            source_lang=cfg.source_lang,
-            model_backend="local",
-            translation_backend="colab",
-            colab_gpu=cfg.colab_gpu,
-            modal_max_parallel_pages=cfg.modal_max_parallel_pages,
-            gradio_action_password=cfg.gradio_action_password,
-            output_dir=translated_dir,
-        )
-
-        # Phase 1: detection + batched GPU OCR (sequential page feed avoids GPU lock thrash).
-        prepared_pages: list[PreparedPage] = []
-        for idx, local_path in enumerate(local_paths, start=1):
-            if should_stop():
-                stopped = True
-                break
+def _prune_and_list_other_leases() -> list[str]:
+    """Delete expired leases and return names of OTHER projects with live leases."""
+    now = time.time()
+    others: list[str] = []
+    for raw_path in glob.glob(str(_LEASES_DIR / "*.json")):
+        path = Path(raw_path)
+        data = _read_json(path)
+        updated = float(data.get("updated_at", 0))
+        ttl = float(data.get("ttl_sec", _LEASE_TTL_SECONDS))
+        if now - updated > ttl:
             try:
-                prepared_pages.append(prepare_page(local_path, config=translate_cfg))
-            except Exception as e:
-                _fail(local_path.name, e)
-            if idx % 2 == 0 or idx == len(local_paths):
-                emit(f"📖 Read {idx}/{len(local_paths)} page(s)")
+                path.unlink()
+            except OSError:
+                pass
+            continue
+        project = str(data.get("project") or path.stem)
+        if project != _PROJECT_NAME:
+            others.append(project)
+    return others
 
-        glossary: str | None = None
-        if prepared_pages and not stopped and not should_stop():
-            if len(prepared_pages) > 1:
-                emit("🧾 Writing character notes for the chapter...")
-            glossary = build_page_glossary(prepared_pages, translate_cfg)
 
-        # Phase 2: parallel LLM translation + GPU LaMa + rendering.
-        translated_paths: list[Path] = []
-        if prepared_pages and not stopped:
+def _cleanup_orphan_other_worker(live_other_leases: list[str]) -> None:
+    """If another project held the GPU last and its lease expired, reap its orphan PID."""
+    state = _read_json(_STATE_PATH)
+    last_project = str(state.get("last_project") or "")
+    if not last_project or last_project == _PROJECT_NAME or last_project in live_other_leases:
+        return
+    other_pid_file = Path(f"/content/{last_project}/worker.pid")
+    if not other_pid_file.exists():
+        return
+    try:
+        pid = int(other_pid_file.read_text(encoding="utf-8").strip())
+    except Exception:
+        pid = 0
+    if pid and _pid_alive(pid):
+        _kill_pid(pid, f"orphaned {last_project} worker")
+    try:
+        other_pid_file.unlink()
+    except OSError:
+        pass
 
-            def _finish_one(
-                prep: PreparedPage,
-            ) -> tuple[Path, Path | None, Exception | None]:
-                nonlocal stopped
-                if should_stop():
-                    stopped = True
-                    return prep.image_path, None, None
-                try:
-                    return (
-                        prep.image_path,
-                        finish_page(prep, config=translate_cfg, glossary=glossary),
-                        None,
-                    )
-                except Exception as e:
-                    return prep.image_path, None, e
 
-            workers = max(1, min(cfg.modal_max_parallel_pages, len(prepared_pages)))
-            for local_path, out_path, err in map_pages(_finish_one, prepared_pages, workers):
-                if out_path is not None:
-                    translated_paths.append(out_path)
-                    succeeded += 1
-                    job.done_pages = succeeded + len(failed_images)
-                    emit(f"✅ {local_path.name} translated ({succeeded}/{total} done)", force=True)
-                elif err is not None:
-                    _fail(local_path.name, err)
+def _update_state(stopping: bool = False) -> None:
+    _atomic_write_json(
+        _STATE_PATH,
+        {
+            "last_project": _PROJECT_NAME,
+            "last_used_at": time.time(),
+            "stopping": stopping,
+        },
+    )
 
-        if stopped:
-            emit("⏹ Stopped. Nothing was uploaded.", force=True)
-        elif translated_paths:
-            emit(f"\n📤 Uploading {len(translated_paths)} translated image(s) to GCS...")
-            upload_translated_images(folder_name, translated_paths)
-            emit("✅ Upload complete!")
-            emit("🔗 Generating download link...")
-            url = generate_download_url(folder_name, translated_paths)
-            has_archive = bool(url)
-            emit("✅ Download link generated!")
 
-        emit("🧹 Cleaning up local files...")
-        cleanup_local_files(out_dir, folder_name)
+class _LeaseKeeper:
+    """Maintains `/content/pool/leases/translator.json` while the worker is active."""
 
-        emit(
-            f"\n{'═' * 40}\n"
-            f"🏁 Pipeline {'stopped' if stopped else 'complete'}: "
-            f"{succeeded}/{total} images translated\n"
-            f"{'═' * 40}",
-            force=True,
+    def __init__(self, space_id: str) -> None:
+        self._space_id = space_id
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def write(self) -> None:
+        _atomic_write_json(
+            _LEASE_PATH,
+            {
+                "project": _PROJECT_NAME,
+                "space_id": self._space_id,
+                "updated_at": time.time(),
+                "ttl_sec": _LEASE_TTL_SECONDS,
+            },
         )
-        if stopped:
-            status = STOPPED
-        elif succeeded:
-            status = DONE
-    except Exception as e:
-        logging.exception("Colab worker job %s crashed", job.folder_name)
-        job.log_lines.append(f"\n❌ Pipeline crashed: {e}")
-    finally:
-        queue.finish_job(
-            job,
-            status=status,
-            succeeded=succeeded,
-            failed_images=failed_images,
-            has_archive=has_archive,
-        )
-        print(f"[worker] Finished '{job.folder_name}' -> {status}", flush=True)
+
+    def start(self) -> None:
+        self.write()
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+
+    def _loop(self) -> None:
+        while not self._stop.wait(_LEASE_REFRESH_SECONDS):
+            try:
+                self.write()
+            except Exception:
+                pass
+
+    def stop_and_delete(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+        try:
+            _LEASE_PATH.unlink()
+        except OSError:
+            pass
+
+
+def _pump_stderr(stream) -> None:
+    try:
+        for line in stream:
+            print(line, end="", flush=True)
+    except Exception:
+        pass
+
+
+def _start_gpu_subprocess(venv_python: Path, env: dict[str, str]) -> subprocess.Popen:
+    child_env = dict(env)
+    child_env["PYTHONPATH"] = str(_PROJECT_DIR)
+    proc = subprocess.Popen(
+        [str(venv_python), "-m", "main.colab.gpu_turn"],
+        cwd=str(_PROJECT_DIR),
+        env=child_env,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        bufsize=1,
+    )
+    if proc.stderr is not None:
+        threading.Thread(target=_pump_stderr, args=(proc.stderr,), daemon=True).start()
+    _WORKER_PID_PATH.write_text(str(proc.pid), encoding="utf-8")
+    ready_line = proc.stdout.readline() if proc.stdout else ""
+    if not ready_line:
+        rc = proc.wait(timeout=5)
+        raise RuntimeError(f"GPU subprocess exited during startup (code {rc}).")
+    ready = json.loads(ready_line)
+    if ready.get("status") != "ready":
+        raise RuntimeError(f"Unexpected GPU subprocess startup reply: {ready}")
+    return proc
+
+
+def _stop_gpu_subprocess(proc: subprocess.Popen | None) -> None:
+    if proc is not None:
+        try:
+            if proc.poll() is None and proc.stdin is not None:
+                proc.stdin.write(json.dumps({"cmd": "quit"}) + "\n")
+                proc.stdin.flush()
+                proc.wait(timeout=8)
+        except Exception:
+            pass
+        if proc.poll() is None:
+            _kill_pid(proc.pid, "translator worker")
+            try:
+                proc.wait(timeout=3)
+            except Exception:
+                pass
+    try:
+        _WORKER_PID_PATH.unlink()
+    except OSError:
+        pass
 
 
 def main() -> None:
-    _load_env_file(_ENV_FILE)
-    os.environ["MODEL_BACKEND"] = "local"
-    os.environ["TRANSLATION_BACKEND"] = "colab"
-    if not os.environ.get("HF_TOKEN"):
-        os.environ["HF_HUB_DISABLE_IMPLICIT_TOKEN"] = "1"
+    env = _load_runtime_env()
+    space_id = env.get("SPACE_ID", "").strip() or "translator"
 
-    _bootstrap_code()
-    _ensure_dependencies()
+    _POOL_DIR.mkdir(parents=True, exist_ok=True)
+    _LEASES_DIR.mkdir(parents=True, exist_ok=True)
+    _PROJECT_DIR.mkdir(parents=True, exist_ok=True)
 
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s | %(levelname)-7s | %(message)s",
-        datefmt="%H:%M:%S",
-    )
-    for lib in ("httpx", "httpcore", "h2", "hpack", "PIL", "urllib3", "transformers"):
-        logging.getLogger(lib).setLevel(logging.WARNING)
+    _sync_code_bundle(env)
+    venv_python = _ensure_venv()
 
-    from main.colab.local_models import preload_models
-    from main.colab.queue import GCSTranslationQueue
-    from main.config import Settings, settings
+    lease = _LeaseKeeper(space_id=space_id)
+    lease.start()
 
-    t_load = time.monotonic()
-    devices = preload_models()
-    print(
-        f"[worker] Models loaded into memory in {time.monotonic() - t_load:.1f}s: {devices}",
-        flush=True,
-    )
-
-    parallel_pages = max(1, _int_env("COLAB_PARALLEL_PAGES", _DEFAULT_COLAB_PARALLEL_PAGES))
-    idle_seconds = _int_env("COLAB_IDLE_SECONDS", _DEFAULT_IDLE_SECONDS)
-    out_dir = _WORK_DIR / "output"
-    out_dir.mkdir(parents=True, exist_ok=True)
-
-    cfg = Settings(
-        base_url=settings.base_url,
-        api_key=settings.api_key,
-        model=settings.model,
-        translation_max_concurrent_calls=settings.translation_max_concurrent_calls,
-        source_lang=settings.source_lang,
-        model_backend="local",
-        translation_backend="colab",
-        colab_gpu=settings.colab_gpu,
-        modal_max_parallel_pages=parallel_pages,
-        gradio_action_password=settings.gradio_action_password,
-        output_dir=out_dir,
-    )
-    cfg.validate()
-
-    queue = GCSTranslationQueue()
-    requeued = queue.requeue_stale_jobs()
-    if requeued:
-        print(f"[worker] Re-queued {requeued} stale job(s).", flush=True)
-
-    idle_since: float | None = None
+    lock_fd = os.open(str(_LOCK_PATH), os.O_CREAT | os.O_RDWR, 0o666)
+    proc: subprocess.Popen | None = None
+    locked = False
     processed = 0
-    while True:
-        job = queue.claim_next_job()
-        if job is not None:
-            idle_since = None
-            _run_job(queue, job, cfg, out_dir)
-            processed += 1
-            continue
 
-        if idle_seconds <= 0:
-            break
-        if idle_since is None:
-            idle_since = time.monotonic()
-            print(
-                f"[worker] Queue empty after {processed} job(s). "
-                f"Keeping models warm for {idle_seconds}s...",
-                flush=True,
-            )
-        elif (time.monotonic() - idle_since) >= idle_seconds:
-            print("[worker] Idle window elapsed; shutting down VM.", flush=True)
-            break
-        time.sleep(5)
+    try:
+        while True:
+            if not locked:
+                print("[worker] Waiting for /content/pool/gpu.lock...", flush=True)
+                fcntl.flock(lock_fd, fcntl.LOCK_EX)
+                locked = True
+                lease.write()
+
+            other_leases = _prune_and_list_other_leases()
+            _cleanup_orphan_other_worker(other_leases)
+
+            if proc is None or proc.poll() is not None:
+                proc = _start_gpu_subprocess(venv_python, env)
+
+            assert proc.stdin is not None and proc.stdout is not None
+            proc.stdin.write(json.dumps({"cmd": "run_next_job"}) + "\n")
+            proc.stdin.flush()
+            reply_line = proc.stdout.readline()
+            if not reply_line:
+                rc = proc.wait(timeout=5)
+                raise RuntimeError(f"GPU subprocess terminated unexpectedly (code {rc}).")
+            reply = json.loads(reply_line)
+            _update_state(stopping=False)
+            lease.write()
+
+            status = reply.get("status")
+            if status == "ran":
+                processed += 1
+                print(
+                    f"[worker] Completed turn #{processed}: "
+                    f"{reply.get('folder')} -> {reply.get('result')}",
+                    flush=True,
+                )
+                # Handoff check: if another Space (e.g. colorizer) has a live lease,
+                # kill our subprocess to free 100% T4 VRAM and release gpu.lock.
+                other_leases = _prune_and_list_other_leases()
+                if other_leases:
+                    print(
+                        f"[worker] Live lease(s) detected ({', '.join(other_leases)}); "
+                        "freeing VRAM and yielding GPU turn.",
+                        flush=True,
+                    )
+                    _stop_gpu_subprocess(proc)
+                    proc = None
+                    _update_state(stopping=False)
+                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                    locked = False
+                    time.sleep(2.0)
+                continue
+
+            if status == "empty":
+                print(f"[worker] Queue drained ({processed} job(s) completed).", flush=True)
+                break
+
+            raise RuntimeError(f"Unexpected GPU subprocess reply: {reply}")
+    finally:
+        _stop_gpu_subprocess(proc)
+        if locked:
+            _update_state(stopping=False)
+            lease.stop_and_delete()
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        else:
+            lease.stop_and_delete()
+        os.close(lock_fd)
 
 
 if __name__ == "__main__":

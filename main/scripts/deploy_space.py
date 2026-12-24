@@ -66,9 +66,7 @@ DEPLOY_IGNORE_PATTERNS = [
     "FUTURE_FIXES.md",
     "main/cli.py",
     "main/scripts/**",
-    # Colab GPU worker/runner run locally or on Colab, never inside the Space.
-    "main/colab/local_models.py",
-    "main/colab/worker.py",
+    # Laptop CLI watcher only; the Space uses pool.py / space_dispatcher.py directly.
     "main/colab/runner.py",
 ]
 
