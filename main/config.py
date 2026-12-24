@@ -52,6 +52,9 @@ class Settings:
     colab_gpu: str = field(
         default_factory=lambda: os.getenv("COLAB_GPU", "T4").strip().upper() or "T4"
     )
+    colab_idle_stop_seconds: int = field(
+        default_factory=lambda: _int_env("COLAB_IDLE_STOP_SECONDS", 300)
+    )
     # Pages processed at once.
     # Conservative default for Modal starter/free plan workloads.
     modal_max_parallel_pages: int = field(
