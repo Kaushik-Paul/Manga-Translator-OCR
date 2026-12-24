@@ -119,11 +119,20 @@ def _dict_to_job(data: dict) -> tuple[QueueJob, datetime | None]:
 class GCSTranslationQueue:
     """Drop-in GCS-backed queue for Colab GPU workers."""
 
-    def __init__(self) -> None:
+    def __init__(self, start_dispatcher: bool = False) -> None:
         self._lock = threading.Lock()
         self._cache: list[QueueJob] = []
         self._cache_at: float = 0.0
         self.version = 0
+        self._dispatcher = None
+        if start_dispatcher:
+            from .pool import has_colab_oauth_token
+
+            if has_colab_oauth_token():
+                from .space_dispatcher import SpaceColabDispatcher
+
+                self._dispatcher = SpaceColabDispatcher(self)
+                self._dispatcher.ensure_started()
 
     # ── Helpers ────────────────────────────────────────
 
@@ -260,6 +269,8 @@ class GCSTranslationQueue:
         )
         self._invalidate()
         logger.info("Queued %s (%d pages) in GCS for Colab", folder_name, job.total)
+        if self._dispatcher is not None:
+            self._dispatcher.notify()
         return job
 
     def remove(self, job_id: str) -> None:
@@ -328,23 +339,31 @@ class GCSTranslationQueue:
         return requeued
 
     def claim_next_job(self) -> QueueJob | None:
-        """Pick the oldest QUEUED job, mark it RUNNING, and remove its pending marker."""
+        """Atomically pick the oldest QUEUED job, mark it RUNNING, and claim its pending marker."""
+        from google.api_core.exceptions import NotFound
+
+        bucket = get_bucket()
         items = self._load_all_with_heartbeats()
-        job = next((j for j, _ in items if j.status == QUEUED), None)
-        if job is None:
-            return None
-        now = datetime.now(timezone.utc)
-        job.status = RUNNING
-        job.started_at = now
-        job.done_pages = 0
-        job.log_lines.append(
-            f"🚀 Colab GPU worker starting {job.total} image(s) from '{job.folder_name}'...\n"
-        )
-        self._write_job(job, heartbeat_at=now)
-        self._delete_blob_quiet(self._pending_blob_name(job.id))
-        self._delete_blob_quiet(self._stop_blob_name(job.id))
-        self._invalidate()
-        return job
+        for job, _ in items:
+            if job.status != QUEUED:
+                continue
+            # Atomic claim: deleting pending/<id> succeeds for only one worker/Space.
+            try:
+                bucket.blob(self._pending_blob_name(job.id)).delete()
+            except NotFound:
+                continue
+            now = datetime.now(timezone.utc)
+            job.status = RUNNING
+            job.started_at = now
+            job.done_pages = 0
+            job.log_lines.append(
+                f"🚀 Colab GPU worker starting {job.total} image(s) from '{job.folder_name}'...\n"
+            )
+            self._write_job(job, heartbeat_at=now)
+            self._delete_blob_quiet(self._stop_blob_name(job.id))
+            self._invalidate()
+            return job
+        return None
 
     def update_job(self, job: QueueJob) -> None:
         """Persist updated logs/progress and refresh the worker heartbeat."""
