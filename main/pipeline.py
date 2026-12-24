@@ -3847,8 +3847,12 @@ def _sanitize_translated_text(text: str) -> str:
     return stripped if stripped else "..."
 
 
+_PLACEHOLDER_CIRCLES_RE = re.compile(r"[〇○◯]{2,}")
+
+
 def _replace_unsupported_chars(text: str) -> str:
     """Replace common unicode chars that manga fonts can't render with ASCII equivalents."""
+    text = _PLACEHOLDER_CIRCLES_RE.sub("XX", text)
     replacements = {
         # Smart quotes → ASCII
         "\u2018": "'", "\u2019": "'", "\u201A": "'",

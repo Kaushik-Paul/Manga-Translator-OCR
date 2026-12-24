@@ -24,6 +24,7 @@ OCR punctuation:
 - "…", "‥", "．．．" and "・・" are pauses. Write them as "...".
 - In vertical text the two-dot pause "‥" is often misread as "：" or "；". Inside dialogue these are NEVER colons: treat them as "...". Never put a colon in a translation unless the source is clearly a list or a label.
 - "っ" or "ッ" at the end of a line is a cut-off or gasp, "ー" is a long vowel, "♡" and "♥" mark a moaning or affectionate tone. Show the tone with words; never output the symbols.
+- "XX" is a blank placeholder name (from 〇〇/○○); keep "XX" intact in the English as the name (e.g. "YO, XX", "XX'S SPERM").
 - Stutters repeat the first sound: "い…言え" means "S-SAY IT", "キ…キス" means "K-KISS".
 - OCR text can be noisy or cut. Translate the most likely meaning. Only pure noise with no meaning becomes "...".
 
@@ -529,14 +530,20 @@ _OCR_COLON_RE = re.compile(r"\s*[：；:;]+\s*")
 _OCR_DOT_RUN_RE = re.compile(r"[．.・･‥…]{2,}|‥")
 _OCR_TRAILING_DOT_RE = re.compile(r"[・･]$")
 _OCR_ELLIPSIS_RUN_RE = re.compile(r"…{2,}")
+# Reader-insert / blank-name placeholders (〇〇, ○○, ◯◯) are geometric/CJK
+# circles that comic fonts cannot draw and that otherwise trigger repair loops
+# before being stripped into empty holes.
+_OCR_PLACEHOLDER_CIRCLES_RE = re.compile(r"[〇○◯]{2,}")
 
 
 def normalize_ocr_text(text: str) -> str:
-    """Normalize OCR pause marks in Japanese text to a single "…".
+    """Normalize OCR pause marks and blank-name circle placeholders.
 
-    Only text with Japanese in it is touched; anything else passes through.
+    Only text with Japanese or circle placeholders is touched; anything else
+    passes through.
     """
     clean = text.strip()
+    clean = _OCR_PLACEHOLDER_CIRCLES_RE.sub("XX", clean)
     if not _contains_cjk(clean):
         return clean
     clean = _OCR_COLON_RE.sub("…", clean)
