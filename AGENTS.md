@@ -15,7 +15,8 @@ Manga Translator OCR is an end-to-end pipeline that translates Japanese manga/do
 
 ## Deployment Targets
 - Hugging Face Spaces (Gradio deploy) or a local run of the UI/CLI
-- Modal.com always runs detection, OCR and LaMa inpainting. There is no local inference path, so the app needs Modal credentials and the three Modal services deployed
+- By default (`TRANSLATION_BACKEND=modal`, `MODEL_BACKEND=modal`), Modal.com runs detection, OCR and LaMa inpainting
+- Optional Colab GPU mode (`main/colab/`): set `TRANSLATION_BACKEND=colab` in Space secrets so the Space queues jobs in GCS (`colab-queue/`), and run `uv run python -m main.colab.runner --watch` (or `--install-service`) on a local machine signed into `google-colab-cli`. The Colab worker runs with `MODEL_BACKEND=local`, keeping all three models loaded in GPU VRAM with batched OCR. Unsetting `TRANSLATION_BACKEND` reverts immediately to Modal, and deleting `main/colab/` removes the feature cleanly
 
 ## Key Constraints
 - Source language is Japanese only (`source_lang = "ja"`)
@@ -39,6 +40,11 @@ manga-translator-ocr/
 │   ├── model_client.py          # OpenAI-compatible chat-completions client
 │   ├── renderer.py              # Inpainting (cv2), text rendering (PIL), font/bubble logic
 │   ├── gcp_storage.py           # GCS download/upload, presigned URLs, ZIP handling, library listing
+│   ├── colab/                   # Optional flag-controlled Colab GPU backend & GCS queue
+│   │   ├── local_models.py      # Local GPU/CPU detector, batched manga-ocr, LaMa (`MODEL_BACKEND=local`)
+│   │   ├── queue.py             # GCS-backed TranslationQueue drop-in (`TRANSLATION_BACKEND=colab`)
+│   │   ├── worker.py            # Remote Colab VM worker (keeps models warm in VRAM)
+│   │   └── runner.py            # Local launcher & background watcher (`colab` CLI + systemd)
 │   ├── fonts/                   # Bundled comic fonts (animeace2.otf, CCWildWordsRoman.ttf, CJK fonts), tracked in git
 │   ├── scripts/                 # Deployment and utility scripts
 │   │   ├── modal_ocr_service.py     # Modal CPU OCR service definition
@@ -212,7 +218,10 @@ All settings are loaded from `.env` via `main/config.py` into a `Settings` datac
 BASE_URL                  # Required OpenAI-compatible API root
 API_KEY                   # Required API key for the translation endpoint
 MODEL                     # Required translation model ID
-MODAL_TOKEN_ID / MODAL_TOKEN_SECRET  # Required: Modal credentials
+MODAL_TOKEN_ID / MODAL_TOKEN_SECRET  # Required for default Modal backend
+TRANSLATION_BACKEND       # "modal" (default) or "colab" (GCS-backed queue for Colab GPU worker)
+MODEL_BACKEND             # "modal" (default) or "local" (in-process GPU/CPU, set by Colab worker)
+COLAB_GPU                 # Primary Colab GPU ("T4" default, or "L4")
 MODAL_MAX_PARALLEL_PAGES  # Pages processed at once
 TRANSLATION_MAX_CONCURRENT_CALLS  # LLM translation request concurrency
 GCP_SERVICE_ACCOUNT_BASE64
