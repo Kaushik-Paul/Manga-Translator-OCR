@@ -605,6 +605,7 @@ def finish_page(
                 context_region=region,
             )
             keep_all = unit.bubble is not None or unit.style_hint == "dialogue"
+            art_bg = lettering_clean if unit.bubble is None else None
             rendered_result, did_render = render_text_on_image(
                 result,
                 translated,
@@ -622,18 +623,29 @@ def finish_page(
                 # the box fitters' shortening drops words; failing lets
                 # _render_art_dialogue widen the box so every word fits.
                 keep_all_words=keep_all,
+                bg_image=art_bg,
             )
-            if did_render and _render_collides_with_previous(
-                rendered_result=rendered_result,
-                result=result,
-                rendered_pixel_mask=rendered_pixel_mask,
-            ):
+            collided = did_render and (
+                _render_collides_with_previous(
+                    rendered_result=rendered_result,
+                    result=result,
+                    rendered_pixel_mask=rendered_pixel_mask,
+                )
+                or _render_collides_with_balloons(
+                    rendered_result=rendered_result,
+                    result=result,
+                    unit=unit,
+                    units=units,
+                    unit_idx=unit_idx,
+                    renderable_unit_mask=renderable_unit_mask,
+                )
+            )
+            if collided:
                 # The render context let this translation bleed into a bubble
-                # that already received translated text.  Retry anchored tightly
-                # to the unit's own OCR region so each translation stays inside
-                # its own bubble.
+                # or earlier translated text.  Retry anchored tightly to the
+                # unit's own OCR region so each translation stays clear.
                 logger.debug(
-                    "  Render for unit at (%d,%d) collided with earlier text; "
+                    "  Render for unit at (%d,%d) collided with earlier text or a balloon; "
                     "retrying with tight region.",
                     unit.region.x,
                     unit.region.y,
@@ -652,11 +664,23 @@ def finish_page(
                     return_status=True,
                     max_font_size=_source_glyph_font_size(unit),
                     keep_all_words=keep_all,
+                    bg_image=art_bg,
                 )
-                if retry_did_render and not _render_collides_with_previous(
-                    rendered_result=retry_result,
-                    result=result,
-                    rendered_pixel_mask=rendered_pixel_mask,
+                if (
+                    retry_did_render
+                    and not _render_collides_with_previous(
+                        rendered_result=retry_result,
+                        result=result,
+                        rendered_pixel_mask=rendered_pixel_mask,
+                    )
+                    and not _render_collides_with_balloons(
+                        rendered_result=retry_result,
+                        result=result,
+                        unit=unit,
+                        units=units,
+                        unit_idx=unit_idx,
+                        renderable_unit_mask=renderable_unit_mask,
+                    )
                 ):
                     rendered_result = retry_result
                 else:
@@ -678,6 +702,7 @@ def finish_page(
                     unit_idx=unit_idx,
                     renderable_unit_mask=renderable_unit_mask,
                     rendered_pixel_mask=rendered_pixel_mask,
+                    bg_image=art_bg,
                 )
                 if art_did_render and not _render_collides_with_previous(
                     rendered_result=art_result,
@@ -1021,6 +1046,92 @@ def _render_collides_with_previous(
     return overlap > max(36, int(new_count * 0.035))
 
 
+def _render_collides_with_balloons(
+    rendered_result: np.ndarray,
+    result: np.ndarray,
+    unit: RenderTextUnit,
+    units: list[RenderTextUnit],
+    unit_idx: int,
+    renderable_unit_mask: list[bool],
+) -> bool:
+    """Return True when balloon-less lettering draws onto another unit's balloon.
+
+    ``render_text_on_image`` runs before ``_render_art_dialogue`` and does not
+    know about neighbouring balloon masks; catching overlaps here routes art
+    dialogue to ``_render_art_dialogue``, which carves out every balloon.
+    """
+    if unit.bubble is not None:
+        return False
+    changed = np.any(rendered_result != result, axis=2)
+    new_count = int(np.count_nonzero(changed))
+    if new_count == 0:
+        return False
+
+    ys, xs = np.nonzero(changed)
+    cx1, cy1, cx2, cy2 = int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1
+    page_h, page_w = result.shape[:2]
+    is_dialogue = unit.style_hint == "dialogue"
+    pad = 5 if is_dialogue else 0
+    kernel = np.ones((2 * pad + 1, 2 * pad + 1), np.uint8) if pad > 0 else None
+
+    balloon_mask = np.zeros((cy2 - cy1, cx2 - cx1), dtype=np.uint8)
+    hit_any = False
+    for jdx, (other, ok) in enumerate(zip(units, renderable_unit_mask)):
+        if jdx == unit_idx or not ok or other.bubble is None:
+            continue
+        ob = other.bubble
+        if (
+            ob.x + ob.w + pad <= cx1
+            or ob.x - pad >= cx2
+            or ob.y + ob.h + pad <= cy1
+            or ob.y - pad >= cy2
+        ):
+            continue
+        ox1, oy1 = max(0, ob.x), max(0, ob.y)
+        ox2, oy2 = min(page_w, ob.x + ob.w), min(page_h, ob.y + ob.h)
+        if ox2 <= ox1 or oy2 <= oy1:
+            continue
+        ex1, ey1 = max(cx1, ox1 - pad), max(cy1, oy1 - pad)
+        ex2, ey2 = min(cx2, ox2 + pad), min(cy2, oy2 + pad)
+        if ex2 <= ex1 or ey2 <= ey1:
+            continue
+        # Crop slightly around the overlap window and dilate in local coords.
+        sx1, sy1 = max(ox1, ex1 - pad), max(oy1, ey1 - pad)
+        sx2, sy2 = min(ox2, ex2 + pad), min(oy2, ey2 + pad)
+        if sx2 <= sx1 or sy2 <= sy1:
+            continue
+        local = (ob.mask[sy1 - ob.y : sy2 - ob.y, sx1 - ob.x : sx2 - ob.x] > 0).astype(
+            np.uint8
+        )
+        if kernel is not None:
+            padded = np.zeros(
+                (ey2 - ey1 + 2 * pad, ex2 - ex1 + 2 * pad), dtype=np.uint8
+            )
+            px, py = sx1 - (ex1 - pad), sy1 - (ey1 - pad)
+            padded[py : py + (sy2 - sy1), px : px + (sx2 - sx1)] = local
+            dilated = cv2.dilate(padded, kernel)[pad : pad + (ey2 - ey1), pad : pad + (ex2 - ex1)]
+        else:
+            dilated = local[ey1 - sy1 : ey2 - sy1, ex1 - sx1 : ex2 - sx1]
+        balloon_mask[ey1 - cy1 : ey2 - cy1, ex1 - cx1 : ex2 - cx1] |= dilated
+        hit_any = True
+
+    if not hit_any:
+        return False
+
+    # Exclude the unit's own source glyphs if a neighbour's dilation grazed them.
+    r = unit.region
+    if r.mask is not None and r.mask.shape[:2] == (r.h, r.w):
+        rx1, ry1 = max(cx1, r.x), max(cy1, r.y)
+        rx2, ry2 = min(cx2, r.x + r.w), min(cy2, r.y + r.h)
+        if rx2 > rx1 and ry2 > ry1:
+            own = r.mask[ry1 - r.y : ry2 - r.y, rx1 - r.x : rx2 - r.x] > 0
+            balloon_mask[ry1 - cy1 : ry2 - cy1, rx1 - cx1 : rx2 - cx1][own] = 0
+
+    overlap = int(np.count_nonzero(changed[cy1:cy2, cx1:cx2] & (balloon_mask > 0)))
+    threshold = max(16, int(new_count * 0.015)) if is_dialogue else max(36, int(new_count * 0.05))
+    return overlap > threshold
+
+
 # A column at least this many times taller than wide holds vertical lettering.
 _VERTICAL_SFX_MIN_ASPECT = 2.2
 _VERTICAL_SFX_MIN_SIZE_SHARE = 0.5  # of the column's width
@@ -1148,6 +1259,7 @@ def _render_art_dialogue(
     unit_idx: int,
     renderable_unit_mask: list[bool],
     rendered_pixel_mask: np.ndarray,
+    bg_image: np.ndarray | None = None,
 ) -> tuple[np.ndarray, bool]:
     """Draw balloon-less dialogue/narration on art in a widened outlined box.
 
@@ -1292,6 +1404,7 @@ def _render_art_dialogue(
                     text_center=center,
                     page_height=page_h,
                     min_stroke=2,
+                    bg_image=bg_image,
                 )
                 if ok:
                     logger.debug(
@@ -1320,6 +1433,7 @@ def _render_art_dialogue(
             text_center=center,
             page_height=page_h,
             min_stroke=2,
+            bg_image=bg_image,
         )
         if ok:
             logger.debug(
