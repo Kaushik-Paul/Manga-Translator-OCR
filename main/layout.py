@@ -657,6 +657,7 @@ def group_text_by_bubbles(
     groups = _merge_split_columns(groups)
     groups = _merge_narrow_overlapping_balloons(groups, page_h)
     _recover_unmasked_balloon_ink(groups, image, binary)
+    _recover_unmasked_balloon_groups(groups, image, binary, bubbles or [])
     _mark_confirmed_balloons(groups, bubbles or [], (page_h, page_w))
 
     residual_ids = np.nonzero(valid_comp & ~claimed)[0]
@@ -1459,6 +1460,138 @@ def _recover_unmasked_balloon_ink(
             added_count,
             b.x,
             b.y,
+        )
+
+
+_MIN_UNMASKED_BALLOON_SCORE = 0.80
+
+
+def _recover_unmasked_balloon_groups(
+    groups: list[TextGroup],
+    image: NDArray,
+    page_text_binary: NDArray,
+    bubbles: list[DetectedBlock],
+) -> None:
+    """Create units for high-confidence balloons whose text the mask missed.
+
+    ``comic-text-detector`` occasionally leaves ``text_mask`` completely empty
+    inside a small or coloured-ink speech balloon that RT-DETR-v2 detected
+    confidently (e.g. futari/59's pink ``ん？`` balloon at score 0.956).
+    Inside an unclaimed smooth-paper balloon, isolated interior ink strokes
+    that do not touch the eroded border become a new ``TextGroup`` so OCR and
+    translation can handle them; blank or dot-only balloons are safely skipped
+    or filtered after OCR.
+    """
+    if not bubbles:
+        return
+    page_h, page_w = image.shape[:2]
+    max_box_area = _MAX_BUBBLE_BOX_PAGE_SHARE * page_h * page_w
+    dilate7 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+    erode3 = np.ones((3, 3), np.uint8)
+
+    for box in bubbles:
+        if (
+            box.score < _MIN_UNMASKED_BALLOON_SCORE
+            or box.w < 24
+            or box.h < 24
+            or box.w * box.h > max_box_area
+        ):
+            continue
+        x1, y1 = max(0, box.x1), max(0, box.y1)
+        x2, y2 = min(page_w, box.x2), min(page_h, box.y2)
+        if x2 - x1 < 24 or y2 - y1 < 24:
+            continue
+
+        already_claimed = False
+        for g in groups:
+            if g.bubble is not None:
+                gb = g.bubble
+                ix = min(x2, gb.x + gb.w) - max(x1, gb.x)
+                iy = min(y2, gb.y + gb.h) - max(y1, gb.y)
+                if ix > 0 and iy > 0 and ix * iy >= 0.15 * min((x2 - x1) * (y2 - y1), gb.w * gb.h):
+                    already_claimed = True
+                    break
+            ix = min(x2, g.x2) - max(x1, g.x1)
+            iy = min(y2, g.y2) - max(y1, g.y1)
+            if ix > 0 and iy > 0 and ix * iy >= 0.25 * max(1, g.w * g.h):
+                already_claimed = True
+                break
+        if already_claimed:
+            continue
+
+        ellipse = _box_interior(box)[y1 - box.y1 : y2 - box.y1, x1 - box.x1 : x2 - box.x1]
+        erode_r = max(3, int(round(min(box.w, box.h) * 0.08)))
+        ek = cv2.getStructuringElement(
+            cv2.MORPH_ELLIPSE, (2 * erode_r + 1, 2 * erode_r + 1)
+        )
+        inner = cv2.erode(ellipse.astype(np.uint8) * 255, ek) > 0
+        inner_area = int(np.count_nonzero(inner))
+        if inner_area < 64:
+            continue
+        if int(np.count_nonzero((page_text_binary[y1:y2, x1:x2] > 0) & inner)) >= 40:
+            continue
+
+        roi = image[y1:y2, x1:x2]
+        lab = cv2.cvtColor(roi, cv2.COLOR_BGR2Lab).astype(np.float32)
+        bg_k = min(31, max(15, int(round(min(box.w, box.h) * 0.25)) | 1))
+        bg_lab = cv2.cvtColor(cv2.medianBlur(roi, bg_k), cv2.COLOR_BGR2Lab).astype(
+            np.float32
+        )
+        dist = np.linalg.norm(lab - bg_lab, axis=2)
+
+        # Smooth paper (opaque or translucent over gradients) stays locally flat.
+        if float(np.percentile(dist[inner], 75)) > 12.0:
+            continue
+
+        ink = ((dist >= 38.0) & inner).astype(np.uint8)
+        inner_edge = inner & ~(cv2.erode(inner.astype(np.uint8) * 255, erode3) > 0)
+        n_cc, cc_labels, cc_stats, _ = cv2.connectedComponentsWithStats(ink, connectivity=8)
+        kept = np.zeros_like(ink)
+        kept_area = 0
+        for cid in range(1, n_cc):
+            area = int(cc_stats[cid, cv2.CC_STAT_AREA])
+            if area < 12:
+                continue
+            piece = cc_labels == cid
+            if np.any(piece & inner_edge):
+                continue
+            kept[piece] = 255
+            kept_area += area
+        if kept_area < 30 or kept_area > 0.40 * inner_area:
+            continue
+
+        dilated = cv2.dilate(kept, dilate7)
+        dilated &= ellipse.astype(np.uint8) * 255
+        ys, xs = np.nonzero(dilated)
+        if ys.size == 0:
+            continue
+        ly1, ly2 = int(ys.min()), int(ys.max()) + 1
+        lx1, lx2 = int(xs.min()), int(xs.max()) + 1
+        gmask = dilated[ly1:ly2, lx1:lx2].copy()
+        bubble = BubbleMask(
+            x=x1,
+            y=y1,
+            mask=ellipse.astype(np.uint8) * 255,
+            confirmed=True,
+        )
+        groups.append(
+            TextGroup(
+                x1=x1 + lx1,
+                y1=y1 + ly1,
+                x2=x1 + lx2,
+                y2=y1 + ly2,
+                text_mask=gmask,
+                bubble=bubble,
+                component_ids=[],
+            )
+        )
+        logger.debug(
+            "Layout: recovered unmasked text inside detected balloon (%d,%d,%dx%d, score=%.2f).",
+            box.x1,
+            box.y1,
+            box.w,
+            box.h,
+            box.score,
         )
 
 
