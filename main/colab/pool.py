@@ -157,7 +157,9 @@ print({ _JSON_SENTINEL!r } + json.dumps({{"ok": True}}), flush=True)
     exec_json(runtime, code, timeout=30.0)
 
 
-def discover_or_provision_vm(client, gpu: str = "T4") -> ManagedVM:
+def discover_or_provision_vm(
+    client, gpu: str = "T4", high_mem: bool = True
+) -> ManagedVM:
     """
     Step 1 of the v2 shared pool contract:
     - Always check `list_assignments()` first.
@@ -175,7 +177,7 @@ def discover_or_provision_vm(client, gpu: str = "T4") -> ManagedVM:
     from colab_cli.runtime import ColabRuntime
 
     accel = Accelerator(gpu.strip().upper() or "T4")
-    shape = resolve_assign_shape(accel, high_mem=False)
+    shape = resolve_assign_shape(accel, high_mem=high_mem)
 
     for _attempt in range(5):
         existing = _find_gpu_assignment(client)
@@ -214,7 +216,11 @@ def discover_or_provision_vm(client, gpu: str = "T4") -> ManagedVM:
                 rt.stop(shutdown_kernel=False)
                 raise
 
-        logger.info("No active Colab GPU VM found; allocating %s...", accel.value)
+        logger.info(
+            "No active Colab GPU VM found; allocating %s (high_mem=%s)...",
+            accel.value,
+            high_mem,
+        )
         try:
             assigned = client.assign(
                 uuid.uuid4(),
@@ -226,6 +232,17 @@ def discover_or_provision_vm(client, gpu: str = "T4") -> ManagedVM:
             logger.info("HTTP 412 cold-start race; retrying discovery in 5s...")
             time.sleep(5)
             continue
+        except Exception as e:
+            if high_mem and shape != resolve_assign_shape(accel, high_mem=False):
+                logger.warning(
+                    "High-RAM %s allocation failed (%s); falling back to standard shape.",
+                    accel.value,
+                    e,
+                )
+                high_mem = False
+                shape = resolve_assign_shape(accel, high_mem=False)
+                continue
+            raise
 
         proxy = assigned.runtime_proxy_info
         rt = ColabRuntime(url=proxy.url, token=proxy.token)

@@ -90,6 +90,7 @@ MODAL_MAX_PARALLEL_PAGES="2"
 TRANSLATION_BACKEND="modal"
 COLAB_OAUTH_TOKEN_JSON=""
 COLAB_GPU="T4"
+COLAB_HIGH_MEM="true"
 COLAB_IDLE_STOP_SECONDS="300"
 
 # Required for the Gradio web UI: the password on its lock screen

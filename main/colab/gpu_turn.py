@@ -24,7 +24,7 @@ import time
 import traceback
 from pathlib import Path
 
-_DEFAULT_COLAB_PARALLEL_PAGES = 4
+_DEFAULT_COLAB_PHASE2_WORKERS = 12
 _LOG_FLUSH_INTERVAL_SECONDS = 3.0
 _STOP_CHECK_INTERVAL_SECONDS = 3.0
 _OUT_DIR = Path("/content/translator/output")
@@ -126,18 +126,40 @@ def _run_job(queue, job, cfg, out_dir: Path) -> str:
             output_dir=translated_dir,
         )
 
-        # Phase 1: detection + batched GPU OCR.
-        prepared_pages: list[PreparedPage] = []
-        for idx, local_path in enumerate(local_paths, start=1):
+        # Phase 1: overlap CPU layout/flood-fill with T4 GPU detection + batched OCR.
+        cpu_count = os.cpu_count() or 2
+        default_p1 = max(2, min(4, cpu_count))
+        p1_workers = min(
+            len(local_paths),
+            _int_env("COLAB_PHASE1_WORKERS", default_p1),
+        )
+
+        def _prepare_one(
+            task: tuple[int, Path],
+        ) -> tuple[int, Path, PreparedPage | None, Exception | None]:
+            nonlocal stopped
+            index, local_path = task
             if should_stop():
                 stopped = True
-                break
+                return index, local_path, None, None
             try:
-                prepared_pages.append(prepare_page(local_path, config=translate_cfg))
+                return index, local_path, prepare_page(local_path, config=translate_cfg), None
             except Exception as e:
-                _fail(local_path.name, e)
-            if idx % 2 == 0 or idx == len(local_paths):
-                emit(f"📖 Read {idx}/{len(local_paths)} page(s)")
+                return index, local_path, None, e
+
+        prepared_by_index: dict[int, PreparedPage] = {}
+        read_tasks = list(enumerate(local_paths))
+        for read_count, (index, local_path, prepared, err) in enumerate(
+            map_pages(_prepare_one, read_tasks, p1_workers), start=1
+        ):
+            if prepared is not None:
+                prepared_by_index[index] = prepared
+            elif err is not None:
+                _fail(local_path.name, err)
+            if not stopped and (read_count % max(2, p1_workers) == 0 or read_count == len(local_paths)):
+                emit(f"📖 Read {read_count}/{len(local_paths)} page(s)")
+        prepared_pages = [prepared_by_index[idx] for idx in sorted(prepared_by_index)]
+        prepared_by_index.clear()
 
         glossary: str | None = None
         if prepared_pages and not stopped and not should_stop():
@@ -165,8 +187,12 @@ def _run_job(queue, job, cfg, out_dir: Path) -> str:
                 except Exception as e:
                     return prep.image_path, None, e
 
-            workers = max(1, min(cfg.modal_max_parallel_pages, len(prepared_pages)))
-            for local_path, out_path, err in map_pages(_finish_one, prepared_pages, workers):
+            default_p2 = max(_DEFAULT_COLAB_PHASE2_WORKERS, cfg.translation_max_concurrent_calls)
+            p2_workers = min(
+                len(prepared_pages),
+                _int_env("COLAB_PHASE2_WORKERS", default_p2),
+            )
+            for local_path, out_path, err in map_pages(_finish_one, prepared_pages, p2_workers):
                 if out_path is not None:
                     translated_paths.append(out_path)
                     succeeded += 1
@@ -235,7 +261,10 @@ def main() -> None:
     from main.config import Settings, settings
 
     _OUT_DIR.mkdir(parents=True, exist_ok=True)
-    parallel_pages = _int_env("COLAB_PARALLEL_PAGES", _DEFAULT_COLAB_PARALLEL_PAGES)
+    parallel_pages = _int_env(
+        "COLAB_PHASE2_WORKERS",
+        max(_DEFAULT_COLAB_PHASE2_WORKERS, settings.translation_max_concurrent_calls),
+    )
     cfg = Settings(
         base_url=settings.base_url,
         api_key=settings.api_key,
@@ -255,7 +284,8 @@ def main() -> None:
     t_load = time.monotonic()
     devices = preload_models()
     print(
-        f"[translator] Models loaded into GPU VRAM in {time.monotonic() - t_load:.1f}s: {devices}",
+        f"[translator] Ready on {os.cpu_count() or 1} CPU(s) in "
+        f"{time.monotonic() - t_load:.1f}s: {devices}",
         file=sys.stderr,
         flush=True,
     )
