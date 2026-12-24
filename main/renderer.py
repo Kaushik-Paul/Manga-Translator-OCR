@@ -5773,10 +5773,21 @@ def _fit_text_in_bubble(
         narrow_text = (
             " ".join(_sanitize_for_font(text, narrow_face).split()) if narrow_face else text
         )
+        candidate = narrow_text if narrow_face else text
+        # Ultra-narrow vertical moan balloons on high-res pages (~30 px wide on
+        # an 1800 px page, e.g. kaki/83's はー…) cannot fit even 4-letter moans
+        # at the proportional rescue floor (12 px); allow stepping down to the
+        # 8 px absolute floor for short 1-2 word exclamations rather than
+        # leaving the Japanese untranslated.
+        low = (
+            _BUBBLE_ABS_RESCUE_MIN_FONT
+            if bw < 3 * floor and len(candidate.strip()) <= 12
+            else rescue_floor
+        )
         return _attempt(
-            narrow_text if narrow_face else text,
+            candidate,
             1.0,
-            range(floor - 1, rescue_floor - 1, -1),
+            range(floor - 1, low - 1, -1),
             narrow_face or font_file,
             split_hyphens=split_hyphens,
         )
