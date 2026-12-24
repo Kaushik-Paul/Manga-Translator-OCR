@@ -241,7 +241,11 @@ def prepare_page(
             views_agree,
         )
 
-    if len(all_ocr_tasks) > 1:
+    if hasattr(ocr_engine, "extract_readings_batch") and all_ocr_tasks:
+        ocr_results = _run_batched_ocr(
+            ocr_engine, all_ocr_tasks, lettering, group_regions, groups
+        )
+    elif len(all_ocr_tasks) > 1:
         from concurrent.futures import ThreadPoolExecutor
 
         max_workers = min(3, len(all_ocr_tasks))
@@ -4230,6 +4234,94 @@ def _rotate_expanded(image: np.ndarray, degrees: float, border: int) -> np.ndarr
     return cv2.warpAffine(
         image, matrix, (new_w, new_h), flags=cv2.INTER_CUBIC, borderMode=border
     )
+
+
+def _run_batched_ocr(
+    ocr_engine,
+    all_ocr_tasks: list[tuple[int, int, TextRegion]],
+    lettering: dict[int, _Lettering],
+    group_regions: list[TextRegion],
+    groups: list[TextGroup],
+) -> list[tuple[int, int, TextRegion, str, float | None, float | None, str | None, bool]]:
+    """Run base, chromatic-view and deskewed OCR in batched GPU passes."""
+    batch_inputs: list[tuple[np.ndarray, np.ndarray | None]] = []
+    task_slices: list[tuple[int, int, int]] = []
+    for region_idx, _sub_idx, ocr_region in all_ocr_tasks:
+        base_idx = len(batch_inputs)
+        batch_inputs.append((ocr_region.cropped, ocr_region.mask))
+        refined = lettering.get(region_idx)
+        view_start = len(batch_inputs)
+        if refined is not None:
+            for view in _lettering_ocr_views(ocr_region.cropped, refined.glyph_lab):
+                batch_inputs.append((view, ocr_region.mask))
+        task_slices.append((base_idx, view_start, len(batch_inputs)))
+
+    all_readings = ocr_engine.extract_readings_batch(batch_inputs)
+
+    chosen: list[tuple[OCRReading, str | None, bool]] = []
+    deskew_jobs: list[tuple[int, float, np.ndarray, np.ndarray]] = []
+    for task_idx, ((region_idx, _sub_idx, ocr_region), (base_idx, view_start, view_end)) in enumerate(
+        zip(all_ocr_tasks, task_slices)
+    ):
+        reading = all_readings[base_idx]
+        service_error = reading.error
+        views_agree = False
+        if view_end > view_start:
+            reading, views_agree = _vote_lettering_reading(
+                all_readings[view_start:view_end] + [reading]
+            )
+        chosen.append((reading, service_error, views_agree))
+
+        in_balloon = region_idx < len(group_regions) and groups[region_idx].bubble is not None
+        if (
+            not in_balloon
+            and ocr_region.mask is not None
+            and ocr_region.mask.shape[:2] == ocr_region.cropped.shape[:2]
+        ):
+            tilt = _text_block_tilt(ocr_region.mask > 0)
+            if tilt is not None:
+                deskew_jobs.append(
+                    (
+                        task_idx,
+                        tilt,
+                        _rotate_expanded(ocr_region.cropped, tilt, cv2.BORDER_REPLICATE),
+                        _rotate_expanded(ocr_region.mask, tilt, cv2.BORDER_CONSTANT),
+                    )
+                )
+
+    tilts: list[float | None] = [None] * len(all_ocr_tasks)
+    if deskew_jobs:
+        deskew_readings = ocr_engine.extract_readings_batch(
+            [(crop, mask) for _, _, crop, mask in deskew_jobs]
+        )
+        for (task_idx, tilt, _, _), straight in zip(deskew_jobs, deskew_readings):
+            reading, service_error, views_agree = chosen[task_idx]
+            base_conf = reading.confidence if reading.confidence is not None else 0.0
+            if (
+                len(_reading_core(straight.text)) >= _MIN_DESKEW_READING_CHARS
+                and straight.confidence is not None
+                and straight.confidence >= base_conf + _DESKEW_CONFIDENCE_GAIN
+            ):
+                chosen[task_idx] = (straight, service_error, views_agree)
+                tilts[task_idx] = tilt
+
+    results = []
+    for (region_idx, sub_idx, ocr_region), (reading, service_error, views_agree), tilt in zip(
+        all_ocr_tasks, chosen, tilts
+    ):
+        results.append(
+            (
+                region_idx,
+                sub_idx,
+                ocr_region,
+                reading.text.strip(),
+                reading.confidence,
+                tilt,
+                service_error,
+                views_agree,
+            )
+        )
+    return results
 
 
 def _deskewed_reading(
