@@ -13,7 +13,7 @@ Decided against: sending the page image to the model (a vision model). It would 
 
 ## High
 
-- **Pink SFX half erased beside its translation.** dosei/30 left edge: the pink うっ (read くっ, 0.89) becomes "NGH", but its region covers only the top strokes; the つ body and the small っ below stay, now partly erased by `_lettering_ink_strokes` (before: not erased at all). Likely fix: grow a lettering unit's region to the detector-mask pieces and same-coloured strokes that continue its column before OCR, or leave the whole SFX alone when its region covers under about half of that ink.
+*(None right now.)*
 
 ## Medium
 
