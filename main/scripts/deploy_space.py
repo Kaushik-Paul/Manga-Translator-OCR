@@ -66,6 +66,10 @@ DEPLOY_IGNORE_PATTERNS = [
     "FUTURE_FIXES.md",
     "main/cli.py",
     "main/scripts/**",
+    # Colab GPU worker/runner run locally or on Colab, never inside the Space.
+    "main/colab/local_models.py",
+    "main/colab/worker.py",
+    "main/colab/runner.py",
 ]
 
 # Remote files a deploy must never delete even though they are not uploaded.

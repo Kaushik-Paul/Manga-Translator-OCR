@@ -21,21 +21,41 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 
 from ..gcp_storage import get_bucket, get_gcs_client
-from ..ui.translation_queue import (
-    ACTIVE,
-    DONE,
-    FAILED,
-    QUEUED,
-    RUNNING,
-    STOPPED,
-    QueueJob,
-)
 
 logger = logging.getLogger(__name__)
+
+QUEUED, RUNNING, DONE, FAILED, STOPPED = "queued", "running", "done", "failed", "stopped"
+ACTIVE = {QUEUED, RUNNING}
+
+
+@dataclass
+class QueueJob:
+    """Mirror of `main.ui.translation_queue.QueueJob` without importing Gradio UI."""
+
+    id: str
+    folder_name: str
+    pages: list[str]
+    added_at: datetime
+    status: str = QUEUED
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
+    done_pages: int = 0
+    succeeded: int = 0
+    failed_images: list[str] = field(default_factory=list)
+    has_archive: bool = False
+    log_lines: list[str] = field(default_factory=list)
+
+    @property
+    def total(self) -> int:
+        return len(self.pages)
+
+    @property
+    def log_text(self) -> str:
+        return "\n".join(self.log_lines)
 
 _QUEUE_PREFIX = "colab-queue"
 _JOBS_PREFIX = f"{_QUEUE_PREFIX}/jobs/"
