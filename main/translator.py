@@ -51,7 +51,7 @@ _WRITING_RULES = """## Writing the English
 ## Sound effects (lines marked sfx, or plain sounds)
 - Lines marked "sfx" are sound effects, NEVER conversational words like "HEY", "CRAP" or "SO".
 - One to three punchy English words. Common ones (OCR often blurs small kana, e.g. ちゃっ for ちゅっ, きゃん for きゅん):
-  ドキドキ "BA-DUMP", ドクン "THUMP", ゴクッ "GULP", ビクッ / ビクン "TWITCH", カクッ / ガクン "JOLT", ガタッ "CLATTER", バタン "SLAM", ガバッ "GRAB", ギュッ "SQUEEZE", きゅん / きゃん "SQUEEZE" or "THROB", もみ "GROPE", ペロ / れろ "LICK", ちゅっ / ちゃっ "SMOOCH", じゅる / ずず "SLURP", ぐちゅ / ぬぷ / ちゅぷ "SQUELCH", パンパン "SLAP SLAP", ズキン "THROB", ゾクッ "SHIVER", ニヤ "GRIN", ハァハァ / ゼェ "PANT", シーン "SILENCE".
+  ドキドキ "BA-DUMP", ドクン "THUMP", ゴクッ "GULP", ビクッ / ビクン "TWITCH", カクッ / ガクン "JOLT", ガタッ "CLATTER", バタン "SLAM", ガバッ "GRAB", ギュッ "SQUEEZE", きゅん / きゃん "SQUEEZE" or "THROB", もみ "GROPE", ペロ / れろ "LICK", ちゅっ / ちゃっ "SMOOCH", じゅる / ずず "SLURP", ぐちゅ / ぬぷ / ちゅぷ "SQUELCH", パンパン "SLAP SLAP", ズキン "THROB", ゾクッ "SHIVER", ミィ / ミイ / ぐぃ "STRETCH", ニヤ "GRIN", ハァハァ / ゼェ "PANT", シーン "SILENCE".
 - Moans and reactions are real lines, never "...": ん "MMH", あっ "AH", ひっ "EEK", くっ "NGH", んほぉ "OHHH", 〜…♡ / …♡ "MMH...", イク / イっちゃう "I'M COMING"."""
 
 _OUTPUT_RULES = """## Output format
@@ -642,6 +642,7 @@ _ROMAJI_SFX_SET = {
     "bikun", "kyun", "kyan", "mogu", "momi", "chupa", "jupo", "jupu", "paku",
     "cha", "chya", "chu", "chyu", "chupu", "nuchu", "kuchu", "guchu",
     "juru", "pero", "rero", "zoku", "niya", "bishi", "pishi",
+    "mii", "gui", "gyui", "suri", "kasa", "gasa", "shuru", "sura", "shura", "fuu",
 }
 
 
