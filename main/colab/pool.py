@@ -306,7 +306,13 @@ else:
                     except Exception:
                         state = {{}}
                 last_used = float(state.get("last_used_at", 0))
-                idle_for = now - last_used if last_used > 0 else float({idle_stop_seconds})
+                if last_used <= 0:
+                    try:
+                        with open({MANAGED_PATH!r}, "r", encoding="utf-8") as fh:
+                            last_used = float(json.load(fh).get("created_at", now))
+                    except Exception:
+                        last_used = now
+                idle_for = max(0.0, now - last_used)
                 remaining = float({idle_stop_seconds}) - idle_for
                 if remaining > 0:
                     emit({{"status": "cooling_down", "retry_after": max(5.0, remaining)}})
