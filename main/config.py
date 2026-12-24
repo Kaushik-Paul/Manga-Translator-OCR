@@ -41,7 +41,7 @@ class Settings:
 
     # OCR and detection always run on Modal (CPU services).
     source_lang: str = "ja"  # "ja" for Japanese
-    # Pages processed in parallel per batch.
+    # Pages processed at once.
     # Conservative default for Modal starter/free plan workloads.
     modal_max_parallel_pages: int = field(
         default_factory=lambda: _int_env("MODAL_MAX_PARALLEL_PAGES", 2)

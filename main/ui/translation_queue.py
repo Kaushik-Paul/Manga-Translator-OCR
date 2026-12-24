@@ -128,7 +128,7 @@ class TranslationQueue:
             if job is None or job.status != RUNNING:
                 return
             self._stop_requested.add(job_id)
-            job.log_lines.append("⏹ Stopping after the current batch…")
+            job.log_lines.append("⏹ Stopping after the pages in progress…")
             self._changed()
 
     def clear_finished(self) -> None:
