@@ -195,7 +195,7 @@ def run_translation_pipeline(
         # ── Step 4: Generate download URL ──────────────
         yield "🔗 Generating download link..."
         try:
-            result.download_url = generate_download_url(folder_name)
+            result.download_url = generate_download_url(folder_name, translated_paths)
             yield "✅ Download link generated!"
         except Exception as e:
             err = f"Failed to generate download URL: {e}"

@@ -16,9 +16,12 @@ import re
 import shutil
 import uuid
 import zipfile
+from collections.abc import Callable, Iterable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import TypeVar
 from urllib.parse import quote
 
 from google.cloud import storage
@@ -39,6 +42,12 @@ _DOWNLOAD_SUFFIX = " - translated"
 _DOWNLOAD_EXTENSION = ".zip"
 # Custom object metadata key set on the CBZ when the app hands out its link.
 _DOWNLOADED_AT_KEY = "downloaded-at"
+# Files copied to or from the bucket at once. Kept under the client's pool of
+# 10 connections, which the threads share.
+_TRANSFER_WORKERS = 8
+
+_T = TypeVar("_T")
+_R = TypeVar("_R")
 
 
 @dataclass
@@ -97,6 +106,20 @@ def get_bucket() -> storage.Bucket:
     client = get_gcs_client()
     bucket_name = _get_bucket_name()
     return client.bucket(bucket_name)
+
+
+def _transfer_all(transfer: Callable[[_T], _R], items: Iterable[_T]) -> list[_R]:
+    """Run `transfer` on every item in parallel; results keep the items' order.
+
+    The first error is raised, and transfers that have not started are dropped.
+    """
+    with ThreadPoolExecutor(max_workers=_TRANSFER_WORKERS) as pool:
+        futures = [pool.submit(transfer, item) for item in items]
+        try:
+            return [future.result() for future in futures]
+        except BaseException:
+            pool.shutdown(wait=False, cancel_futures=True)
+            raise
 
 
 def folder_exists(folder_name: str) -> bool:
@@ -172,41 +195,33 @@ def download_images(
     download_dir = local_dir / "raw" / folder_name
     download_dir.mkdir(parents=True, exist_ok=True)
 
-    downloaded: list[Path] = []
-    for filename in filenames:
+    def _download(filename: str) -> Path | None:
         blob_path = f"{_RAW_PREFIX}/{folder_name}/{filename}"
-        blob = bucket.blob(blob_path)
         local_path = download_dir / filename
         try:
-            blob.download_to_filename(str(local_path))
-            downloaded.append(local_path)
-            logger.info("Downloaded: %s", blob_path)
+            bucket.blob(blob_path).download_to_filename(str(local_path))
         except Exception as e:
             logger.error("Failed to download %s: %s", blob_path, e)
+            return None
+        logger.info("Downloaded: %s", blob_path)
+        return local_path
 
-    return downloaded
-
-
-def upload_translated_image(
-    folder_name: str,
-    filename: str,
-    local_path: Path,
-) -> None:
-    """Upload a translated image to translated-manga/<folder_name>/."""
-    bucket = get_bucket()
-    blob_path = f"{_TRANSLATED_PREFIX}/{folder_name}/{filename}"
-    blob = bucket.blob(blob_path)
-    blob.upload_from_filename(str(local_path))
-    logger.info("Uploaded: %s", blob_path)
+    return [path for path in _transfer_all(_download, filenames) if path is not None]
 
 
 def upload_translated_images(
     folder_name: str,
     translated_paths: list[Path],
 ) -> None:
-    """Upload all translated images to the bucket."""
-    for local_path in translated_paths:
-        upload_translated_image(folder_name, local_path.name, local_path)
+    """Upload translated images to translated-manga/<folder_name>/."""
+    bucket = get_bucket()
+
+    def _upload(local_path: Path) -> None:
+        blob_path = f"{_TRANSLATED_PREFIX}/{folder_name}/{local_path.name}"
+        bucket.blob(blob_path).upload_from_filename(str(local_path))
+        logger.info("Uploaded: %s", blob_path)
+
+    _transfer_all(_upload, translated_paths)
 
 
 def zip_folder_name(filename: str) -> str:
@@ -274,7 +289,6 @@ def upload_raw_manga_zip(
     copied_zip_path = upload_root / "upload.zip"
 
     bucket = get_bucket()
-    uploaded_count = 0
 
     try:
         extracted_dir.mkdir(parents=True, exist_ok=True)
@@ -308,15 +322,14 @@ def upload_raw_manga_zip(
                 folder_name, raw_deleted, translated_deleted,
             )
 
-        for local_file in files_to_upload:
+        def _upload(local_file: Path) -> None:
             relative_path = local_file.relative_to(extracted_dir).as_posix()
             blob_path = f"{_RAW_PREFIX}/{folder_name}/{relative_path}"
-            blob = bucket.blob(blob_path)
-            blob.upload_from_filename(str(local_file))
-            uploaded_count += 1
+            bucket.blob(blob_path).upload_from_filename(str(local_file))
             logger.info("Uploaded raw file: %s", blob_path)
 
-        return folder_name, uploaded_count
+        _transfer_all(_upload, files_to_upload)
+        return folder_name, len(files_to_upload)
     finally:
         if upload_root.exists():
             shutil.rmtree(upload_root, ignore_errors=True)
@@ -399,12 +412,18 @@ def _signed_archive_url(blob: storage.Blob, folder_name: str, ttl_hours: int) ->
     )
 
 
-def generate_download_url(folder_name: str, ttl_hours: int = 24) -> str:
+def generate_download_url(
+    folder_name: str,
+    local_pages: Iterable[Path] = (),
+    ttl_hours: int = 24,
+) -> str:
     """
     Generate a presigned download URL for translated manga.
 
     Zips all files in translated-manga/<folder_name>/, uploads the zip,
-    and returns a signed URL valid for `ttl_hours`.
+    and returns a signed URL valid for `ttl_hours`. `local_pages` are pages
+    this run just uploaded: they are read from disk, and only the folder's
+    other pages (from earlier runs) are downloaded.
     """
     client = get_gcs_client()
     bucket_name = _get_bucket_name()
@@ -424,13 +443,19 @@ def generate_download_url(folder_name: str, ttl_hours: int = 24) -> str:
     if not image_blobs:
         raise ValueError(f"No translated images found for '{folder_name}'")
 
+    local_by_name = {path.name: path for path in local_pages}
+
+    def _read(blob: storage.Blob) -> bytes:
+        local_path = local_by_name.get(blob.name[len(prefix) :])
+        return local_path.read_bytes() if local_path else blob.download_as_bytes()
+
+    pages = _transfer_all(_read, image_blobs)
+
     # Create zip in memory
     zip_buffer = io.BytesIO()
     with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as zf:
-        for blob in image_blobs:
-            filename = blob.name[len(prefix) :]
-            data = blob.download_as_bytes()
-            zf.writestr(filename, data)
+        for blob, data in zip(image_blobs, pages):
+            zf.writestr(blob.name[len(prefix) :], data)
 
     zip_buffer.seek(0)
 
