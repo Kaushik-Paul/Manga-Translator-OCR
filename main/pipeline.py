@@ -278,7 +278,7 @@ def prepare_page(
         if in_balloon:
             floor = _MIN_BALLOON_OCR_CONFIDENCE
         elif views_agree:
-            floor = _MIN_LETTERING_OCR_CONFIDENCE
+            floor = _MIN_AGREED_LETTERING_OCR_CONFIDENCE
         else:
             floor = _lettering_floor(text)
         if _is_unsure_lettering_reading(text, confidence, floor):
@@ -5464,7 +5464,8 @@ _MAX_SFX_PARTNER_INK_DIFF = 25.0
 # A merged lettering reading under this must read the same with the art
 # whited out (_merge_reading_holds).
 _MIN_SURE_MERGE_CONFIDENCE = 0.8
-_MIN_LETTERING_OCR_CONFIDENCE = 0.6
+_MIN_AGREED_LETTERING_OCR_CONFIDENCE = 0.6
+_MIN_LETTERING_OCR_CONFIDENCE = 0.67
 # Single-view (or disagreeing) readings of SFX-length lettering on the art
 # need this much: wrong SFX reads reached 0.71, correct ones without agreeing
 # views 0.72+ (see _lettering_floor).
