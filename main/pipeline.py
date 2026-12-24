@@ -270,6 +270,7 @@ def prepare_page(
 
     empty_ocr_units = 0
     unsure_ocr_units = 0
+    unsure_sibling_regions: dict[int, list[TextRegion]] = {}
     for region_idx, sub_idx, ocr_region, text, confidence, tilt, _, views_agree in ocr_results:
         if not text:
             empty_ocr_units += 1
@@ -289,6 +290,7 @@ def prepare_page(
             # Stylised SFX and logos come out as plausible but wrong kana.
             # Leaving the original lettering is better than a wrong word.
             unsure_ocr_units += 1
+            unsure_sibling_regions.setdefault(region_idx, []).append(ocr_region)
             logger.debug(
                 "  Region %d.%d left alone, unsure OCR (conf=%.2f): '%s'",
                 region_idx + 1,
@@ -395,7 +397,10 @@ def prepare_page(
     )
     unsure_ocr_units += left_fragments
     units, left_partial = _drop_partial_colored_lettering(
-        units, image, [task[2] for task in all_ocr_tasks]
+        units,
+        image,
+        [(task[0], task[2]) for task in all_ocr_tasks],
+        unsure_sibling_regions,
     )
     unsure_ocr_units += left_partial
 
@@ -1630,7 +1635,8 @@ _MIN_COLORED_LETTERING_INK_PIXELS = 40
 def _colored_lettering_ink_coverage(
     image: np.ndarray,
     unit: RenderTextUnit,
-    all_ocr_regions: list[TextRegion],
+    all_ocr_regions: list[tuple[int, TextRegion]],
+    unsure_sibling_ids: set[int] | None = None,
 ) -> tuple[float, float] | None:
     """Share of a coloured lettering unit's connected ink covered by its mask.
 
@@ -1666,10 +1672,17 @@ def _colored_lettering_ink_coverage(
 
     # Pixels claimed by *other* detected OCR sub-regions (even those dropped as
     # unsure OCR) belong to neighbouring lettering, not missed ink of this unit.
-    # Skip sub-regions whose mask mostly overlaps `own` (this unit itself or a
-    # piece merged into it).
+    # Skip sub-regions whose mask mostly overlaps `own`, as well as dropped
+    # unsure siblings split from the same parent region (those belong to the
+    # same piece of lettering and must count as uncovered ink).
     foreign = np.zeros((y2 - y1, x2 - x1), dtype=bool)
-    for other in all_ocr_regions:
+    for other_parent_idx, other in all_ocr_regions:
+        if (
+            unsure_sibling_ids
+            and other_parent_idx == unit.parent_region_index
+            and id(other) in unsure_sibling_ids
+        ):
+            continue
         if other.mask is None or other.mask.shape[:2] != (other.h, other.w):
             continue
         ox1, oy1 = max(x1, other.x), max(y1, other.y)
@@ -1731,24 +1744,58 @@ def _colored_lettering_ink_coverage(
 def _drop_partial_colored_lettering(
     units: list[RenderTextUnit],
     image: np.ndarray,
-    all_ocr_regions: list[TextRegion],
+    all_ocr_regions: list[tuple[int, TextRegion]],
+    unsure_sibling_regions: dict[int, list[TextRegion]] | None = None,
 ) -> tuple[list[RenderTextUnit], int]:
-    """Leave coloured lettering alone when its mask covers only a fragment of it.
+    """Leave partial lettering alone when its mask covers only a fragment of it.
 
-    The detector sometimes masks only one or two strokes of a coloured SFX
-    (dosei/30 left edge: 121 px on the top of pink ゔっ), so OCR reads a
-    partial crop (くっ) and erasing + ``_lettering_ink_strokes`` leaves the
-    rest of the SFX half-erased beside the English.  Runs after
-    ``_merge_lettering_fragments`` so mergeable fragments and distant SFX
-    partners are handled first.
+    Handles two cases that otherwise half-erase lettering and draw English
+    over unerased Japanese:
+    1. A short non-balloon sub-region split from a parent whose adjacent
+       sibling was dropped as unsure OCR (karamitsuku/164 bottom-left:
+       飯買って来て!! split into unsure ！？ and partial そりゃ).
+    2. Coloured lettering whose mask covers under half of its connected ink
+       and whose stroke reach still leaves over 15% behind (dosei/30 left
+       edge: 121 px on the top of pink ゔっ).
+
+    Runs after ``_merge_lettering_fragments`` so mergeable fragments and
+    distant SFX partners are handled first.
     """
     kept: list[RenderTextUnit] = []
     dropped = 0
     for unit in units:
-        if unit.bubble is not None or not _reading_core(unit.source_text):
+        core = _reading_core(unit.source_text)
+        if unit.bubble is not None or not core:
             kept.append(unit)
             continue
-        coverage = _colored_lettering_ink_coverage(image, unit, all_ocr_regions)
+        siblings = (
+            unsure_sibling_regions.get(unit.parent_region_index, ())
+            if unsure_sibling_regions
+            else ()
+        )
+        if siblings and len(core) <= _MAX_SFX_READING_CHARS:
+            max_gap = max(
+                24,
+                int(
+                    2.0
+                    * max(
+                        min(unit.region.w, unit.region.h),
+                        *(min(s.w, s.h) for s in siblings),
+                    )
+                ),
+            )
+            if any(_box_gap(unit.region, sib) <= max_gap for sib in siblings):
+                logger.debug(
+                    "  Left lettering '%s' alone: split from a region with an "
+                    "adjacent unsure sibling.",
+                    unit.source_text[:40],
+                )
+                dropped += 1
+                continue
+        sibling_ids = {id(s) for s in siblings} if siblings else None
+        coverage = _colored_lettering_ink_coverage(
+            image, unit, all_ocr_regions, sibling_ids
+        )
         if coverage is not None:
             mask_cov, reach_cov = coverage
             if (
@@ -5474,6 +5521,10 @@ _MAX_SFX_PARTNER_INK_DIFF = 25.0
 _MIN_SURE_MERGE_CONFIDENCE = 0.8
 _MIN_AGREED_LETTERING_OCR_CONFIDENCE = 0.6
 _MIN_LETTERING_OCR_CONFIDENCE = 0.67
+# Long non-balloon readings (> 16 chars) allow hard kanji to pull the mean
+# down slightly, but anything below 0.60 is still a hallucination on stylised
+# brush calligraphy (karamitsuku/164: 18-char misread at 0.52).
+_MIN_LONG_LETTERING_OCR_CONFIDENCE = 0.60
 # Single-view (or disagreeing) readings of SFX-length lettering on the art
 # need this much: wrong SFX reads reached 0.71, correct ones without agreeing
 # views 0.72+ (see _lettering_floor).
@@ -5771,10 +5822,12 @@ def _distant_sfx_partner(
 def _is_unsure_lettering_reading(
     text: str, confidence: float | None, floor: float = _MIN_LETTERING_OCR_CONFIDENCE
 ) -> bool:
-    """True when a short OCR reading's confidence is under ``floor`` (likely a guess)."""
+    """True when an OCR reading's confidence is too low (likely a guess)."""
     if confidence is None or confidence >= floor:
         return False
-    return len(_OCR_PUNCT_RE.sub("", text)) <= _MAX_UNSURE_LETTERING_CHARS
+    if len(_OCR_PUNCT_RE.sub("", text)) <= _MAX_UNSURE_LETTERING_CHARS:
+        return True
+    return confidence < min(floor, _MIN_LONG_LETTERING_OCR_CONFIDENCE)
 
 
 def _lettering_floor(text: str) -> float:
