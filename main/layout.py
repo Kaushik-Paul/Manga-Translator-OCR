@@ -43,6 +43,10 @@ class BubbleMask:
     # True when a detected balloon box confirms this is a real speech balloon
     # rather than a flood-filled white panel background or wall holding SFX.
     confirmed: bool = True
+    # Original flood-fill index when this balloon was split from a multi-lobe
+    # or touching-balloon fill in `_apply_bubble_boxes`, so downstream merges
+    # never glue the split lobes back into one.
+    split_from: int | None = None
 
     @property
     def w(self) -> int:
@@ -84,6 +88,7 @@ class _Fill:
     y: int
     mask: NDArray  # bool, local
     valid: bool
+    split_from: int | None = None
 
     @property
     def area(self) -> int:
@@ -568,15 +573,28 @@ def group_text_by_bubbles(
             for cid in loose:
                 ccx = (cx1[cid] + cx2[cid]) / 2.0
                 ccy = (cy1[cid] + cy2[cid]) / 2.0
-                best, best_d = roots[0], float("inf")
+                best: int | None = None
+                best_d = float("inf")
                 for root in roots:
+                    rf = all_fills[root]
+                    rx1, ry1 = rf.x, rf.y
+                    rx2, ry2 = rf.x + rf.mask.shape[1], rf.y + rf.mask.shape[0]
+                    dx = max(rx1 - ccx, 0.0, ccx - rx2)
+                    dy = max(ry1 - ccy, 0.0, ccy - ry2)
+                    d_box = dx * dx + dy * dy
+                    max_reach = max(16.0, 0.12 * min(rf.mask.shape[1], rf.mask.shape[0]))
+                    if d_box > max_reach * max_reach:
+                        continue
+                    # When a loose glyph lies inside or on the edge of a lobe,
+                    # break ties by distance to that lobe's glyph bbox.
                     mx1, my1, mx2, my2 = _bbox_of(stats, in_bubble[root])
-                    dx = max(mx1 - ccx, 0, ccx - mx2)
-                    dy = max(my1 - ccy, 0, ccy - my2)
-                    d = dx * dx + dy * dy
+                    gdx = max(mx1 - ccx, 0.0, ccx - mx2)
+                    gdy = max(my1 - ccy, 0.0, ccy - my2)
+                    d = d_box + gdx * gdx + gdy * gdy
                     if d < best_d:
                         best, best_d = root, d
-                unit_of_comp[cid] = ("bubble", best)
+                if best is not None:
+                    unit_of_comp[cid] = ("bubble", best)
         elif candidate_is_model[bi]:
             # Free text the model boxed as one block (narration on art,
             # captions, titles): keep it as a single unit.
@@ -611,6 +629,13 @@ def group_text_by_bubbles(
                 bubble = None
             else:
                 bubble = _include_text_footprint(bubble, gmask, gx1, gy1)
+                split_ids = {
+                    all_fills[f].split_from
+                    for f in members
+                    if all_fills[f].split_from is not None
+                }
+                if len(split_ids) == 1:
+                    bubble.split_from = next(iter(split_ids))
                 if root in cut_roots:
                     bubble.parts = [
                         _fill_in_frame(all_fills[f], bubble)
@@ -955,7 +980,9 @@ def _apply_bubble_boxes(
         key = (orig_fill_idx, box_idx)
         if key not in split_fill_of:
             split_fill_of[key] = len(all_fills)
-            all_fills.append(_split_box_fill(all_fills[orig_fill_idx], boxes[box_idx]))
+            split_fill = _split_box_fill(all_fills[orig_fill_idx], boxes[box_idx])
+            split_fill.split_from = orig_fill_idx
+            all_fills.append(split_fill)
         return split_fill_of[key]
 
     comps = [int(c) for c in np.nonzero(comp_block >= 0)[0]]
@@ -984,6 +1011,50 @@ def _apply_bubble_boxes(
             for b in qualifying[idx_a + 1 :]
         ):
             split_fills.add(f)
+            # Glyphs in the overlap of two split lobes (e.g. top of a column
+            # in the lower lobe of a connected double-lobe balloon like
+            # chotto/32's ピル飲むの) follow the rest of their vertical column.
+            q_set = set(qualifying)
+            f_comps = [c for c in comps if int(comp_fill[c]) == f]
+            q_hits: dict[int, list[int]] = {}
+            for c in f_comps:
+                cx = stats[c, cv2.CC_STAT_LEFT] + stats[c, cv2.CC_STAT_WIDTH] / 2.0
+                cy = stats[c, cv2.CC_STAT_TOP] + stats[c, cv2.CC_STAT_HEIGHT] / 2.0
+                e_hits = []
+                for bi in qualifying:
+                    b = boxes[bi]
+                    dx = (cx - (b.x1 + b.x2) / 2.0) / max(1.0, b.w / 2.0)
+                    dy = (cy - (b.y1 + b.y2) / 2.0) / max(1.0, b.h / 2.0)
+                    if dx * dx + dy * dy <= 1.0:
+                        e_hits.append(bi)
+                q_hits[c] = e_hits
+            unambig = [c for c in f_comps if len(q_hits[c]) == 1]
+            for c in f_comps:
+                if len(q_hits[c]) < 2 or box_of[c] not in q_set:
+                    continue
+                x1c = int(stats[c, cv2.CC_STAT_LEFT])
+                y1c = int(stats[c, cv2.CC_STAT_TOP])
+                wc = int(stats[c, cv2.CC_STAT_WIDTH])
+                hc = int(stats[c, cv2.CC_STAT_HEIGHT])
+                x2c, y2c = x1c + wc, y1c + hc
+                votes: dict[int, int] = {}
+                for u in unambig:
+                    bi = q_hits[u][0]
+                    if bi not in q_hits[c]:
+                        continue
+                    x1u = int(stats[u, cv2.CC_STAT_LEFT])
+                    y1u = int(stats[u, cv2.CC_STAT_TOP])
+                    wu = int(stats[u, cv2.CC_STAT_WIDTH])
+                    hu = int(stats[u, cv2.CC_STAT_HEIGHT])
+                    x2u, y2u = x1u + wu, y1u + hu
+                    x_ov = min(x2c, x2u) - max(x1c, x1u)
+                    if x_ov < 0.4 * min(wc, wu):
+                        continue
+                    v_gap = max(y1u - y2c, y1c - y2u, 0)
+                    if v_gap <= 3.0 * max(wc, wu, hc, hu):
+                        votes[bi] = votes.get(bi, 0) + int(stats[u, cv2.CC_STAT_AREA])
+                if votes:
+                    box_of[c] = max(votes, key=votes.__getitem__)
 
     # A fill whose glyphs all sit in one detected balloon but which spreads
     # far outside it leaked through the outline: keep only its part inside.
@@ -1146,6 +1217,13 @@ def _merge_split_columns(groups: list[TextGroup]) -> list[TextGroup]:
         for a in groups:
             for b in groups:
                 if a is b:
+                    continue
+                if (
+                    a.bubble is not None
+                    and b.bubble is not None
+                    and a.bubble.split_from is not None
+                    and a.bubble.split_from == b.bubble.split_from
+                ):
                     continue
                 relation = _continues_line(a, b)
                 if relation is None:
