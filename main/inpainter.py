@@ -16,6 +16,8 @@ import cv2
 import numpy as np
 from numpy.typing import NDArray
 
+from .config import settings
+
 logger = logging.getLogger(__name__)
 
 _MODAL_INPAINT_APP = "manga-inpaint-service"
@@ -120,6 +122,10 @@ def _context_boxes(
     return [tuple(b) for b in boxes]
 
 
-def get_inpainter() -> ModalInpainter:
-    """Return the shared LaMa inpainter."""
+def get_inpainter():
+    """Return the configured LaMa inpainter (Modal by default, or local GPU/CPU)."""
+    if settings.model_backend == "local":
+        from .colab.local_models import LocalInpainter
+
+        return LocalInpainter()
     return ModalInpainter()

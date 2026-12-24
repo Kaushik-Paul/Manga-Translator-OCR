@@ -39,8 +39,19 @@ class Settings:
         default_factory=lambda: _int_env("TRANSLATION_MAX_CONCURRENT_CALLS", 3)
     )
 
-    # OCR and detection always run on Modal (CPU services).
+    # OCR and detection run on Modal by default; MODEL_BACKEND=local runs them
+    # in-process (e.g. on a Colab GPU VM).
     source_lang: str = "ja"  # "ja" for Japanese
+    model_backend: str = field(
+        default_factory=lambda: os.getenv("MODEL_BACKEND", "modal").strip().lower() or "modal"
+    )
+    # "modal" (default) runs jobs in the Space via Modal; "colab" queues them in GCS.
+    translation_backend: str = field(
+        default_factory=lambda: os.getenv("TRANSLATION_BACKEND", "modal").strip().lower() or "modal"
+    )
+    colab_gpu: str = field(
+        default_factory=lambda: os.getenv("COLAB_GPU", "T4").strip().upper() or "T4"
+    )
     # Pages processed at once.
     # Conservative default for Modal starter/free plan workloads.
     modal_max_parallel_pages: int = field(
