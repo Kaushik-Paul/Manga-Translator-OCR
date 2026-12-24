@@ -40,6 +40,9 @@ class BubbleMask:
     # this mask's frame). Each piece can sit on its own surface (a shirt, the
     # skin under it), so each is erased with its own paper colour.
     parts: list[NDArray] = field(default_factory=list)
+    # True when a detected balloon box confirms this is a real speech balloon
+    # rather than a flood-filled white panel background or wall holding SFX.
+    confirmed: bool = True
 
     @property
     def w(self) -> int:
@@ -629,6 +632,7 @@ def group_text_by_bubbles(
     groups = _merge_split_columns(groups)
     groups = _merge_narrow_overlapping_balloons(groups, page_h)
     _recover_unmasked_balloon_ink(groups, image, binary)
+    _mark_confirmed_balloons(groups, bubbles or [], (page_h, page_w))
 
     residual_ids = np.nonzero(valid_comp & ~claimed)[0]
     residual = (
@@ -1220,6 +1224,42 @@ def _merge_narrow_overlapping_balloons(
             if merged:
                 break
     return groups
+
+
+def _mark_confirmed_balloons(
+    groups: list[TextGroup],
+    bubbles: list[DetectedBlock],
+    page_shape: tuple[int, int],
+) -> None:
+    """Tag each balloon with whether a detected balloon box covers its glyphs.
+
+    A flood fill over a plain white panel wall (kaki/56's handwritten ちゅぷっ
+    SFX) produces a valid-looking ``BubbleMask`` without any speech balloon
+    around it.  Marking those as unconfirmed lets the OCR gate apply the
+    stricter lettering/SFX confidence floor and style inference to them while
+    real balloons keep the relaxed balloon floor.
+    """
+    page_h, page_w = page_shape
+    valid_boxes = [
+        b
+        for b in bubbles
+        if b.w * b.h <= _MAX_BUBBLE_BOX_PAGE_SHARE * page_h * page_w
+    ]
+    for g in groups:
+        if g.bubble is None:
+            continue
+        if not valid_boxes:
+            g.bubble.confirmed = False
+            continue
+        ys, xs = np.nonzero(g.text_mask)
+        if ys.size == 0:
+            g.bubble.confirmed = False
+            continue
+        px, py = xs + g.x1, ys + g.y1
+        covered = np.zeros(ys.size, dtype=bool)
+        for b in valid_boxes:
+            covered |= (px >= b.x1) & (px < b.x2) & (py >= b.y1) & (py < b.y2)
+        g.bubble.confirmed = float(np.mean(covered)) >= 0.5
 
 
 def _recover_unmasked_balloon_ink(
