@@ -5481,8 +5481,9 @@ def _hyphenate_word(word: str) -> list[str]:
 # broken at spaces.
 
 _BUBBLE_MIN_FONT_RATIO = 0.0085  # readable floor, as a fraction of page height
-_BUBBLE_RESCUE_FONT_RATIO = 0.0072  # last-resort floor before giving up
+_BUBBLE_RESCUE_FONT_RATIO = 0.0065  # last-resort floor before giving up
 _BUBBLE_ABS_MIN_FONT = 12
+_BUBBLE_ABS_RESCUE_MIN_FONT = 8
 # How far (as a share of the balloon's width/height) the interior's centre may
 # drift from the source glyphs before the text is centred on the glyphs.
 _ANCHOR_DRIFT = 0.15
@@ -5520,6 +5521,7 @@ def _pack_words_into_bands(
     word_widths: list[float],
     space_w: float,
     band_widths: list[float],
+    join_after_hyphen: bool = False,
 ) -> list[str] | None:
     """Greedily fill lines whose maximum widths are ``band_widths``."""
     lines: list[str] = []
@@ -5533,14 +5535,24 @@ def _pack_words_into_bands(
         current = [words[i]]
         used = word_widths[i]
         i += 1
-        while i < len(words) and used + space_w + word_widths[i] <= cap:
-            used += space_w + word_widths[i]
-            current.append(words[i])
+        while i < len(words):
+            no_space = join_after_hyphen and current[-1].endswith("-")
+            sep_w = 0.0 if no_space else space_w
+            if used + sep_w + word_widths[i] > cap:
+                break
+            used += sep_w + word_widths[i]
+            if no_space:
+                current[-1] = current[-1] + words[i]
+            else:
+                current.append(words[i])
             i += 1
         lines.append(" ".join(current))
     if i < len(words):
         return None
     return lines
+
+
+_HYPHEN_TOKEN_RE = re.compile(r"[^\s-]+-|[^\s-]+")
 
 
 def _layout_in_shape(
@@ -5550,12 +5562,17 @@ def _layout_in_shape(
     left: NDArray,
     right: NDArray,
     cy: int,
+    *,
+    split_hyphens: bool = False,
 ) -> tuple[list[str], list[int], list[int], int] | None:
     """Fit ``text`` around row ``cy`` of a shape described by row spans.
 
     Returns (lines, line_center_xs, line_top_ys, line_height) or None.
+    When ``split_hyphens`` is True, lines may also wrap after an existing
+    hyphen in the text (e.g. "I-INOHARA" -> "I-" / "INOHARA"); no new hyphen
+    is ever inserted.
     """
-    words = text.split()
+    words = _HYPHEN_TOKEN_RE.findall(text) if split_hyphens else text.split()
     if not words:
         return None
     word_widths = [font.getlength(w) + 2 * stroke for w in words]
@@ -5591,22 +5608,30 @@ def _layout_in_shape(
                 tops.append(y0)
             if not ok:
                 continue
-            lines = _pack_words_into_bands(words, word_widths, space_w, caps)
+            lines = _pack_words_into_bands(
+                words,
+                word_widths,
+                space_w,
+                caps,
+                join_after_hyphen=split_hyphens,
+            )
             if lines is None or any(not ln for ln in lines):
                 continue
             return lines, centers, tops, line_h
     return None
 
 
+_LEADING_FLOURISH_RE = re.compile(r"^(?:\.{2,}|~)+\s*")
 _TRAILING_FLOURISH_RE = re.compile(r"(?:\.{2,}|[!?]{2,}|~)+$")
 
 
 def _without_flourish(text: str) -> str:
-    """``text`` without tildes and its trailing "..." or "!?" run.
+    """``text`` without tildes, leading ellipses, and trailing "..." or "!?" runs.
 
-    A "!?" run keeps one mark, "?" when it has one.
+    A trailing "!?" run keeps one mark, "?" when it has one.
     """
     plain = " ".join(text.replace("~", " ").split())
+    plain = _LEADING_FLOURISH_RE.sub("", plain).strip()
     match = _TRAILING_FLOURISH_RE.search(plain)
     if match is None:
         return plain
@@ -5650,7 +5675,9 @@ def _fit_text_in_bubble(
     dist = cv2.distanceTransform(inside_u8, cv2.DIST_L2, 5)[1:-1, 1:-1]
     bh, bw = inside.shape
     floor = bubble_min_font_size(page_h)
-    rescue_floor = max(10, int(round(page_h * _BUBBLE_RESCUE_FONT_RATIO)))
+    rescue_floor = max(
+        _BUBBLE_ABS_RESCUE_MIN_FONT, int(round(page_h * _BUBBLE_RESCUE_FONT_RATIO))
+    )
     max_size = int(max(floor, min(max_font_size, page_h * 0.06)))
 
     base_margin = float(np.clip(min(bw, bh) * 0.07, 3, 18))
@@ -5660,7 +5687,14 @@ def _fit_text_in_bubble(
         if 0 <= ax < bw and 0 <= ay < bh and inside[ay, ax]:
             anchor = (int(ax), int(ay))
 
-    def _attempt(text: str, margin: float, sizes: range, face: str | None = None):
+    def _attempt(
+        text: str,
+        margin: float,
+        sizes: range,
+        face: str | None = None,
+        *,
+        split_hyphens: bool = False,
+    ):
         face = face or font_file
         inner = dist >= margin
         if int(np.count_nonzero(inner)) < 32:
@@ -5682,12 +5716,14 @@ def _fit_text_in_bubble(
         for size in sizes:
             font = ImageFont.truetype(face, size)
             stroke = max(min_stroke, size // 12)
-            layout = _layout_in_shape(text, font, stroke, left, right, cy)
+            layout = _layout_in_shape(
+                text, font, stroke, left, right, cy, split_hyphens=split_hyphens
+            )
             if layout is not None:
                 return font, stroke, layout
         return None
 
-    def _search(text: str):
+    def _search_comfortable(text: str, *, split_hyphens: bool = False):
         narrow_face = _NARROW_DIALOGUE_FONT_PATH
         # The condensed face lacks glyphs the default face has ("~"), so it
         # gets its own cleaned text: "NOWADAYS~" was drawn as "NOWADAYS□".
@@ -5695,7 +5731,9 @@ def _fit_text_in_bubble(
             " ".join(_sanitize_for_font(text, narrow_face).split()) if narrow_face else text
         )
         for margin in (base_margin, base_margin * 0.5, 1.0):
-            found = _attempt(text, margin, range(max_size, floor - 1, -1))
+            found = _attempt(
+                text, margin, range(max_size, floor - 1, -1), split_hyphens=split_hyphens
+            )
             if found is not None:
                 size = int(getattr(found[0], "size", 0))
                 if (
@@ -5710,6 +5748,7 @@ def _fit_text_in_bubble(
                         margin,
                         range(max_size, int(size * _NARROW_FACE_GAIN) - 1, -1),
                         narrow_face,
+                        split_hyphens=split_hyphens,
                     )
                     if wider is not None:
                         return wider
@@ -5719,27 +5758,55 @@ def _fit_text_in_bubble(
             # readable size instead of shrinking the wide default face.
             for margin in (base_margin * 0.5, 1.0):
                 found = _attempt(
-                    narrow_text, margin, range(max_size, floor - 1, -1), narrow_face
+                    narrow_text,
+                    margin,
+                    range(max_size, floor - 1, -1),
+                    narrow_face,
+                    split_hyphens=split_hyphens,
                 )
                 if found is not None:
                     return found
+        return None
+
+    def _search_rescue(text: str, *, split_hyphens: bool = False):
+        narrow_face = _NARROW_DIALOGUE_FONT_PATH
+        narrow_text = (
+            " ".join(_sanitize_for_font(text, narrow_face).split()) if narrow_face else text
+        )
         return _attempt(
             narrow_text if narrow_face else text,
             1.0,
             range(floor - 1, rescue_floor - 1, -1),
             narrow_face or font_file,
+            split_hyphens=split_hyphens,
         )
 
-    found = _search(clean)
+    found = _search_comfortable(clean)
+    if found is None and "-" in clean:
+        found = _search_comfortable(clean, split_hyphens=True)
     if found is None:
-        # A thin balloon can be a few pixels short of a word plus its
-        # flourish ("EVENING~"); the plain words are better than no
-        # translation at all.
+        # Before shrinking below the readable floor (or giving up), try
+        # dropping leading/trailing flourishes ("...AGAIN?" -> "AGAIN?",
+        # "EVENING~" -> "EVENING") so narrow balloons stay as large as possible.
         plain = _without_flourish(clean)
         if plain and plain != clean:
-            found = _search(plain)
-            if found is not None:
-                clean = plain
+            plain_comf = _search_comfortable(plain)
+            if plain_comf is None and "-" in plain:
+                plain_comf = _search_comfortable(plain, split_hyphens=True)
+            if plain_comf is not None:
+                return plain, inside, plain_comf
+        found = _search_rescue(clean)
+        if found is None and "-" in clean:
+            found = _search_rescue(clean, split_hyphens=True)
+        if plain and plain != clean:
+            plain_rescue = _search_rescue(plain)
+            if plain_rescue is None and "-" in plain:
+                plain_rescue = _search_rescue(plain, split_hyphens=True)
+            if plain_rescue is not None:
+                clean_size = int(getattr(found[0], "size", 0)) if found is not None else 0
+                plain_size = int(getattr(plain_rescue[0], "size", 0))
+                if found is None or plain_size >= clean_size + 2:
+                    return plain, inside, plain_rescue
     if found is None:
         return None
     return clean, inside, found
