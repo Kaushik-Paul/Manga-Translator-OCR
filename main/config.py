@@ -27,6 +27,14 @@ def _int_env(name: str, default: int) -> int:
     return value if value > 0 else default
 
 
+def _bool_env(name: str, default: bool) -> bool:
+    """Read a boolean from env, falling back to default when unset."""
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
 @dataclass
 class Settings:
     """Application settings loaded from environment and CLI overrides."""
@@ -51,6 +59,9 @@ class Settings:
     )
     colab_gpu: str = field(
         default_factory=lambda: os.getenv("COLAB_GPU", "T4").strip().upper() or "T4"
+    )
+    colab_high_mem: bool = field(
+        default_factory=lambda: _bool_env("COLAB_HIGH_MEM", True)
     )
     colab_idle_stop_seconds: int = field(
         default_factory=lambda: _int_env("COLAB_IDLE_STOP_SECONDS", 300)
