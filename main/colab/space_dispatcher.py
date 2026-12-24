@@ -56,7 +56,10 @@ _WORKER_ENV_KEYS = (
     "GCP_BUCKET_NAME",
     "HF_TOKEN",
     "COLAB_PARALLEL_PAGES",
+    "COLAB_PHASE1_WORKERS",
+    "COLAB_PHASE2_WORKERS",
 )
+_DEFAULT_COLAB_LLM_CONCURRENCY = "12"
 _MANUAL_VM_BACKOFF_SECONDS = 60.0
 _ERROR_BACKOFF_SECONDS = 60.0
 _IDLE_POLL_SECONDS = 30.0
@@ -88,6 +91,7 @@ def _build_worker_payload_b64(bundle_blob: str) -> str:
         val = os.getenv(key, "").strip()
         if val:
             payload[key] = val
+    payload.setdefault("TRANSLATION_MAX_CONCURRENT_CALLS", _DEFAULT_COLAB_LLM_CONCURRENCY)
     payload["COLAB_BUNDLE_BLOB"] = bundle_blob
     payload["SPACE_ID"] = current_space_id()
     return base64.b64encode(json.dumps(payload).encode("utf-8")).decode("ascii")
@@ -183,7 +187,9 @@ class SpaceColabDispatcher:
         bundle_blob = _upload_code_bundle(bundle_id)
         vm = None
         try:
-            vm = discover_or_provision_vm(client, gpu=settings.colab_gpu)
+            vm = discover_or_provision_vm(
+                client, gpu=settings.colab_gpu, high_mem=settings.colab_high_mem
+            )
             payload_b64 = _build_worker_payload_b64(bundle_blob)
             worker_src = _WORKER_SCRIPT.read_text(encoding="utf-8")
             bootstrap = (
