@@ -241,4 +241,13 @@ class TranslationQueue:
             self._jobs.remove(job)
 
 
-translation_queue = TranslationQueue()
+def _create_queue():
+    if settings.translation_backend == "colab":
+        from ..colab.queue import GCSTranslationQueue
+
+        logger.info("Using GCS-backed translation queue (TRANSLATION_BACKEND=colab).")
+        return GCSTranslationQueue()
+    return TranslationQueue()
+
+
+translation_queue = _create_queue()
