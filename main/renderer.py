@@ -4061,7 +4061,8 @@ def _is_mask_anchored_art_dialogue_box(
     # lane: a box that hugs it, give or take a line height, is safe however
     # wide it is.
     strip_lane = source_w >= 2 * source_h and box_w <= source_w + 2 * source_h
-    if not strip_lane and box_w > max(120, min(280, int(source_w * 5.0))):
+    max_art_w = max(120, min(max(280, int(source_w * 1.45)), int(source_w * 5.0)))
+    if not strip_lane and box_w > max_art_w:
         return False
     if box_h > max(140, int(source_h * 2.80)):
         return False
@@ -4164,7 +4165,9 @@ def _non_bubble_dialogue_surface(
         word_count=word_count,
         anchor_mask=anchor_mask,
     )
-    if high_confidence_surface is not None:
+    if high_confidence_surface is not None and _surface_covers_anchor(
+        anchor_mask, *high_confidence_surface[:4]
+    ):
         return high_confidence_surface
 
     paper = ((gray > 200) & (hsv[:, :, 1] < 48)).astype(np.uint8) * 255
@@ -4300,8 +4303,37 @@ def _non_bubble_dialogue_surface(
     local_mask = component[y1:y2, x1:x2].copy()
     if cv2.countNonZero(local_mask) < max(120, int(bw * bh * 0.25)):
         return None
+    if not _surface_covers_anchor(anchor_mask, x1, y1, bw, bh):
+        return None
 
     return x1, y1, bw, bh, local_mask
+
+
+def _surface_covers_anchor(
+    anchor_mask: NDArray | None,
+    x1: int,
+    y1: int,
+    bw: int,
+    bh: int,
+    min_share: float = 0.45,
+) -> bool:
+    """True when a candidate surface box covers enough of the unit's glyphs.
+
+    Prevents a small bright patch of shirt or background art from hijacking
+    a much taller multi-line narration block and shrinking its render box.
+    """
+    if anchor_mask is None or anchor_mask.size == 0:
+        return True
+    total = int(np.count_nonzero(anchor_mask > 0))
+    if total < 24:
+        return True
+    ah, aw = anchor_mask.shape[:2]
+    cx1, cy1 = max(0, x1), max(0, y1)
+    cx2, cy2 = min(aw, x1 + bw), min(ah, y1 + bh)
+    if cx2 <= cx1 or cy2 <= cy1:
+        return False
+    inside = int(np.count_nonzero(anchor_mask[cy1:cy2, cx1:cx2] > 0))
+    return inside >= total * min_share
 
 
 def _mask_anchored_neutral_dialogue_surface(
@@ -4409,6 +4441,8 @@ def _mask_anchored_neutral_dialogue_surface(
         return None
     local_mask = component[y1:y2, x1:x2].copy()
     if cv2.countNonZero(local_mask) < max(180, int(bw * bh * 0.22)):
+        return None
+    if not _surface_covers_anchor(anchor_mask, x1, y1, bw, bh):
         return None
     return x1, y1, bw, bh, local_mask
 
@@ -5575,6 +5609,7 @@ def _fit_text_in_bubble(
     avoid_mask: NDArray | None = None,
     font_path: str | None = None,
     text_center: tuple[int, int] | None = None,
+    min_stroke: int = 1,
 ):
     """Font, stroke and line layout of ``text`` in a balloon, or None.
 
@@ -5629,7 +5664,7 @@ def _fit_text_in_bubble(
         left, right = _row_spans(inner, cx)
         for size in sizes:
             font = ImageFont.truetype(face, size)
-            stroke = max(1, size // 12)
+            stroke = max(min_stroke, size // 12)
             layout = _layout_in_shape(text, font, stroke, left, right, cy)
             if layout is not None:
                 return font, stroke, layout
@@ -5772,6 +5807,7 @@ def render_text_in_bubble(
     font_path: str | None = None,
     text_center: tuple[int, int] | None = None,
     page_height: int | None = None,
+    min_stroke: int = 1,
 ) -> tuple[NDArray, bool]:
     """Render ``text`` inside a segmented balloon interior.
 
@@ -5806,6 +5842,7 @@ def render_text_in_bubble(
         avoid_mask=avoid_mask,
         font_path=font_path,
         text_center=text_center,
+        min_stroke=min_stroke,
     )
     if fitted is None:
         return image, False
