@@ -20,6 +20,8 @@ import cv2
 import numpy as np
 from numpy.typing import NDArray
 
+from .config import settings
+
 logger = logging.getLogger(__name__)
 
 _MODAL_DETECTOR_APP = "manga-detector-service"
@@ -648,8 +650,12 @@ class ModalTextDetector:
         return True
 
 
-def get_text_detector() -> ModalTextDetector:
-    """Return the shared Modal-backed detector."""
+def get_text_detector():
+    """Return the configured text detector (Modal by default, or local GPU/CPU)."""
+    if settings.model_backend == "local":
+        from .colab.local_models import LocalTextDetector
+
+        return LocalTextDetector()
     return ModalTextDetector()
 
 
@@ -668,7 +674,7 @@ def extract_regions_from_mask(
 
     Does not call the Modal service (the extractor is pure OpenCV).
     """
-    regions = get_text_detector()._extract_regions_from_mask(
+    regions = ModalTextDetector()._extract_regions_from_mask(
         image, mask, min_area=min_area, padding=padding
     )
     return _sort_manga_order(regions, page_width=image.shape[1])
