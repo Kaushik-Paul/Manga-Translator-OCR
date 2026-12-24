@@ -51,7 +51,7 @@ _IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tiff"}
 
 # WebP / JPEG quality targets that produce sizes close to professional scanlations.
 _WEBP_QUALITY = 82
-_WEBP_METHOD = 6  # slower but best compression
+_WEBP_METHOD = 4  # default balanced compression (~1.7x faster than method=6, <2% size diff)
 _JPEG_QUALITY = 85
 
 
