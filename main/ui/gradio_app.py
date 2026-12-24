@@ -240,6 +240,8 @@ def _workspace_header(jobs: list[QueueJob] | None = None) -> str:
         modifier, label = "running", "Translating…"
         if waiting:
             label += f" · {waiting} waiting"
+    elif waiting:
+        modifier, label = "running", f"Queued · {waiting} waiting"
     elif jobs:
         modifier, label = "finished", "Queue finished"
     else:
