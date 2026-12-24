@@ -13,7 +13,6 @@ Decided against: sending the page image to the model (a vision model). It would 
 
 ## High
 
-- **Stylized brush dialogue on art missed or misread as unrelated phrases.** karamitsuku/39: stylized yellow-outlined brush dialogue (`男の欲情を知れっ!!`, `このっ…エロ尻めっ!!`, `中に出しますっ!!`) stays untranslated (`OCR-unsure`, conf 0.43–0.54), while `濃いの出ちゃう` is misread at conf 0.60 as `買いのようなもの` -> `"IT'S AS GOOD AS BOUGHT."` and `お姉さんっ!!` becomes `"HONEY..."` beside untouched `中に出しますっ!!`. Likely fix: raise the OCR confidence floor for non-balloon multi-character lettering above 0.60 (e.g. 0.68) so garbled brush reads are left alone instead of hallucinating dialogue, and test de-outlined OCR views for outlined brush lettering.
 - **Handwritten black-and-white SFX misread and rendered as English dialogue.** kaki/56: middle-left `ちゅぷっ` is misread as `ぢゃぷっ` -> `'"JUST A LITTLE"...'` and bottom-middle `ちゅぷっ` is misread as `だから．．．` -> `'SO...'`, replacing moist SFX with random English words on the art. Likely fix: check why both handwritten `ちゅぷっ` cleared the non-balloon confidence floor (whether they were classified as `dialogue` instead of `sfx`, using the 0.60 floor instead of 0.72) and tighten SFX detection / confidence gating for short handwritten kana outside balloons.
 
 ## Medium
