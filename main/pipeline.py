@@ -386,6 +386,10 @@ def prepare_page(
         units, regions, image, ocr_engine, inpaint_region_indices
     )
     unsure_ocr_units += left_fragments
+    units, left_partial = _drop_partial_colored_lettering(
+        units, image, [task[2] for task in all_ocr_tasks]
+    )
+    unsure_ocr_units += left_partial
 
     if empty_ocr_units:
         logger.warning(
@@ -1245,6 +1249,156 @@ def _lettering_ink_strokes(
     # Their anti-aliased edges and glow too: LaMa continues any ink left at
     # the mask edge.
     return x1, y1, cv2.dilate(strokes, _ellipse(9))
+
+
+# Coloured lettering outside balloons whose detector mask covers under half of
+# its connected same-coloured ink, and where even _lettering_ink_strokes would
+# still leave a substantial chunk behind, is left untouched instead of being
+# half-erased and translated from a partial crop.
+_MIN_COLORED_LETTERING_MASK_COVERAGE = 0.50
+_MIN_COLORED_LETTERING_REACH_COVERAGE = 0.85
+_MIN_COLORED_LETTERING_INK_PIXELS = 40
+
+
+def _colored_lettering_ink_coverage(
+    image: np.ndarray,
+    unit: RenderTextUnit,
+    all_ocr_regions: list[TextRegion],
+) -> tuple[float, float] | None:
+    """Share of a coloured lettering unit's connected ink covered by its mask.
+
+    Returns ``(mask_coverage, reach_coverage)`` where ``mask_coverage`` is the
+    share inside ``unit.region.mask`` and ``reach_coverage`` includes pixels
+    within ``_INK_STROKE_REACH`` (what ``_lettering_ink_strokes`` can erase).
+    Returns ``None`` for non-chromatic units or when no reliable ink cluster
+    is found.
+    """
+    region = unit.region
+    if region.mask is None or region.mask.shape[:2] != (region.h, region.w):
+        return None
+    ink = _lettering_ink_lab(image, unit)
+    if ink is None or float(np.hypot(ink[1] - 128.0, ink[2] - 128.0)) < _LETTERING_MIN_CHROMA:
+        return None
+
+    img_h, img_w = image.shape[:2]
+    pad = int(np.clip(round(0.8 * max(region.w, region.h)), 40, 120))
+    x1, y1 = max(0, region.x - pad), max(0, region.y - pad)
+    x2, y2 = min(img_w, region.x + region.w + pad), min(img_h, region.y + region.h + pad)
+    if x2 <= x1 or y2 <= y1:
+        return None
+
+    own = np.zeros((y2 - y1, x2 - x1), dtype=bool)
+    rx1, ry1 = max(region.x, 0), max(region.y, 0)
+    rx2, ry2 = min(region.x + region.w, img_w), min(region.y + region.h, img_h)
+    own[ry1 - y1 : ry2 - y1, rx1 - x1 : rx2 - x1] = (
+        region.mask[ry1 - region.y : ry2 - region.y, rx1 - region.x : rx2 - region.x] > 0
+    )
+    own_count = int(np.count_nonzero(own))
+    if own_count == 0:
+        return None
+
+    # Pixels claimed by *other* detected OCR sub-regions (even those dropped as
+    # unsure OCR) belong to neighbouring lettering, not missed ink of this unit.
+    # Skip sub-regions whose mask mostly overlaps `own` (this unit itself or a
+    # piece merged into it).
+    foreign = np.zeros((y2 - y1, x2 - x1), dtype=bool)
+    for other in all_ocr_regions:
+        if other.mask is None or other.mask.shape[:2] != (other.h, other.w):
+            continue
+        ox1, oy1 = max(x1, other.x), max(y1, other.y)
+        ox2, oy2 = min(x2, other.x + other.w), min(y2, other.y + other.h)
+        if ox2 <= ox1 or oy2 <= oy1:
+            continue
+        om = other.mask[oy1 - other.y : oy2 - other.y, ox1 - other.x : ox2 - other.x] > 0
+        other_count = int(np.count_nonzero(om))
+        if other_count == 0:
+            continue
+        overlap = int(np.count_nonzero(om & own[oy1 - y1 : oy2 - y1, ox1 - x1 : ox2 - x1]))
+        if overlap >= 0.5 * min(other_count, own_count):
+            continue
+        foreign[oy1 - y1 : oy2 - y1, ox1 - x1 : ox2 - x1] |= om
+    foreign &= ~own
+
+    lab = cv2.cvtColor(image[y1:y2, x1:x2], cv2.COLOR_BGR2Lab).astype(np.float32)
+    close = (np.linalg.norm(lab - ink, axis=2) < _INK_STROKE_MAX_DIFF).astype(np.uint8)
+    close = cv2.morphologyEx(close, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))
+
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(close, connectivity=8)
+    kept = np.zeros_like(close)
+    box_area = max(1, region.w * region.h)
+    sh, sw = close.shape
+    for c in range(1, n):
+        cx, cy, cw, ch, area = (int(v) for v in stats[c])
+        if area < 8:
+            continue
+        piece = labels == c
+        touches_border = cx == 0 or cy == 0 or cx + cw == sw or cy + ch == sh
+        if touches_border and area > 2 * box_area:
+            continue
+        if np.count_nonzero(piece & foreign) > np.count_nonzero(piece & own):
+            continue
+        kept[piece] = 1
+
+    if not np.any(kept):
+        return None
+
+    gap = int(np.clip(round(0.30 * min(region.w, region.h)), 10, 24))
+    bridged = cv2.dilate(kept, _ellipse(2 * gap + 1))
+    _, lb = cv2.connectedComponents(bridged, connectivity=8)
+    seed = cv2.dilate(own.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+    seed_ids = [int(i) for i in np.unique(lb[seed]) if i > 0]
+    if not seed_ids:
+        return None
+    chained = np.isin(lb, seed_ids) & (kept > 0)
+
+    total = int(np.count_nonzero(chained))
+    if total < _MIN_COLORED_LETTERING_INK_PIXELS:
+        return None
+    covered = int(np.count_nonzero(chained & own))
+    reach = max(3, int(round(_INK_STROKE_REACH * min(region.w, region.h))))
+    near_own = cv2.dilate(own.astype(np.uint8), _ellipse(2 * reach + 1)) > 0
+    reach_covered = int(np.count_nonzero(chained & near_own))
+    return covered / total, reach_covered / total
+
+
+def _drop_partial_colored_lettering(
+    units: list[RenderTextUnit],
+    image: np.ndarray,
+    all_ocr_regions: list[TextRegion],
+) -> tuple[list[RenderTextUnit], int]:
+    """Leave coloured lettering alone when its mask covers only a fragment of it.
+
+    The detector sometimes masks only one or two strokes of a coloured SFX
+    (dosei/30 left edge: 121 px on the top of pink ゔっ), so OCR reads a
+    partial crop (くっ) and erasing + ``_lettering_ink_strokes`` leaves the
+    rest of the SFX half-erased beside the English.  Runs after
+    ``_merge_lettering_fragments`` so mergeable fragments and distant SFX
+    partners are handled first.
+    """
+    kept: list[RenderTextUnit] = []
+    dropped = 0
+    for unit in units:
+        if unit.bubble is not None or not _reading_core(unit.source_text):
+            kept.append(unit)
+            continue
+        coverage = _colored_lettering_ink_coverage(image, unit, all_ocr_regions)
+        if coverage is not None:
+            mask_cov, reach_cov = coverage
+            if (
+                mask_cov < _MIN_COLORED_LETTERING_MASK_COVERAGE
+                and reach_cov < _MIN_COLORED_LETTERING_REACH_COVERAGE
+            ):
+                logger.debug(
+                    "  Left lettering '%s' alone: mask covers %.0f%% of its ink "
+                    "(%.0f%% within stroke reach).",
+                    unit.source_text[:40],
+                    mask_cov * 100.0,
+                    reach_cov * 100.0,
+                )
+                dropped += 1
+                continue
+        kept.append(unit)
+    return kept, dropped
 
 
 def _orphan_text_mask(
