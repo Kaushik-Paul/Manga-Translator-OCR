@@ -13,7 +13,7 @@ Decided against: sending the page image to the model (a vision model). It would 
 
 ## High
 
-- **Handwritten black-and-white SFX misread and rendered as English dialogue.** kaki/56: middle-left `ちゅぷっ` is misread as `ぢゃぷっ` -> `'"JUST A LITTLE"...'` and bottom-middle `ちゅぷっ` is misread as `だから．．．` -> `'SO...'`, replacing moist SFX with random English words on the art. Likely fix: check why both handwritten `ちゅぷっ` cleared the non-balloon confidence floor (whether they were classified as `dialogue` instead of `sfx`, using the 0.60 floor instead of 0.72) and tighten SFX detection / confidence gating for short handwritten kana outside balloons.
+*(No open High issues.)*
 
 ## Medium
 
