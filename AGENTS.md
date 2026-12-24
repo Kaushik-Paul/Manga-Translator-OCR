@@ -156,11 +156,10 @@ Every page costs Modal compute and LLM tokens, and takes time.
 6. Erase cleanly. No leftover ink, outlines or halos under the new text. Sound effects and big lettering are either fully replaced or left alone, never half erased.
 
 ## Future fixes
-`FUTURE_FIXES.md` in the project root lists known problems worth fixing later, each with an example page and a likely fix. Keep it current as part of every task:
+`FUTURE_FIXES.md` in the project root lists known problems worth fixing later, each with an example page and a likely fix. Keep it current on every fix run:
 - Check it before starting quality work.
-- When you find a problem you can't fix in the current task, or an idea worth trying later, add an entry.
 - File every entry under a severity heading: `High`, `Medium` or `Low` (defined at the top of the file). Most valuable first within a severity. When new findings change how bad an entry is, move it. Unless the user picks one, work on High entries first.
-- When a fix is merged, or a change makes an entry no longer true, delete that entry in the same PR.
+- **Update once per run, not after each individual fix:** after finishing a run's fix PRs, recheck recent conversions for any newly visible problems and update `FUTURE_FIXES.md` in one wrap-up pass — removing every entry that was fixed (or is no longer reproducible on `master`) and adding any newly discovered issues under the right severity.
 - Ideas the user has decided against are listed under "Decided against"; don't add them back.
 
 ## How to work
