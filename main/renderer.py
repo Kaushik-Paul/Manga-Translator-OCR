@@ -780,8 +780,13 @@ def render_text_on_image(
     forced_box_clip_mask: NDArray | None = None
     mask_anchored_dialogue_box = False
     if non_bubble_dialogue:
-        # Non-bubble regions are often noisy merged text; force compact phrasing.
-        text = _tighten_non_bubble_dialogue(text=text, box_w=box_w, box_h=box_h)
+        # Non-bubble regions are often noisy merged text; force compact phrasing
+        # unless the caller insists on keeping every word.
+        text = (
+            " ".join(text.replace("\r", " ").replace("\n", " ").split())
+            if keep_all_words
+            else _tighten_non_bubble_dialogue(text=text, box_w=box_w, box_h=box_h)
+        )
         if _is_low_signal_dialogue_fragment(text):
             return _skip_render("low-signal non-bubble dialogue")
         if _prefer_sfx_for_free_text(text=text, box_w=box_w, box_h=box_h):
@@ -1009,7 +1014,7 @@ def render_text_on_image(
         max_size_cap=max_size_cap,
     )
     stroke_width = _stroke_width_for_font(font)
-    if text_style == "dialogue" and not lines:
+    if text_style == "dialogue" and not lines and not keep_all_words:
         rescue = _fit_narrow_dialogue_rescue(
             draw=draw,
             text=text,
