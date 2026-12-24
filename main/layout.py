@@ -498,7 +498,15 @@ def group_text_by_bubbles(
 
     # --- 2b. detected balloon boxes: fallback fills and splits ---
     box_fills, split_fills, cut_fills = _apply_bubble_boxes(
-        bubbles or [], all_fills, comp_fill, comp_block, candidate_boxes, stats, (page_h, page_w)
+        bubbles or [],
+        all_fills,
+        comp_fill,
+        comp_block,
+        candidate_boxes,
+        stats,
+        (page_h, page_w),
+        image,
+        binary,
     )
 
     # --- 3. build units: split blocks across balloons, merge blocks sharing one ---
@@ -753,6 +761,35 @@ _MIN_FILL_SHARE_IN_BOX = 0.8
 # A box with this share of its area inside a higher-scoring box is a stray
 # box over part of that balloon.
 _STRAY_BOX_SHARE = 0.8
+# Low-confidence detected balloon boxes below this score must show a real
+# balloon-like paper surface (bright or black, low saturation) around their
+# glyphs before standing in for a failed flood fill; otherwise stylized
+# outlined brush lettering over dark art (karamitsuku/39) gets a fake balloon.
+_SURE_BUBBLE_BOX_SCORE = 0.70
+
+
+def _box_has_balloon_surface(
+    image: NDArray, text_binary: NDArray, box: DetectedBlock
+) -> bool:
+    """True when the non-text interior of ``box`` looks like balloon paper."""
+    page_h, page_w = image.shape[:2]
+    x1, y1 = max(0, box.x1), max(0, box.y1)
+    x2, y2 = min(page_w, box.x2), min(page_h, box.y2)
+    if x2 <= x1 or y2 <= y1:
+        return False
+    ellipse = _box_interior(box)[y1 - box.y1 : y2 - box.y1, x1 - box.x1 : x2 - box.x1]
+    text_local = (
+        cv2.dilate(text_binary[y1:y2, x1:x2], np.ones((7, 7), np.uint8)) > 0
+    )
+    surface = ellipse & ~text_local
+    if int(np.count_nonzero(surface)) < 16:
+        return False
+    roi = image[y1:y2, x1:x2]
+    gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)[surface]
+    sat = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)[:, :, 1][surface]
+    med_g = float(np.median(gray))
+    med_s = float(np.median(sat))
+    return (med_g >= 145.0 or med_g <= 55.0) and med_s <= 45.0
 
 
 def _clip_fill_to_box(
@@ -828,6 +865,8 @@ def _apply_bubble_boxes(
     block_boxes: list[tuple[int, int, int, int]],
     stats: NDArray,
     page_shape: tuple[int, int],
+    image: NDArray | None = None,
+    text_binary: NDArray | None = None,
 ) -> tuple[set[int], set[int]]:
     """Use detected balloon boxes where the flood fill fails or merges.
 
@@ -952,6 +991,17 @@ def _apply_bubble_boxes(
         if clipped is not None:
             all_fills[f] = clipped
 
+    fallback_ok: dict[int, bool] = {}
+
+    def can_fallback_box(box_idx: int) -> bool:
+        if box_idx not in fallback_ok:
+            b = boxes[box_idx]
+            if b.score >= _SURE_BUBBLE_BOX_SCORE or image is None or text_binary is None:
+                fallback_ok[box_idx] = True
+            else:
+                fallback_ok[box_idx] = _box_has_balloon_surface(image, text_binary, b)
+        return fallback_ok[box_idx]
+
     for c in comps:
         box_idx = box_of[c]
         if box_idx is None:
@@ -959,7 +1009,7 @@ def _apply_bubble_boxes(
         f = int(comp_fill[c])
         if f in split_fills:
             comp_fill[c] = split_box_fill(f, box_idx)
-        elif f < 0 or not all_fills[f].valid:
+        elif (f < 0 or not all_fills[f].valid) and can_fallback_box(box_idx):
             comp_fill[c] = box_fill(box_idx)
     for f in split_fills:
         all_fills[f].valid = False
