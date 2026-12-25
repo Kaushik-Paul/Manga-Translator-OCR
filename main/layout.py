@@ -766,6 +766,7 @@ def group_text_by_bubbles(
     _absorb_unclaimed_balloon_marks(
         groups, labels, stats, valid_comp, claimed, dropped_colour_ids, chroma, image
     )
+    groups = _split_staggered_narration_groups(groups, labels, stats)
 
     residual_ids = np.nonzero(valid_comp & ~claimed)[0]
     residual = (
@@ -795,6 +796,202 @@ _FOREIGN_MIN_CHROMA = 40.0
 # its narrow side stays 1x glyph size).
 _FOREIGN_SIZE_FACTOR = 2.0
 _FOREIGN_THICKNESS_FACTOR = 1.6
+
+
+def _split_staggered_narration_groups(
+    groups: list[TextGroup],
+    labels: NDArray,
+    stats: NDArray,
+) -> list[TextGroup]:
+    """Split multi-passage balloon-less narration blocks that the detector merged.
+
+    Free-text narration on art is often set as two diagonally staggered vertical
+    passages (e.g. karamitsuku/87 bottom-right) or two vertically stacked
+    passages.  When the detector boxes both as one block, manga-ocr garbles the
+    combined crop.  Split along a clean vertical gutter when both sides are
+    substantial and vertically staggered in the same direction (both top and
+    bottom shifted by >= 40% of the shorter passage's height), or along a wide
+    empty horizontal gap between stacked passages.
+    """
+    out: list[TextGroup] = []
+    for group in groups:
+        if group.bubble is not None or len(group.component_ids) < 6:
+            out.append(group)
+            continue
+        split = _try_split_narration_group(group, labels, stats)
+        if split is not None:
+            out.extend(split)
+        else:
+            out.append(group)
+    return out
+
+
+def _make_group_from_ids(
+    ids: list[int], labels: NDArray, stats: NDArray
+) -> TextGroup:
+    gx1, gy1, gx2, gy2 = _bbox_of(stats, ids)
+    local = labels[gy1:gy2, gx1:gx2]
+    gmask = np.isin(local, ids).astype(np.uint8) * 255
+    return TextGroup(
+        x1=gx1,
+        y1=gy1,
+        x2=gx2,
+        y2=gy2,
+        text_mask=gmask,
+        bubble=None,
+        component_ids=sorted(ids),
+    )
+
+
+def _try_split_narration_group(
+    group: TextGroup,
+    labels: NDArray,
+    stats: NDArray,
+) -> list[TextGroup] | None:
+    mask = group.text_mask > 0
+    gh, gw = mask.shape[:2]
+
+    # 1. Diagonally staggered vertical passages separated by an empty vertical gutter.
+    if gw >= 60 and gh >= 120:
+        min_gutter = max(6, int(gw * 0.06))
+        col_any = mask.any(axis=0)
+        best_gutter: tuple[int, int] | None = None  # (gap_width, split_x)
+        x = 0
+        while x < gw:
+            if not col_any[x]:
+                start = x
+                while x < gw and not col_any[x]:
+                    x += 1
+                gap_w = x - start
+                if start > 0 and x < gw and gap_w >= min_gutter:
+                    if best_gutter is None or gap_w > best_gutter[0]:
+                        best_gutter = (gap_w, (start + x) // 2)
+            else:
+                x += 1
+        if best_gutter is not None:
+            split_x = group.x1 + best_gutter[1]
+            left_ids = [
+                c
+                for c in group.component_ids
+                if stats[c, cv2.CC_STAT_LEFT] + stats[c, cv2.CC_STAT_WIDTH] / 2.0 < split_x
+            ]
+            right_ids = [
+                c
+                for c in group.component_ids
+                if stats[c, cv2.CC_STAT_LEFT] + stats[c, cv2.CC_STAT_WIDTH] / 2.0 >= split_x
+            ]
+            if len(left_ids) >= 3 and len(right_ids) >= 3:
+                left_area = sum(int(stats[c, cv2.CC_STAT_AREA]) for c in left_ids)
+                right_area = sum(int(stats[c, cv2.CC_STAT_AREA]) for c in right_ids)
+                if left_area >= 400 and right_area >= 400:
+                    lx_cut = best_gutter[1]
+                    lys = np.nonzero(mask[:, :lx_cut])[0]
+                    rys = np.nonzero(mask[:, lx_cut:])[0]
+                    if lys.size >= 400 and rys.size >= 400:
+                        ly1, ly2 = np.percentile(lys, [2, 98])
+                        ry1, ry2 = np.percentile(rys, [2, 98])
+                        lh, rh = float(ly2 - ly1), float(ry2 - ry1)
+                        min_h = min(lh, rh)
+                        dy_top = float(ly1 - ry1)
+                        dy_bot = float(ly2 - ry2)
+                        if (
+                            min_h >= 80.0
+                            and dy_top * dy_bot > 0
+                            and min(abs(dy_top), abs(dy_bot)) >= 0.40 * min_h
+                        ):
+                            # Drop tiny isolated specks far outside a side's main
+                            # vertical span so the OCR crop stays tight.
+                            def _prune_specks(
+                                side_ids: list[int], y_lo: float, y_hi: float
+                            ) -> list[int]:
+                                kept = [
+                                    c
+                                    for c in side_ids
+                                    if int(stats[c, cv2.CC_STAT_AREA]) >= 25
+                                    or (
+                                        stats[c, cv2.CC_STAT_TOP] + stats[c, cv2.CC_STAT_HEIGHT]
+                                        >= group.y1 + y_lo - 30
+                                        and stats[c, cv2.CC_STAT_TOP]
+                                        <= group.y1 + y_hi + 30
+                                    )
+                                ]
+                                return kept if kept else side_ids
+
+                            left_clean = _prune_specks(left_ids, float(ly1), float(ly2))
+                            right_clean = _prune_specks(right_ids, float(ry1), float(ry2))
+                            logger.debug(
+                                "Layout: split staggered narration block (%d,%d,%dx%d) "
+                                "at x=%d (dy_top=%.0f, dy_bot=%.0f).",
+                                group.x1,
+                                group.y1,
+                                gw,
+                                gh,
+                                split_x,
+                                dy_top,
+                                dy_bot,
+                            )
+                            return [
+                                _make_group_from_ids(right_clean, labels, stats),
+                                _make_group_from_ids(left_clean, labels, stats),
+                            ]
+
+    # 2. Vertically stacked passages separated by a wide empty horizontal gap.
+    if gh >= 140:
+        comp_hs = [
+            int(stats[c, cv2.CC_STAT_HEIGHT])
+            for c in group.component_ids
+            if int(stats[c, cv2.CC_STAT_AREA]) >= 20
+        ]
+        if comp_hs:
+            med_h = float(np.median(comp_hs))
+            min_hgap = max(32, int(round(med_h * 1.8)))
+            row_any = mask.any(axis=1)
+            best_hgap: tuple[int, int] | None = None
+            y = 0
+            while y < gh:
+                if not row_any[y]:
+                    start = y
+                    while y < gh and not row_any[y]:
+                        y += 1
+                    gap_h = y - start
+                    if start > 0 and y < gh and gap_h >= min_hgap:
+                        if best_hgap is None or gap_h > best_hgap[0]:
+                            best_hgap = (gap_h, (start + y) // 2)
+                else:
+                    y += 1
+            if best_hgap is not None:
+                split_y = group.y1 + best_hgap[1]
+                top_ids = [
+                    c
+                    for c in group.component_ids
+                    if stats[c, cv2.CC_STAT_TOP] + stats[c, cv2.CC_STAT_HEIGHT] / 2.0 < split_y
+                ]
+                bot_ids = [
+                    c
+                    for c in group.component_ids
+                    if stats[c, cv2.CC_STAT_TOP] + stats[c, cv2.CC_STAT_HEIGHT] / 2.0 >= split_y
+                ]
+                if (
+                    len(top_ids) >= 3
+                    and len(bot_ids) >= 3
+                    and sum(int(stats[c, cv2.CC_STAT_AREA]) for c in top_ids) >= 400
+                    and sum(int(stats[c, cv2.CC_STAT_AREA]) for c in bot_ids) >= 400
+                ):
+                    top_g = _make_group_from_ids(top_ids, labels, stats)
+                    bot_g = _make_group_from_ids(bot_ids, labels, stats)
+                    if top_g.h >= 60 and bot_g.h >= 60:
+                        logger.debug(
+                            "Layout: split stacked narration block (%d,%d,%dx%d) "
+                            "at y=%d (gap=%d px).",
+                            group.x1,
+                            group.y1,
+                            gw,
+                            gh,
+                            split_y,
+                            best_hgap[0],
+                        )
+                        return [top_g, bot_g]
+    return None
 
 
 def _without_colour_lettering(
