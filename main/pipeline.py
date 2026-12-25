@@ -770,6 +770,7 @@ def finish_page(
             if (
                 not did_render
                 and unit.bubble is None
+                and unit.style_hint == "sfx"
                 and _is_compact_sfx_render(translated)
             ):
                 # Vertical lettering in a tall, narrow column: a horizontal
@@ -787,9 +788,10 @@ def finish_page(
             elif (
                 did_render
                 and unit.bubble is None
+                and unit.style_hint == "sfx"
                 and (
                     _is_compact_sfx_render(translated)
-                    or (unit.style_hint == "sfx" and len(re.findall(r"[A-Za-z]+", translated)) <= 3)
+                    or len(re.findall(r"[A-Za-z]+", translated)) <= 3
                 )
             ):
                 rendered_result = _prefer_vertical_sfx(
