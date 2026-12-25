@@ -28,10 +28,12 @@ OCR punctuation:
 - A single circle "○"/"〇"/"◯" inside or at the end of a Japanese word masks one censored character (e.g. まん○ = まんこ "PUSSY", ちん○ = ちんこ "DICK", ガ○ = ガキ "BRAT"); infer and translate the uncensored word naturally, never output "○" or drop the word.
 - Stutters repeat the first sound: "い…言え" means "S-SAY IT", "キ…キス" means "K-KISS".
 - OCR text can be noisy or cut. Translate the most likely meaning. Only pure noise with no meaning becomes "...".
+- A lone trailing kana after ellipses (e.g. "……ク" right before "……ボク", a voice fading in) is a cut-off syllable, NEVER a romaji word. Render it as "..." or a faint English fade-in (e.g. "...EY..."), NEVER raw romaji like "KU" or "KU-".
 
 Speakers, gender and pronouns (Japanese often leaves them out, so be careful):
 - Read the whole page before translating any line. The lines are one scene in reading order, and neighbouring lines are often a conversation.
 - First-person words show the speaker's gender: 俺, おれ, オレ, 僕, ぼく, ボク, わし are male speakers. あたし and endings like わ, かしら, のよ, わよ are usually female speakers. 私 is neutral.
+- Watch for second-person vocative ボク / 僕: adults (especially mothers or women) often address a young boy as ボク ("SWEETIE", "HONEY", or "HEY"). When ボク / 僕 stands alone with ellipses or starts a line addressing someone else (e.g. "……ボク", "ボク…大丈夫？"), the speaker is calling the boy — translate it as "SWEETIE", "HONEY", or "HEY", NEVER as first-person "I".
 - Family and role words fix gender: 母, お母さん, ママ, 娘, 姉, 妹, 奥さん, 女 are female; 父, お父さん, パパ, 息子, 兄, 弟, 旦那, 男 are male.
 - Keep each name's gender the same on every line of the page.
 - A thought or monologue about the speaker's own body or family uses "I", "ME" and "MY", not "HE" or "SHE".
@@ -118,6 +120,7 @@ TERMS:
 - Use only what the text shows: pronouns, sentence endings, family words (母, 息子, 妻 ...), names and how people address each other. Give the evidence in a few words.
 - When a gender or relation is unclear, write "unknown". Never guess.
 - A family word can be said by either side: a mother may call herself お母さん, and her child calls her お母さん too. Say which way each character uses it.
+- An adult (such as a mother) may also call a young boy ボク as a vocative ("ボク…大丈夫？"); do not mistake vocative ボク for a first-person pronoun.
 - A character known only by a role (mother, son, boss) gets the role as their name, in English.
 - Give names in English letters as they would appear in an English release, without honorifics.
 - No summary of the plot, no translations of lines, no commentary."""
@@ -610,7 +613,7 @@ def _needs_repair_translation(
     if not tgt:
         return True
     # Pure punctuation/symbol sources don't need repair regardless of translation
-    _PUNCT_RE = r"[．。、・…‥\s\.\!\?♡♪～〜＊＾「」『』（）ッ♥]"
+    _PUNCT_RE = r"[．。、・…‥\s\.\!\?！？♡♪～〜＊＾「」『』（）ッ♥]"
     if len(re.sub(_PUNCT_RE, "", src)) == 0:
         return False
     if tgt == src:
@@ -626,6 +629,21 @@ def _needs_repair_translation(
         return True
     if _is_romaji_sfx(tgt):
         return True
+    # Raw single-kana romaji transcription of a cut-off fragment ("……！ク" -> "...! KU-")
+    src_core = re.sub(_PUNCT_RE, "", src)
+    if len(src_core) == 1:
+        tgt_words = [
+            w.lower().strip(".,;:!?-~'\"()") for w in tgt.split()
+        ]
+        tgt_words = [w for w in tgt_words if w]
+        if (
+            len(tgt_words) == 1
+            and (
+                tgt_words[0] in _ROMAJI_KANA_FRAGMENTS
+                or _collapse_repeats(tgt_words[0]) in _ROMAJI_KANA_FRAGMENTS
+            )
+        ):
+            return True
     # Constraint violations are NOT repair triggers — the renderer handles truncation.
     # Translations with geometric/replacement characters need repair
     if any(ord(c) in range(0x2500, 0x2600) or c in '□■▪▫▲△●○〇◯' for c in tgt):
@@ -683,6 +701,19 @@ _ROMAJI_SFX_SET = {
 # "EHE... IT'S FINE...", "UHYE! WOW!", "NHOOO!! I'M COMING!!").
 _ROMAJI_INTERJECTIONS = {
     "keke", "hahe", "hihi", "ora", "ehe", "eheh", "uhye", "uwhe", "uwhee", "gehe", "nho",
+}
+
+# Unambiguous single-kana Japanese romaji syllables (not valid English words or
+# interjections) that occasionally leak when a cut-off kana fragment ("……ク")
+# is transliterated verbatim ("...! KU-").
+_ROMAJI_KANA_FRAGMENTS = {
+    "ka", "ki", "ku", "ke", "ko", "sa", "su", "se", "ta", "te", "ti", "tu",
+    "nu", "ne", "fu", "ru", "ri", "re", "ro", "wa", "wo",
+    "ga", "gi", "gu", "ge", "za", "zi", "zu", "ze", "zo", "da", "di", "du", "de",
+    "bi", "bu", "pi", "pu", "pe", "po", "yu", "tsu", "shi", "chi",
+    "kya", "kyu", "kyo", "sha", "shu", "sho", "cha", "chu", "cho",
+    "nya", "nyu", "nyo", "hya", "hyu", "hyo", "mya", "myu", "myo",
+    "rya", "ryu", "ryo",
 }
 
 
