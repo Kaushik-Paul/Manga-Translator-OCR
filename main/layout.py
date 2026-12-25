@@ -654,7 +654,7 @@ def group_text_by_bubbles(
 
     _demote_surfaces_containing_balloons(groups)
     groups = _absorb_text_inside_balloons(groups)
-    groups = _merge_split_columns(groups)
+    groups = _merge_split_columns(groups, bubbles or [], (page_h, page_w))
     groups = _merge_narrow_overlapping_balloons(groups, page_h)
     _recover_unmasked_balloon_ink(groups, image, binary)
     _recover_unmasked_balloon_groups(groups, image, binary, bubbles or [])
@@ -788,6 +788,11 @@ def _share_inside_box(fill: _Fill, box_fill: _Fill) -> float:
 # box leaked out through the outline (or a side drawn without one) and is
 # clipped to the box.
 _MIN_FILL_SHARE_IN_BOX = 0.8
+# Even when >80% of a fill lies inside its box, a thin tendril leaking far
+# beyond the box (e.g. down a white gutter or into a neighbouring SFX outline
+# on almarosso/30) swallows outside lettering and overlaps adjacent balloons.
+_MAX_FILL_OVERSHOOT_RATIO = 0.45
+_MIN_TENDRIL_OUTSIDE_SHARE = 0.03
 # A box with this share of its area inside a higher-scoring box is a stray
 # box over part of that balloon.
 _STRAY_BOX_SHARE = 0.8
@@ -844,7 +849,18 @@ def _clip_fill_to_box(
     if fx2 <= fx1 or fy2 <= fy1:
         return None
     inside = fill.mask[fy1 - fill.y : fy2 - fill.y, fx1 - fill.x : fx2 - fill.x]
-    if np.count_nonzero(inside) >= _MIN_FILL_SHARE_IN_BOX * fill.area:
+    inside_area = int(np.count_nonzero(inside))
+    outside_area = fill.area - inside_area
+    overshoot_x = max(box.x1 - fill.x, (fill.x + fill.mask.shape[1]) - box.x2, 0)
+    overshoot_y = max(box.y1 - fill.y, (fill.y + fill.mask.shape[0]) - box.y2, 0)
+    tendril_leak = (
+        outside_area >= _MIN_TENDRIL_OUTSIDE_SHARE * fill.area
+        and (
+            overshoot_x >= _MAX_FILL_OVERSHOOT_RATIO * box.w
+            or overshoot_y >= _MAX_FILL_OVERSHOOT_RATIO * box.h
+        )
+    )
+    if inside_area >= _MIN_FILL_SHARE_IN_BOX * fill.area and not tendril_leak:
         return None
     logger.debug(
         "Layout: fill at (%d,%d) leaks out of balloon box %s; clipped to it.",
@@ -1202,16 +1218,73 @@ def _absorb_text_inside_balloons(groups: list[TextGroup]) -> list[TextGroup]:
     return [g for g in groups if id(g) not in absorbed]
 
 
-def _merge_split_columns(groups: list[TextGroup]) -> list[TextGroup]:
+def _primary_balloon_box(
+    group: TextGroup, boxes: list[DetectedBlock]
+) -> int | None:
+    """Index of the smallest detected balloon box covering most of ``group``'s glyphs."""
+    if not boxes:
+        return None
+    ys, xs = np.nonzero(group.text_mask)
+    if ys.size == 0:
+        return None
+    px, py = xs + group.x1, ys + group.y1
+    best: int | None = None
+    best_area = float("inf")
+    for idx, b in enumerate(boxes):
+        inside = (px >= b.x1) & (px < b.x2) & (py >= b.y1) & (py < b.y2)
+        if float(np.mean(inside)) >= 0.5 and b.w * b.h < best_area:
+            best = idx
+            best_area = float(b.w * b.h)
+    return best
+
+
+def _glyph_masks_near(a: TextGroup, b: TextGroup, margin: int = 12) -> bool:
+    """True when ``a`` and ``b``'s actual glyph pixels come within ``margin`` px."""
+    ix1 = max(a.x1 - margin, b.x1 - margin)
+    iy1 = max(a.y1 - margin, b.y1 - margin)
+    ix2 = min(a.x2 + margin, b.x2 + margin)
+    iy2 = min(a.y2 + margin, b.y2 + margin)
+    if ix2 <= ix1 or iy2 <= iy1:
+        return False
+    canvas_a = np.zeros((iy2 - iy1, ix2 - ix1), dtype=np.uint8)
+    canvas_b = np.zeros((iy2 - iy1, ix2 - ix1), dtype=np.uint8)
+    ax1, ay1 = max(a.x1, ix1), max(a.y1, iy1)
+    ax2, ay2 = min(a.x2, ix2), min(a.y2, iy2)
+    if ax2 > ax1 and ay2 > ay1:
+        canvas_a[ay1 - iy1 : ay2 - iy1, ax1 - ix1 : ax2 - ix1] = a.text_mask[
+            ay1 - a.y1 : ay2 - a.y1, ax1 - a.x1 : ax2 - a.x1
+        ]
+    bx1, by1 = max(b.x1, ix1), max(b.y1, iy1)
+    bx2, by2 = min(b.x2, ix2), min(b.y2, iy2)
+    if bx2 > bx1 and by2 > by1:
+        canvas_b[by1 - iy1 : by2 - iy1, bx1 - ix1 : bx2 - ix1] = b.text_mask[
+            by1 - b.y1 : by2 - b.y1, bx1 - b.x1 : bx2 - b.x1
+        ]
+    if not np.any(canvas_a) or not np.any(canvas_b):
+        return False
+    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * margin + 1, 2 * margin + 1))
+    return bool(np.any((cv2.dilate(canvas_a, k) > 0) & (canvas_b > 0)))
+
+
+def _merge_split_columns(
+    groups: list[TextGroup],
+    bubbles: list[DetectedBlock] | None = None,
+    page_shape: tuple[int, int] | None = None,
+) -> list[TextGroup]:
     """Re-join lettering that the detector cut in two.
 
     Two units whose text boxes overlap, or that continue the same vertical
     column (or horizontal line) with almost no gap, are one sentence.
     Distinct balloons are separated by their outlines and some air, so the
     gap test keeps them apart; column continuations whose balloons are
-    disjoint are never joined (overlapping text boxes are, e.g. when a panel
-    border cuts through the balloon).
+    disjoint are never joined, and overlapping text boxes in disjoint
+    balloons are only joined when their glyphs actually touch across the cut
+    and do not sit in separate non-overlapping detected balloons.
     """
+    valid_boxes: list[DetectedBlock] = []
+    if bubbles and page_shape is not None:
+        max_area = _MAX_BUBBLE_BOX_PAGE_SHARE * page_shape[0] * page_shape[1]
+        valid_boxes = [b for b in bubbles if b.w * b.h <= max_area]
     merged = True
     while merged:
         merged = False
@@ -1229,10 +1302,25 @@ def _merge_split_columns(groups: list[TextGroup]) -> list[TextGroup]:
                 relation = _continues_line(a, b)
                 if relation is None:
                     continue
-                if relation == "line" and a.bubble is not None and b.bubble is not None:
+                if a.bubble is not None and b.bubble is not None:
                     small = min(a.bubble.area, b.bubble.area)
-                    if _mask_overlap(a.bubble, b.bubble) < 0.15 * small:
+                    disjoint_bubbles = _mask_overlap(a.bubble, b.bubble) < 0.15 * small
+                    if relation == "line" and disjoint_bubbles:
                         continue
+                    if relation == "overlap" and disjoint_bubbles:
+                        box_a = _primary_balloon_box(a, valid_boxes)
+                        box_b = _primary_balloon_box(b, valid_boxes)
+                        if (
+                            box_a is not None
+                            and box_b is not None
+                            and box_a != box_b
+                            and not _boxes_overlap_heavily(
+                                valid_boxes[box_a], valid_boxes[box_b]
+                            )
+                        ):
+                            continue
+                        if not _glyph_masks_near(a, b):
+                            continue
                 bubble_b = b.bubble
                 _merge_group_into(a, b)
                 if bubble_b is not None:
