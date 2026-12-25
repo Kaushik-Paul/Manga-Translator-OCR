@@ -1105,9 +1105,12 @@ def _render_collides_with_previous(
     if new_count == 0:
         return False
     overlap = int(np.count_nonzero(changed & (rendered_pixel_mask > 0)))
-    # Adjacent balloons are often close; even a small shared ink footprint means
-    # two translations landed in the same bubble and become unreadable.
-    return overlap > max(36, int(new_count * 0.035))
+    # Adjacent balloons or art narration blocks are often close; even a single
+    # colliding word makes both lines hard to read.  Cap the absolute tolerance
+    # so long multi-line passages cannot sneak a whole overlapping word under
+    # a percentage threshold.
+    limit = min(36, max(16, int(new_count * 0.02)))
+    return overlap > limit
 
 
 def _render_collides_with_balloons(
