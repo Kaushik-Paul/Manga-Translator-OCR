@@ -537,8 +537,32 @@ _OCR_ELLIPSIS_RUN_RE = re.compile(r"…{2,}")
 _OCR_PLACEHOLDER_CIRCLES_RE = re.compile(r"[〇○◯]{2,}")
 
 
+def _strip_unmatched_jp_quotes(text: str) -> str:
+    """Drop stray unmatched Japanese corner brackets (「」 / 『』) from OCR text.
+
+    manga-ocr occasionally reads a narrow gap between vertical columns as a
+    lone 「 (e.g. dosei/30), which the translator then copies as an unclosed
+    English quote mark.  Properly paired brackets are kept intact.
+    """
+    drop: set[int] = set()
+    for opener, closer in (("「", "」"), ("『", "』")):
+        stack: list[int] = []
+        for idx, ch in enumerate(text):
+            if ch == opener:
+                stack.append(idx)
+            elif ch == closer:
+                if stack:
+                    stack.pop()
+                else:
+                    drop.add(idx)
+        drop.update(stack)
+    if not drop:
+        return text
+    return "".join(ch for idx, ch in enumerate(text) if idx not in drop)
+
+
 def normalize_ocr_text(text: str) -> str:
-    """Normalize OCR pause marks and blank-name circle placeholders.
+    """Normalize OCR pause marks, stray quotes and blank-name circle placeholders.
 
     Only text with Japanese or circle placeholders is touched; anything else
     passes through.
@@ -547,6 +571,7 @@ def normalize_ocr_text(text: str) -> str:
     clean = _OCR_PLACEHOLDER_CIRCLES_RE.sub("XX", clean)
     if not _contains_cjk(clean):
         return clean
+    clean = _strip_unmatched_jp_quotes(clean)
     clean = _OCR_COLON_RE.sub("…", clean)
     clean = _OCR_DOT_RUN_RE.sub("…", clean)
     clean = _OCR_TRAILING_DOT_RE.sub("…", clean)
