@@ -8,13 +8,15 @@ Usage:
     # Watch GCS continuously and auto-start Colab whenever the Space queues a job
     uv run python -m main.colab.runner --watch
 
+    # Clear the shared Colab refusal circuit breaker after verifying Colab in browser
+    uv run python -m main.colab.runner --reset-lock
+
     # Install / remove a systemd --user background service on Linux
     uv run python -m main.colab.runner --install-service
     uv run python -m main.colab.runner --uninstall-service
 
 Environment variables (read from .env):
-    COLAB_GPU                Primary GPU (default: T4; L4 also supported)
-    COLAB_FALLBACK_GPU       Fallback GPU if primary hits capacity 503 (default: L4 if T4, else T4)
+    COLAB_GPU                Configured Colab GPU (default: T4; L4 also supported)
     COLAB_IDLE_SECONDS       Seconds to keep models warm after queue empties (default: 120)
     COLAB_POLL_SECONDS       Watcher poll interval when idle (default: 20)
     COLAB_PARALLEL_PAGES     Concurrent pages inside Colab (default: 4)
@@ -36,6 +38,15 @@ from pathlib import Path
 
 from ..config import settings
 from ..gcp_storage import get_bucket
+from .pool import (
+    COLAB_BROWSER_URL,
+    ColabRefusedError,
+    check_colab_refusal,
+    clear_colab_refusal,
+    extract_refusal_details,
+    format_refusal_message,
+    record_colab_refusal,
+)
 from .queue import GCSTranslationQueue
 
 logger = logging.getLogger(__name__)
@@ -76,15 +87,8 @@ def _find_colab_cli() -> str:
     )
 
 
-def _gpu_candidates(primary: str | None) -> list[str]:
-    gpu = (primary or settings.colab_gpu or "T4").strip().upper()
-    fallback = os.getenv("COLAB_FALLBACK_GPU", "").strip().upper()
-    if not fallback:
-        fallback = "L4" if gpu == "T4" else "T4"
-    candidates = [gpu]
-    if fallback and fallback not in candidates and fallback != "NONE":
-        candidates.append(fallback)
-    return candidates
+def _configured_gpu(primary: str | None) -> str:
+    return (primary or settings.colab_gpu or "T4").strip().upper() or "T4"
 
 
 def _upload_code_bundle(session: str) -> str:
@@ -124,33 +128,48 @@ def run_colab_session(
     gpu: str | None = None,
     idle_seconds: int | None = None,
 ) -> bool:
-    """Allocate a Colab GPU VM, drain the GCS queue, and always release the VM."""
+    """Allocate a Colab GPU VM once, drain the GCS queue, and always release the VM."""
+    check_colab_refusal()
     colab_bin = _find_colab_cli()
+    candidate = _configured_gpu(gpu)
     session = f"manga-{uuid.uuid4().hex[:8]}"
     bundle_blob = _upload_code_bundle(session)
     env_file = _build_worker_env_file(bundle_blob, idle_seconds)
 
     allocated = False
     try:
-        for candidate in _gpu_candidates(gpu):
-            logger.info("Allocating Colab %s session '%s'...", candidate, session)
-            proc = subprocess.run(
-                [colab_bin, "new", "-s", session, "--gpu", candidate],
-                check=False,
+        logger.info("Allocating Colab %s session '%s' (retries disabled)...", candidate, session)
+        colab_env = {**os.environ, "COLAB_CLI_ASSIGN_RETRIES": "0"}
+        proc = subprocess.run(
+            [colab_bin, "new", "-s", session, "--gpu", candidate],
+            check=False,
+            capture_output=True,
+            text=True,
+            env=colab_env,
+        )
+        if proc.returncode != 0:
+            output_text = "\n".join(
+                part.strip() for part in (proc.stderr or "", proc.stdout or "") if part.strip()
             )
-            if proc.returncode == 0:
-                allocated = True
-                logger.info("Colab %s session '%s' ready.", candidate, session)
-                break
-            logger.warning(
-                "Colab %s allocation failed (exit %d); trying fallback if configured.",
+            logger.error(
+                "Colab %s allocation failed (exit %d): %s",
                 candidate,
                 proc.returncode,
+                output_text or "(no output)",
             )
+            status_code, reason = extract_refusal_details(
+                output_text or f"colab new exited with status {proc.returncode}"
+            )
+            is_412_race = (
+                status_code == 412 or "toomanyassignmentserror" in output_text.lower()
+            ) and "denylisted" not in output_text.lower() and "outcome" not in output_text.lower()
+            if is_412_race:
+                return False
+            record = record_colab_refusal(reason=reason, status_code=status_code)
+            raise ColabRefusedError(format_refusal_message(record), record=record)
 
-        if not allocated:
-            logger.error("Could not allocate any Colab GPU runtime.")
-            return False
+        allocated = True
+        logger.info("Colab %s session '%s' ready.", candidate, session)
 
         subprocess.run(
             [colab_bin, "upload", "-s", session, str(env_file), "/content/worker.env"],
@@ -170,6 +189,8 @@ def run_colab_session(
             check=True,
         )
         return True
+    except ColabRefusedError:
+        raise
     except subprocess.CalledProcessError as e:
         logger.error("Colab session '%s' failed: %s", session, e)
         return False
@@ -196,7 +217,7 @@ def watch_queue(
     logger.info(
         "Watching GCS queue (poll=%ds, gpu=%s, idle=%ss)...",
         poll_seconds,
-        "/".join(_gpu_candidates(gpu)),
+        _configured_gpu(gpu),
         idle_seconds if idle_seconds is not None else os.getenv("COLAB_IDLE_SECONDS", "120"),
     )
     while True:
@@ -215,6 +236,14 @@ def watch_queue(
                     logger.warning("Colab run failed; backing off 60s before retry.")
                     time.sleep(60)
                     continue
+        except ColabRefusedError as e:
+            logger.error(
+                "Exiting --watch because Colab is locked: %s "
+                "Verify %s in your browser, then run `uv run python -m main.colab.runner --reset-lock`.",
+                e,
+                COLAB_BROWSER_URL,
+            )
+            return
         except KeyboardInterrupt:
             logger.info("Watcher stopped.")
             return
@@ -292,6 +321,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Continuously poll GCS and start Colab whenever jobs are queued.",
     )
     mode.add_argument(
+        "--reset-lock",
+        action="store_true",
+        help=(
+            "Delete colab-pool/refused.json in GCS to re-enable Colab after "
+            "verifying https://colab.research.google.com in your browser."
+        ),
+    )
+    mode.add_argument(
         "--install-service",
         action="store_true",
         help="Install and start a systemd --user watcher service on this machine.",
@@ -335,13 +372,26 @@ def main(argv: list[str] | None = None) -> None:
     if args.uninstall_service:
         _uninstall_service()
         return
+    if args.reset_lock:
+        if clear_colab_refusal():
+            logger.info(
+                "Cleared colab-pool/refused.json. Make sure you verified %s in your browser first.",
+                COLAB_BROWSER_URL,
+            )
+        else:
+            logger.info("No colab-pool/refused.json lock was present in GCS.")
+        return
     if args.once:
         queue = GCSTranslationQueue()
         queue.requeue_stale_jobs()
         if not queue.has_pending():
             logger.info("No pending jobs in GCS queue.")
             return
-        ok = run_colab_session(gpu=args.gpu, idle_seconds=args.idle_seconds)
+        try:
+            ok = run_colab_session(gpu=args.gpu, idle_seconds=args.idle_seconds)
+        except ColabRefusedError as e:
+            logger.error("%s", e)
+            sys.exit(1)
         sys.exit(0 if ok else 1)
     watch_queue(gpu=args.gpu, poll_seconds=args.poll_seconds, idle_seconds=args.idle_seconds)
 
