@@ -25,6 +25,7 @@ OCR punctuation:
 - In vertical text the two-dot pause "‥" is often misread as "：" or "；". Inside dialogue these are NEVER colons: treat them as "...". Never put a colon in a translation unless the source is clearly a list or a label.
 - "っ" or "ッ" at the end of a line is a cut-off or gasp, "ー" is a long vowel, "♡" and "♥" mark a moaning or affectionate tone. Show the tone with words; never output the symbols.
 - "XX" is a blank placeholder name (from 〇〇/○○); keep "XX" intact in the English as the name (e.g. "YO, XX", "XX'S SPERM").
+- A single circle "○"/"〇"/"◯" inside or at the end of a Japanese word masks one censored character (e.g. まん○ = まんこ "PUSSY", ちん○ = ちんこ "DICK", ガ○ = ガキ "BRAT"); infer and translate the uncensored word naturally, never output "○" or drop the word.
 - Stutters repeat the first sound: "い…言え" means "S-SAY IT", "キ…キス" means "K-KISS".
 - OCR text can be noisy or cut. Translate the most likely meaning. Only pure noise with no meaning becomes "...".
 
@@ -622,7 +623,7 @@ def _needs_repair_translation(
         return True
     # Constraint violations are NOT repair triggers — the renderer handles truncation.
     # Translations with geometric/replacement characters need repair
-    if any(ord(c) in range(0x2500, 0x2600) or c in '□■▪▫▲△●○' for c in tgt):
+    if any(ord(c) in range(0x2500, 0x2600) or c in '□■▪▫▲△●○〇◯' for c in tgt):
         return True
     # Suspiciously short translation for long source text
     if len(src) >= 8 and len(tgt) <= 1:
