@@ -51,7 +51,7 @@ _WRITING_RULES = """## Writing the English
 ## Sound effects (lines marked sfx, or plain sounds)
 - Lines marked "sfx" are sound effects, NEVER conversational words like "HEY", "CRAP" or "SO".
 - One to three punchy English words. Common ones (OCR often blurs small kana, e.g. ちゃっ for ちゅっ, きゃん for きゅん):
-  ドキドキ "BA-DUMP", ドクン "THUMP", ゴクッ "GULP", ビクッ / ビクン "TWITCH", カクッ / ガクン "JOLT", ガタッ "CLATTER", バタン "SLAM", ガバッ "GRAB", ギュッ "SQUEEZE", きゅん / きゃん "SQUEEZE" or "THROB", もみ "GROPE", ペロ / れろ "LICK", ちゅっ / ちゃっ "SMOOCH", じゅる / ずず "SLURP", ぐちゅ / ぬぷ / ちゅぷ "SQUELCH", パンパン "SLAP SLAP", ズキン "THROB", ゾクッ "SHIVER", ミィ / ミイ / ぐぃ "STRETCH", ニヤ "GRIN", ハァハァ / ゼェ "PANT", シーン "SILENCE".
+  ドキドキ "BA-DUMP", ドクン "THUMP", ゴクッ "GULP", ビクッ / ビクン "TWITCH", カクッ / ガクン "JOLT", ガタッ "CLATTER", バタン "SLAM", ガバッ "GRAB", ギュッ "SQUEEZE", きゅん / きゃん "SQUEEZE" or "THROB", もみ "GROPE", ペロ / れろ "LICK", ちゅっ / ちゃっ "SMOOCH", じゅる / ずず "SLURP", ぐちゅ / ぬぷ / ちゅぷ "SQUELCH", パンパン "SLAP SLAP", ズキン "THROB", ゾクッ / ブル "SHIVER" or "TREMBLE", ミィ / ミイ / ぐぃ "STRETCH", ニヤ "GRIN", ハァハァ / ハへ / ハヘッ / ゼェ "PANT" or "HAH", けけ / ひひ "HEH HEH" or "HEE HEE", シーン "SILENCE".
 - Moans and reactions are real lines, never "...": ん "MMH", あっ "AH", ひっ "EEK", くっ "NGH", んほぉ "OHHH", 〜…♡ / …♡ "MMH...", イク / イっちゃう "I'M COMING"."""
 
 _OUTPUT_RULES = """## Output format
@@ -669,7 +669,12 @@ _ROMAJI_SFX_SET = {
     "cha", "chya", "chu", "chyu", "chupu", "nuchu", "kuchu", "guchu",
     "juru", "pero", "rero", "zoku", "niya", "bishi", "pishi",
     "mii", "gui", "gyui", "suri", "kasa", "gasa", "shuru", "sura", "shura", "fuu",
+    "hahe", "keke", "hihi", "heko",
 }
+
+# Unambiguous romaji laugh/pant interjections that must trigger repair even at
+# the start of a longer dialogue line (e.g. "KEKE! YOU LOOK GREAT!").
+_ROMAJI_LAUGH_INTERJECTIONS = {"keke", "hahe", "hihi"}
 
 
 def _collapse_repeats(word: str) -> str:
@@ -677,10 +682,14 @@ def _collapse_repeats(word: str) -> str:
 
 
 def _is_romaji_sfx(text: str) -> bool:
-    """Return True if text looks like untranslated romaji SFX (1-2 words)."""
+    """Return True if text looks like untranslated romaji SFX (1-2 words) or opens with a romaji laugh."""
     words = [w.lower().strip(".,;:!?-~'\"()") for w in text.split()]
     words = [w for w in words if w]
-    if not words or len(words) > 2:
+    if not words:
+        return False
+    if words[0] in _ROMAJI_LAUGH_INTERJECTIONS or _collapse_repeats(words[0]) in _ROMAJI_LAUGH_INTERJECTIONS:
+        return True
+    if len(words) > 2:
         return False
     # Check if all words look like romaji patterns
     for w in words:
