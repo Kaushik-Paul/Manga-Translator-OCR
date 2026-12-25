@@ -295,6 +295,11 @@ class GCSTranslationQueue:
         )
         self._invalidate()
 
+    def resume_dispatcher(self) -> None:
+        """Unpause and wake the autonomous Space Colab dispatcher after lock reset."""
+        if self._dispatcher is not None:
+            self._dispatcher.resume()
+
     def clear_finished(self) -> None:
         jobs = self._fetch_jobs(force=True)
         for job in jobs:
