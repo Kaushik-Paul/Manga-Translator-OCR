@@ -5587,8 +5587,12 @@ def _layout_in_shape(
     for n in range(1, max_lines + 1):
         total = n * line_h + (n - 1) * gap
         # Try the vertically centred placement first, then nudge it, which
-        # helps balloons whose widest part is off-centre (tails, lobes).
-        for shift in (0, -pitch // 2, pitch // 2, -pitch, pitch):
+        # helps balloons whose widest part is off-centre (tails, lobes, or
+        # wavy vertical balloons whose middle pinches narrower than a bulge).
+        shifts = [0, -pitch // 2, pitch // 2, -pitch, pitch]
+        if rows > total + 2 * pitch:
+            shifts.extend((-2 * pitch, 2 * pitch, -3 * pitch, 3 * pitch))
+        for shift in shifts:
             top = int(round(cy - total / 2.0)) + shift
             if top < 0 or top + total > rows:
                 continue
@@ -5774,14 +5778,15 @@ def _fit_text_in_bubble(
             " ".join(_sanitize_for_font(text, narrow_face).split()) if narrow_face else text
         )
         candidate = narrow_text if narrow_face else text
-        # Ultra-narrow vertical moan balloons on high-res pages (~30 px wide on
-        # an 1800 px page, e.g. kaki/83's はー…) cannot fit even 4-letter moans
-        # at the proportional rescue floor (12 px); allow stepping down to the
-        # 8 px absolute floor for short 1-2 word exclamations rather than
-        # leaving the Japanese untranslated.
+        # Ultra-narrow vertical balloons on high-res pages (~30-60 px wide,
+        # e.g. kaki/83's はー… or narrow name balloons) cannot fit moans or
+        # unbreakable proper names at the proportional rescue floor (12 px);
+        # allow stepping down to the 8 px absolute floor for short 1-3 word
+        # lines rather than leaving the Japanese untranslated.
         low = (
             _BUBBLE_ABS_RESCUE_MIN_FONT
-            if bw < 3 * floor and len(candidate.strip()) <= 12
+            if bw < 3 * floor
+            and (len(candidate.strip()) <= 12 or len(candidate.split()) <= 3)
             else rescue_floor
         )
         return _attempt(
@@ -5904,6 +5909,7 @@ def render_text_in_bubble(
     page_height: int | None = None,
     min_stroke: int = 1,
     bg_image: NDArray | None = None,
+    luma_mask: NDArray | None = None,
 ) -> tuple[NDArray, bool]:
     """Render ``text`` inside a segmented balloon interior.
 
@@ -5950,7 +5956,16 @@ def render_text_in_bubble(
     # source lettering was clearly coloured and still contrasts.
     luma_source = bg_image if bg_image is not None else image
     crop = luma_source[bubble_y : bubble_y + bh, bubble_x : bubble_x + bw]
-    paper = crop[inside] if crop.shape[:2] == inside.shape else crop.reshape(-1, 3)
+    sample_mask = inside
+    if luma_mask is not None and luma_mask.shape == inside.shape:
+        restricted = (luma_mask > 0) & inside
+        if np.any(restricted):
+            sample_mask = restricted
+    paper = (
+        crop[sample_mask]
+        if crop.shape[:2] == sample_mask.shape
+        else crop.reshape(-1, 3)
+    )
     paper_luma = float(np.mean(cv2.cvtColor(paper.reshape(-1, 1, 3), cv2.COLOR_BGR2GRAY)))
     fill = (0, 0, 0) if paper_luma > 140 else (255, 255, 255)
     if text_color is not None:

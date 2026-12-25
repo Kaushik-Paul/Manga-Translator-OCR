@@ -738,6 +738,27 @@ def finish_page(
                     rendered_pixel_mask=rendered_pixel_mask,
                 ):
                     rendered_result, did_render = art_result, True
+            if not did_render and unit.bubble is not None:
+                # Narrow wavy/vertical balloons holding an unbreakable long word
+                # (e.g. a proper name like ICHINOHARA) can fail both the strict
+                # interior fit and the box fallback.  Try the balloon's own full
+                # body width (then minimal collision-free horizontal steps) with
+                # a crisp outline before giving up and leaving Japanese behind.
+                rescue_result, rescue_did_render = _render_narrow_balloon_rescue(
+                    result=result,
+                    text=translated,
+                    unit=unit,
+                    units=units,
+                    unit_idx=unit_idx,
+                    renderable_unit_mask=renderable_unit_mask,
+                    rendered_pixel_mask=rendered_pixel_mask,
+                )
+                if rescue_did_render and not _render_collides_with_previous(
+                    rendered_result=rescue_result,
+                    result=result,
+                    rendered_pixel_mask=rendered_pixel_mask,
+                ):
+                    rendered_result, did_render = rescue_result, True
             if (
                 not did_render
                 and unit.style_hint != "sfx"
@@ -1279,6 +1300,68 @@ def _drawn_letter_size(drawn: np.ndarray, across: bool) -> int:
     return int(np.median(stats[:, side]))
 
 
+def _render_obstacle_mask(
+    page_shape: tuple[int, int],
+    unit: RenderTextUnit,
+    units: list[RenderTextUnit],
+    unit_idx: int,
+    renderable_unit_mask: list[bool],
+    rendered_pixel_mask: np.ndarray,
+    *,
+    preserve_own_glyphs: bool = True,
+) -> np.ndarray:
+    """Page-wide obstacle mask of rendered pixels and other balloons/regions."""
+    page_h, page_w = page_shape
+    obstacles = np.zeros((page_h, page_w), dtype=np.uint8)
+    for jdx, (other, ok) in enumerate(zip(units, renderable_unit_mask)):
+        if jdx == unit_idx or not ok:
+            continue
+        if other.bubble is not None:
+            ob = other.bubble
+            x1, y1 = max(0, ob.x - 6), max(0, ob.y - 6)
+            x2, y2 = min(page_w, ob.x + ob.w + 6), min(page_h, ob.y + ob.h + 6)
+            if x2 > x1 and y2 > y1:
+                sub = obstacles[y1:y2, x1:x2]
+                ox1, oy1 = max(0, ob.x), max(0, ob.y)
+                ox2, oy2 = min(page_w, ob.x + ob.w), min(page_h, ob.y + ob.h)
+                if ox2 > ox1 and oy2 > oy1:
+                    om = (
+                        ob.mask[oy1 - ob.y : oy2 - ob.y, ox1 - ob.x : ox2 - ob.x] > 0
+                    ).astype(np.uint8)
+                    om = cv2.dilate(om, np.ones((13, 13), np.uint8))
+                    sub[oy1 - y1 : oy2 - y1, ox1 - x1 : ox2 - x1] |= om
+        else:
+            r = other.region
+            x1, y1 = max(0, r.x - 6), max(0, r.y - 6)
+            x2, y2 = min(page_w, r.x + r.w + 6), min(page_h, r.y + r.h + 6)
+            if x2 > x1 and y2 > y1:
+                obstacles[y1:y2, x1:x2] = 1
+
+    # Never mask out our own source glyphs when a neighbour's dilation touched them.
+    region = unit.region
+    if (
+        preserve_own_glyphs
+        and region.mask is not None
+        and region.mask.shape[:2] == (region.h, region.w)
+    ):
+        rx1, ry1 = max(0, region.x), max(0, region.y)
+        rx2, ry2 = min(page_w, region.x + region.w), min(page_h, region.y + region.h)
+        if rx2 > rx1 and ry2 > ry1:
+            own = (
+                region.mask[
+                    ry1 - region.y : ry2 - region.y, rx1 - region.x : rx2 - region.x
+                ]
+                > 0
+            )
+            obstacles[ry1:ry2, rx1:rx2][own] = 0
+
+    if np.any(rendered_pixel_mask):
+        obstacles |= cv2.dilate(
+            (rendered_pixel_mask > 0).astype(np.uint8), np.ones((15, 15), np.uint8)
+        )
+    return obstacles
+
+
 def _render_art_dialogue(
     *,
     result: np.ndarray,
@@ -1305,43 +1388,14 @@ def _render_art_dialogue(
         center = (region.x + region.w // 2, region.y + region.h // 2)
     gx, gy = center
 
-    # Page-wide obstacle mask: rendered text + all other balloons/regions.
-    obstacles = np.zeros((page_h, page_w), dtype=np.uint8)
-    if np.any(rendered_pixel_mask):
-        obstacles |= cv2.dilate(
-            (rendered_pixel_mask > 0).astype(np.uint8), np.ones((15, 15), np.uint8)
-        )
-    for jdx, (other, ok) in enumerate(zip(units, renderable_unit_mask)):
-        if jdx == unit_idx or not ok:
-            continue
-        if other.bubble is not None:
-            ob = other.bubble
-            x1, y1 = max(0, ob.x - 6), max(0, ob.y - 6)
-            x2, y2 = min(page_w, ob.x + ob.w + 6), min(page_h, ob.y + ob.h + 6)
-            if x2 > x1 and y2 > y1:
-                sub = obstacles[y1:y2, x1:x2]
-                ox1, oy1 = max(0, ob.x), max(0, ob.y)
-                ox2, oy2 = min(page_w, ob.x + ob.w), min(page_h, ob.y + ob.h)
-                if ox2 > ox1 and oy2 > oy1:
-                    om = (
-                        ob.mask[oy1 - ob.y : oy2 - ob.y, ox1 - ob.x : ox2 - ob.x] > 0
-                    ).astype(np.uint8)
-                    om = cv2.dilate(om, np.ones((13, 13), np.uint8))
-                    sub[oy1 - y1 : oy2 - y1, ox1 - x1 : ox2 - x1] |= om
-        else:
-            r = other.region
-            x1, y1 = max(0, r.x - 6), max(0, r.y - 6)
-            x2, y2 = min(page_w, r.x + r.w + 6), min(page_h, r.y + r.h + 6)
-            if x2 > x1 and y2 > y1:
-                obstacles[y1:y2, x1:x2] = 1
-
-    # Never mask out our own source glyphs when a neighbour's dilation touched them.
-    if region.mask is not None and region.mask.shape[:2] == (region.h, region.w):
-        rx1, ry1 = max(0, region.x), max(0, region.y)
-        rx2, ry2 = min(page_w, region.x + region.w), min(page_h, region.y + region.h)
-        if rx2 > rx1 and ry2 > ry1:
-            own = region.mask[ry1 - region.y : ry2 - region.y, rx1 - region.x : rx2 - region.x] > 0
-            obstacles[ry1:ry2, rx1:rx2][own] = 0
+    obstacles = _render_obstacle_mask(
+        (page_h, page_w),
+        unit,
+        units,
+        unit_idx,
+        renderable_unit_mask,
+        rendered_pixel_mask,
+    )
 
     margin = 6
     min_font = bubble_min_font_size(page_h)
@@ -1476,6 +1530,125 @@ def _render_art_dialogue(
             )
             return drawn, True
 
+    return result, False
+
+
+def _render_narrow_balloon_rescue(
+    *,
+    result: np.ndarray,
+    text: str,
+    unit: RenderTextUnit,
+    units: list[RenderTextUnit],
+    unit_idx: int,
+    renderable_unit_mask: list[bool],
+    rendered_pixel_mask: np.ndarray,
+) -> tuple[np.ndarray, bool]:
+    """Last-resort balloon render when an unbreakable word exceeds the interior.
+
+    Starts by smoothing inward wavy notches across the balloon's own full
+    horizontal bounding box (pad=0), then steps outward horizontally by the
+    smallest collision-free margin while carving out other balloons, rendered
+    text, and panel borders.  Draws with a 2 px outline and samples paper luma
+    from the true balloon interior so text stays legible against the outline.
+    """
+    bubble = unit.bubble
+    if bubble is None or bubble.w < 12 or bubble.h < 12:
+        return result, False
+    page_h, page_w = result.shape[:2]
+    center = _region_glyph_center(unit.region)
+    if center is None:
+        center = (bubble.x + bubble.w // 2, bubble.y + bubble.h // 2)
+    gx, gy = center
+
+    obstacles = _render_obstacle_mask(
+        (page_h, page_w),
+        unit,
+        units,
+        unit_idx,
+        renderable_unit_mask,
+        rendered_pixel_mask,
+    )
+
+    row_w = np.sum(bubble.mask > 0, axis=1)
+    max_row_w = int(row_w.max()) if row_w.size else 0
+    if max_row_w == 0:
+        return result, False
+    wide_rows = row_w >= max(1, int(round(max_row_w * 0.55)))
+    if not np.any(wide_rows):
+        wide_rows = row_w > 0
+
+    margin = 4
+    by1 = max(0, bubble.y)
+    by2 = min(page_h, bubble.y + bubble.h)
+    bh = by2 - by1
+    if bh < 16:
+        return result, False
+    local_wide = wide_rows[by1 - bubble.y : by2 - bubble.y]
+    max_width = min(int(page_w * 0.28), bubble.w + 84)
+    max_font = _balloon_font_cap(unit, bubble, page_h)
+
+    for pad in (0, 6, 12, 20, 30, 42):
+        bx1 = max(margin, bubble.x - pad)
+        bx2 = min(page_w - margin, bubble.x + bubble.w + pad)
+        bw = bx2 - bx1
+        if bw < 16 or (pad > 0 and bw > max_width):
+            continue
+        cand = np.zeros((bh, bw), dtype=np.uint8)
+        own_mask = np.zeros((bh, bw), dtype=np.uint8)
+        ox1 = max(bx1, bubble.x)
+        ox2 = min(bx2, bubble.x + bubble.w)
+        if ox2 <= ox1:
+            continue
+        b_slice = bubble.mask[
+            by1 - bubble.y : by2 - bubble.y, ox1 - bubble.x : ox2 - bubble.x
+        ]
+        own_mask[:, ox1 - bx1 : ox2 - bx1] = (b_slice > 0).astype(np.uint8) * 255
+        cand[:, ox1 - bx1 : ox2 - bx1] = own_mask[:, ox1 - bx1 : ox2 - bx1]
+        cand[local_wide, :] = 255
+
+        free = (cand > 0) & (obstacles[by1:by2, bx1:bx2] == 0)
+        gutter = _panel_gutter_barrier(result[by1:by2, bx1:bx2])
+        if gutter is not None:
+            gutter[own_mask > 0] = 0
+            free &= gutter == 0
+        if int(np.count_nonzero(free)) < 64:
+            continue
+
+        lx = int(np.clip(gx - bx1, 0, bw - 1))
+        ly = int(np.clip(gy - by1, 0, bh - 1))
+        if not free[ly, lx]:
+            ys, xs = np.nonzero(free)
+            k = int(np.argmin((xs - lx) ** 2 + (ys - ly) ** 2))
+            lx, ly = int(xs[k]), int(ys[k])
+        _, labels = cv2.connectedComponents(free.astype(np.uint8), connectivity=4)
+        comp = (labels == labels[ly, lx]).astype(np.uint8) * 255
+        if cv2.countNonZero(comp) < 64:
+            continue
+
+        drawn, ok = render_text_in_bubble(
+            result,
+            text,
+            bx1,
+            by1,
+            comp,
+            max_font_size=max_font,
+            text_color=unit.text_color,
+            text_center=center,
+            page_height=page_h,
+            min_stroke=2,
+            luma_mask=own_mask,
+        )
+        if ok:
+            logger.debug(
+                "Narrow balloon rescue: pad=%d box=(%d,%d,%d,%d) text='%s'",
+                pad,
+                bx1,
+                by1,
+                bw,
+                bh,
+                " ".join(text.split())[:60],
+            )
+            return drawn, True
     return result, False
 
 
