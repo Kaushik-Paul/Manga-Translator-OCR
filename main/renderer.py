@@ -5879,6 +5879,22 @@ def _fit_text_in_bubble(
     found = _search_comfortable(clean)
     if found is None and "-" in clean:
         found = _search_comfortable(clean, split_hyphens=True)
+    elif (
+        found is not None
+        and "-" in clean
+        and bool(re.search(r"[A-Za-z]{2,}-[A-Za-z]{2,}", clean))
+    ):
+        split_found = _search_comfortable(clean, split_hyphens=True)
+        if split_found is not None:
+            cur_size = int(getattr(found[0], "size", 0))
+            split_size = int(getattr(split_found[0], "size", 0))
+            has_stutter_orphan = any(
+                re.fullmatch(r"[A-Za-z]-", ln.strip()) for ln in split_found[2][0]
+            )
+            if not has_stutter_orphan and split_size >= max(
+                cur_size + 3, int(round(cur_size * 1.2))
+            ):
+                found = split_found
     if found is None:
         # Before shrinking below the readable floor (or giving up), try
         # dropping leading/trailing flourishes ("...AGAIN?" -> "AGAIN?",
