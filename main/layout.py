@@ -1501,19 +1501,23 @@ def _mark_confirmed_balloons(
 def _recover_unmasked_balloon_ink(
     groups: list[TextGroup], image: NDArray, page_text_binary: NDArray
 ) -> None:
-    """Recover unmasked glyph strokes inside clean paper balloons before OCR.
+    """Recover unmasked glyph strokes inside clean/gradient balloons before OCR.
 
     The detector mask occasionally drops part of a balloon's text (futari/18:
-    orange `ーン` below `ピンポ`), leaving those characters out of OCR and
-    unerased below the English translation.  Inside a plain-paper balloon, any
-    isolated stroke matching the unit's ink colour and surrounded by paper is
-    added to the group's text mask (and its bubble footprint).
+    orange `ーン` below `ピンポ`; futari/45: blue `ン` in a lavender-gradient
+    balloon and pink `ッ` inside translucent balloons), leaving those
+    characters out of OCR and unerased below the English translation.  Inside
+    a plain-paper balloon (or a locally smooth gradient/translucent balloon
+    for chromatic ink), any isolated stroke matching the unit's ink colour and
+    surrounded by clean paper is added to the group's text mask (and its
+    bubble footprint).
     """
     if not groups:
         return
     page_h, page_w = image.shape[:2]
     erode7 = np.ones((7, 7), np.uint8)
     erode3 = np.ones((3, 3), np.uint8)
+    dilate9 = np.ones((9, 9), np.uint8)
     dilate11 = np.ones((11, 11), np.uint8)
     for g in groups:
         b = g.bubble
@@ -1537,35 +1541,75 @@ def _recover_unmasked_balloon_ink(
         if int(np.count_nonzero(paper_sel)) < 30:
             continue
         paper_lab = np.median(lab[paper_sel], axis=0)
-        clean_ratio = float(
-            np.mean(np.linalg.norm(lab[paper_sel] - paper_lab, axis=1) < 22.0)
-        )
-        if clean_ratio < 0.85:
-            continue
+        global_dist = np.linalg.norm(lab - paper_lab, axis=2)
 
-        fg_in_tm = tm & (np.linalg.norm(lab - paper_lab, axis=2) > 25.0)
+        bg_k = min(31, max(15, int(round(min(b.w, b.h) * 0.25)) | 1))
+        bg_lab = cv2.cvtColor(cv2.medianBlur(roi, bg_k), cv2.COLOR_BGR2Lab).astype(
+            np.float32
+        )
+        local_dist = np.linalg.norm(lab - bg_lab, axis=2)
+
+        fg_in_tm = tm & (np.maximum(global_dist, local_dist) > 25.0)
         if int(np.count_nonzero(fg_in_tm)) < 20:
             continue
-        ink_lab = np.median(lab[fg_in_tm], axis=0)
+        chroma_map = np.hypot(lab[:, :, 1] - 128.0, lab[:, :, 2] - 128.0)
+        fg_chroma = fg_in_tm & (chroma_map >= 25.0)
+        if (
+            int(np.count_nonzero(fg_chroma)) >= 20
+            and int(np.count_nonzero(fg_chroma)) >= 0.25 * int(np.count_nonzero(fg_in_tm))
+        ):
+            ink_lab = np.median(lab[fg_chroma], axis=0)
+        else:
+            ink_lab = np.median(lab[fg_in_tm], axis=0)
         ink_chroma = float(np.hypot(ink_lab[1] - 128.0, ink_lab[2] - 128.0))
         chromatic = ink_chroma >= 25.0
 
+        # Exclude unmasked strokes of the same ink colour when measuring paper
+        # flatness so a large missed character (e.g. futari/45's blue ン) does
+        # not make a smooth balloon look noisy.
+        ink_dist = np.linalg.norm(lab - ink_lab, axis=2)
+        non_ink_paper = paper_sel & ~(
+            cv2.dilate((ink_dist < 32.0).astype(np.uint8), dilate9) > 0
+        )
+        flat_sel = non_ink_paper if int(np.count_nonzero(non_ink_paper)) >= 30 else paper_sel
+        global_clean = float(np.mean(global_dist[flat_sel] < 22.0))
+        plain_paper = global_clean >= 0.85
+        if not plain_paper:
+            if not chromatic:
+                continue
+            local_clean = float(np.mean(local_dist[flat_sel] < 18.0))
+            local_p75 = float(np.percentile(local_dist[flat_sel], 75))
+            if local_clean < 0.80 or local_p75 > 12.0:
+                continue
+
         other_text = page_text & ~tm
         if chromatic:
-            # Unmasked coloured glyphs can indent the flood fill; search the
-            # inset bubble box and rely on the surrounding paper ring to reject
-            # art outside the balloon outline.
-            search = np.zeros((b.h, b.w), dtype=bool)
-            margin = min(6, max(2, min(b.w, b.h) // 16))
-            search[margin : b.h - margin, margin : b.w - margin] = True
+            if plain_paper:
+                # Unmasked coloured glyphs can indent the flood fill; search the
+                # inset bubble box and rely on the surrounding paper ring to reject
+                # art outside the balloon outline.
+                search = np.zeros((b.h, b.w), dtype=bool)
+                margin = min(6, max(2, min(b.w, b.h) // 16))
+                search[margin : b.h - margin, margin : b.w - margin] = True
+            else:
+                # Translucent/gradient balloons over art: stay strictly inside
+                # the segmented balloon interior so coloured art is never grabbed.
+                search = b.mask > 0
             min_ring_paper = 0.55
-            edge_band = None
+            edge_band = ~(cv2.erode(search.astype(np.uint8), erode3) > 0)
+            cand = (
+                (ink_dist < 32.0)
+                & (chroma_map >= max(25.0, ink_chroma * 0.5))
+                & search
+                & ~other_text
+                & ~tm
+            )
         else:
             search = inside
             min_ring_paper = 0.70
             edge_band = ~(cv2.erode(inside.astype(np.uint8), erode3) > 0)
+            cand = (ink_dist < 32.0) & search & ~other_text
 
-        cand = (np.linalg.norm(lab - ink_lab, axis=2) < 32.0) & search & ~other_text
         count, labels, stats, _ = cv2.connectedComponentsWithStats(
             cand.astype(np.uint8), connectivity=8
         )
@@ -1573,22 +1617,35 @@ def _recover_unmasked_balloon_ink(
         added_count = 0
         for c in range(1, count):
             cx, cy, cw, ch, area = (int(v) for v in stats[c])
-            if area < 40 or min(cw, ch) < 5:
-                continue
             piece = labels == c
-            if np.any(piece & tm):
-                continue
+            if chromatic:
+                in_bubble = float(np.mean(b.mask[piece] > 0)) >= 0.70
+                if in_bubble:
+                    if area < 16 or min(cw, ch) < 4:
+                        continue
+                elif area < 40 or min(cw, ch) < 5:
+                    continue
+            else:
+                if area < 40 or min(cw, ch) < 5:
+                    continue
+                if np.any(piece & tm):
+                    continue
             if edge_band is not None and np.any(piece & edge_band):
                 continue
             piece_u8 = piece.astype(np.uint8)
             ring = (cv2.dilate(piece_u8, dilate11) > 0) & ~(
                 cv2.dilate(piece_u8, erode3) > 0
             )
+            if chromatic:
+                ring &= ~tm & ~cand
             if not np.any(ring):
                 continue
-            ring_clean = float(
-                np.mean(np.linalg.norm(lab[ring] - paper_lab, axis=1) < 28.0)
-            )
+            if plain_paper:
+                ring_clean = float(np.mean(global_dist[ring] < 28.0))
+            else:
+                ring_clean = float(
+                    np.mean((global_dist[ring] < 28.0) | (local_dist[ring] < 22.0))
+                )
             if ring_clean < min_ring_paper:
                 continue
             added_mask[piece] = 255
