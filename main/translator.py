@@ -6,9 +6,10 @@ from dataclasses import dataclass
 import logging
 import re
 import time
+import unicodedata
 
 from .config import settings
-from .model_client import call_translation_model
+from .model_client import TruncatedResponseError, call_translation_model
 
 logger = logging.getLogger(__name__)
 
@@ -324,6 +325,24 @@ def translate_texts(
             if cast:
                 logger.debug("Translation %s", cast[:300])
             break
+        except TruncatedResponseError as e:
+            logger.warning(
+                "Translation attempt %d/%d truncated (finish_reason=%s): %s",
+                attempt + 1,
+                max_retries,
+                e.finish_reason,
+                e,
+            )
+            if attempt < max_retries - 1:
+                time.sleep(2 ** attempt)
+            else:
+                # Keep lines completed before the cutoff; drop the truncated
+                # last line so the repair pass re-translates it and any tail.
+                translated_map = _parse_numbered_response(
+                    e.partial_text, len(indexed_texts)
+                )
+                if translated_map:
+                    translated_map.pop(max(translated_map), None)
         except Exception as e:
             logger.warning(
                 "Translation attempt %d/%d failed: %s", attempt + 1, max_retries, e
@@ -371,7 +390,7 @@ def translate_texts(
         repair_count = len(repair_lines)
         repair_message = _glossary_section(glossary) + (
             f"These {lang_name} manga lines failed to translate on the first pass "
-            f"(missing, garbled, romaji, or still in Japanese). Translate each one "
+            f"(missing, truncated, garbled, romaji, or still in Japanese). Translate each one "
             f"into natural English. Reply with exactly {repair_count} numbered "
             f"line{'s' if repair_count != 1 else ''}, [1] to [{repair_count}].\n\n"
             + "\n".join(repair_lines)
@@ -398,6 +417,35 @@ def translate_texts(
                     if fixed and not _needs_repair_translation(src_text, fixed, constraint):
                         translated_map[mapped_idx] = fixed
                 break
+            except TruncatedResponseError as e:
+                if attempt < max_retries - 1:
+                    logger.warning(
+                        "Repair translation attempt %d/%d truncated: %s",
+                        attempt + 1,
+                        max_retries,
+                        e,
+                    )
+                    time.sleep(2 ** attempt)
+                else:
+                    logger.warning("Repair translation pass truncated: %s", e)
+                    repaired_map = _parse_numbered_response(
+                        e.partial_text, len(repair_candidates)
+                    )
+                    if repaired_map:
+                        repaired_map.pop(max(repaired_map), None)
+                    for repair_idx, (mapped_idx, orig_idx, src_text) in enumerate(
+                        repair_candidates
+                    ):
+                        fixed = repaired_map.get(repair_idx, "").strip()
+                        constraint = (
+                            constraints[orig_idx]
+                            if constraints is not None and orig_idx < len(constraints)
+                            else None
+                        )
+                        if fixed and not _needs_repair_translation(
+                            src_text, fixed, constraint
+                        ):
+                            translated_map[mapped_idx] = fixed
             except Exception as e:
                 if attempt < max_retries - 1:
                     logger.warning(
@@ -651,6 +699,9 @@ def _needs_repair_translation(
     # Suspiciously short translation for long source text
     if len(src) >= 8 and len(tgt) <= 1:
         return True
+    # Mid-word truncated translation (e.g. "YOUR PUSSY IS CL", "... MY B")
+    if _looks_truncated_translation(src, tgt):
+        return True
     # Generic safety net: if the translation is predominantly ASCII English
     # (>60% ASCII letters) and has reasonable length, trust it even if other
     # heuristics might have flagged it. This prevents false positives on
@@ -801,6 +852,128 @@ def _parse_numbered_response(response: str, expected_count: int) -> dict[int, st
             result[idx] = line
 
     return result
+
+
+_LETTER_QUALIFIERS = {
+    "plan", "class", "type", "rank", "grade", "room", "size", "cup",
+    "option", "part", "section", "team", "group", "floor", "building",
+    "vitamin", "blood", "model", "series", "tier", "block", "zone",
+    "gate", "side", "point", "level", "stage", "phase", "route", "line",
+    "track", "door", "seat", "row", "column", "form", "set", "case",
+    "test", "unit", "file", "code", "list", "mark", "spot", "wing",
+    "ward", "hall", "lane", "exit", "lot", "bay", "pier", "deck",
+    "letter", "number", "no", "channel", "ch", "studio", "course",
+}
+
+_VALID_VOWELLESS_EXACT = {
+    "hm", "hmm", "hmmm", "mhm", "mm", "mmm", "mmh", "mmph", "mph",
+    "ngh", "nngh", "nnn", "shh", "shhh", "tch", "tchk", "tsk",
+    "hmph", "hmpf", "pff", "pfft", "grr", "grrr", "brr", "brrr",
+    "zzz", "psst", "nth", "cwt", "crwth",
+    "tv", "cd", "dvd", "pc", "dj", "mc", "hr", "pr", "mr", "ms", "dr",
+    "jr", "sr", "vs", "pm", "km", "cm", "kg", "mg", "ml", "hp", "mp",
+    "xp", "lv", "id", "ip", "uk", "us", "jp", "ng", "bg", "cg", "fx",
+    "sf", "bl", "gl", "sm", "ol", "jk", "jd", "jc", "js", "av", "vr",
+    "gg", "wp", "dm", "mv", "pv", "tv", "sns", "npc", "rpg", "fps",
+    "gps", "sms", "mms", "pdf", "png", "jpg", "gif", "mp3", "mp4",
+}
+
+_VALID_VOWELLESS_COLLAPSED = {
+    "hm", "mhm", "mh", "m", "mph", "ngh", "n", "tch", "tsk",
+    "hmph", "hmpf", "pft", "pst", "bz",
+}
+
+_VALID_TWO_LETTER_WORDS = {
+    # Standard English 2-letter words
+    "am", "an", "as", "at", "be", "bi", "by", "do", "go", "he", "hi",
+    "if", "in", "is", "it", "me", "my", "no", "of", "oh", "ok", "on",
+    "or", "ox", "so", "to", "up", "us", "we",
+    # Common manga interjections, moans, and slang
+    "ah", "aw", "eh", "er", "ew", "ha", "hm", "ho", "hu", "la", "lo",
+    "ma", "mm", "mu", "na", "nu", "oo", "ow", "oy", "pa", "uh", "um",
+    "un", "ur", "ya", "ye", "yo", "za",
+    # Common 2-letter abbreviations/nouns
+    "ad", "ai", "av", "bg", "bl", "cd", "cg", "cm", "dj", "dr", "ex",
+    "fx", "gg", "gl", "hp", "hr", "id", "ip", "jc", "jd", "jk", "jp",
+    "jr", "js", "kg", "km", "lv", "mc", "mg", "ml", "mp", "mr", "ms",
+    "ng", "ol", "pc", "pm", "pr", "sf", "sm", "sr", "tv", "uk", "us",
+    "vr", "vs", "wp", "xp", "iq", "eq", "ko", "no",
+}
+
+_BAD_FINAL_DOUBLES = ("bb", "cc", "jj", "kk", "pp", "qq", "vv", "ww")
+_VALID_FINAL_DOUBLES = {"app", "ebb", "lapp", "schlepp"}
+_VALID_QJV_ENDINGS = {"rev", "gov", "dev", "suv", "raj", "haj", "iq", "faq", "shiv", "slav", "improv"}
+_SRC_SENTENCE_END_RE = re.compile(r"[！？!?。…．・]+$")
+
+
+def _looks_truncated_translation(source: str, translated: str) -> bool:
+    """True when `translated` cuts off abruptly mid-word without closing punctuation.
+
+    Upstream LLMs occasionally end a numbered line mid-word on explicit or long
+    dialogue (e.g. "AMAZING!! YOUR PUSSY IS CL", "... AHH... MY B"), even with
+    finish_reason="stop".  Intentional manga stutters always end in "-" or "...".
+    """
+    tgt = translated.strip()
+    if not tgt or not (tgt[-1].isascii() and tgt[-1].isalpha()):
+        return False
+
+    words = tgt.split()
+    if len(words) < 2:
+        return False
+
+    last_raw = words[-1]
+    if not (last_raw.isascii() and last_raw.isalpha()):
+        return False
+
+    last = last_raw.lower()
+    src_nfkc = unicodedata.normalize("NFKC", source)
+    src_ascii_tokens = {tok.lower() for tok in re.findall(r"[A-Za-z]+", src_nfkc)}
+    if last in src_ascii_tokens:
+        return False
+
+    prev_clean = words[-2].lower().strip(".,;:!?-~'\"()")
+
+    # 1. Bare single-letter trailing word ("... MY B", "IT'S A")
+    if len(last) == 1:
+        if last == "i":
+            return False
+        if prev_clean in _LETTER_QUALIFIERS:
+            return False
+        return True
+
+    # 2. Bare vowelless consonant cluster ("YOUR PUSSY IS CL", "STOP TH")
+    if not any(ch in "aeiouy" for ch in last):
+        if last in _VALID_VOWELLESS_EXACT:
+            return False
+        if len(last) >= 3 and _collapse_repeats(last) in _VALID_VOWELLESS_COLLAPSED:
+            return False
+        if len(last) >= 3 and last.startswith("sh") and set(last[1:]) == {"h"}:
+            return False
+        if len(last) >= 3 and last.startswith("gr") and set(last[1:]) == {"r"}:
+            return False
+        if len(last) >= 3 and set(last) in ({"z"}, {"m"}, {"n"}):
+            return False
+        return True
+
+    # 3. Bare 2-letter non-word on a longer punctuated Japanese sentence
+    #    ("... MY BA", "GONNA CU", "KEEP PU")
+    src_core = re.sub(r"[．。、・…‥\s\.\!\?！？♡♪～〜＊＾「」『』（）ッ♥]", "", source)
+    if (
+        len(last) == 2
+        and last not in _VALID_TWO_LETTER_WORDS
+        and len(src_core) >= 8
+        and _SRC_SENTENCE_END_RE.search(source.strip()) is not None
+    ):
+        return True
+
+    # 4. Impossible word-final doubled consonants ("THROBB", "STOPP") or q/j/v
+    if len(last) >= 3:
+        if last.endswith(_BAD_FINAL_DOUBLES) and last not in _VALID_FINAL_DOUBLES:
+            return True
+        if last[-1] in {"q", "j", "v"} and last not in _VALID_QJV_ENDINGS:
+            return True
+
+    return False
 
 
 def _looks_like_refusal_text(text: str) -> bool:

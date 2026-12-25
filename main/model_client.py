@@ -27,6 +27,15 @@ _TRANSLATION_HTTP_TIMEOUT = httpx.Timeout(
 )
 
 
+class TruncatedResponseError(ValueError):
+    """Raised when the translation API stops early (e.g. length or content_filter)."""
+
+    def __init__(self, message: str, partial_text: str, finish_reason: str) -> None:
+        super().__init__(message)
+        self.partial_text = partial_text
+        self.finish_reason = finish_reason
+
+
 def call_translation_model(
     model: str,
     user_message: str,
@@ -103,15 +112,30 @@ def call_translation_model(
     if not choices:
         raise ValueError("No choices returned from translation API.")
 
-    message = choices[0].get("message", {})
+    choice = choices[0]
+    finish_reason_raw = choice.get("finish_reason")
+    finish_reason = (
+        finish_reason_raw.strip().lower()
+        if isinstance(finish_reason_raw, str)
+        else ""
+    )
+    message = choice.get("message", {})
     text = _coerce_message_content(message.get("content", "")).strip()
     if not text:
         raise ValueError("Translation API returned empty translation content.")
+    if finish_reason and finish_reason not in {"stop", "end_turn"}:
+        raise TruncatedResponseError(
+            f"Translation API response truncated (finish_reason={finish_reason!r}) "
+            f"for call #{call_id}: {_truncate_for_log(text, limit=120)}",
+            partial_text=text,
+            finish_reason=finish_reason,
+        )
 
     logger.debug(
-        "Translation received from API #%d (%d chars, %.2fs total).",
+        "Translation received from API #%d (%d chars, finish_reason=%s, %.2fs total).",
         call_id,
         len(text),
+        finish_reason or "unknown",
         time.monotonic() - call_started_at,
     )
     return text
