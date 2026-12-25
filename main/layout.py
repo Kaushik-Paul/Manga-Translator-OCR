@@ -281,7 +281,18 @@ def _flood_fills_for_components(
         covered = float(np.count_nonzero(fill.mask[ly1:ly2, lx1:lx2])) / text_box_area
         glyph_footprint = int(np.count_nonzero(own_d & fill.mask))
         fill_area = fill.area
-        if covered < 0.7 or fill_area < max(text_box_area * 1.08, glyph_footprint * 1.25):
+        # Tight multi-column balloons (e.g. almarosso/30's squiggly
+        # あれ…はいる…は…) trim the four rectangular corners of text_box_area, so
+        # fill_area can sit around 1.00-1.07x text_box_area while still holding
+        # far more paper than glyphs (>= 1.5x glyph_footprint).
+        min_box_factor = (
+            0.95
+            if covered >= 0.80 and fill_area >= glyph_footprint * 1.5
+            else 1.08
+        )
+        if covered < 0.7 or fill_area < max(
+            text_box_area * min_box_factor, glyph_footprint * 1.25
+        ):
             fill.valid = False
         elif fill_area > text_box_area * (10 if require_paper else 14) or (
             fill_area > page_h * page_w * 0.08
@@ -577,12 +588,17 @@ def group_text_by_bubbles(
                 best_d = float("inf")
                 for root in roots:
                     rf = all_fills[root]
-                    rx1, ry1 = rf.x, rf.y
-                    rx2, ry2 = rf.x + rf.mask.shape[1], rf.y + rf.mask.shape[0]
+                    rys, rxs = np.nonzero(rf.mask)
+                    if rys.size == 0:
+                        continue
+                    rx1 = rf.x + int(rxs.min())
+                    ry1 = rf.y + int(rys.min())
+                    rx2 = rf.x + int(rxs.max()) + 1
+                    ry2 = rf.y + int(rys.max()) + 1
                     dx = max(rx1 - ccx, 0.0, ccx - rx2)
                     dy = max(ry1 - ccy, 0.0, ccy - ry2)
                     d_box = dx * dx + dy * dy
-                    max_reach = max(16.0, 0.12 * min(rf.mask.shape[1], rf.mask.shape[0]))
+                    max_reach = max(16.0, 0.12 * min(rx2 - rx1, ry2 - ry1))
                     if d_box > max_reach * max_reach:
                         continue
                     # When a loose glyph lies inside or on the edge of a lobe,
