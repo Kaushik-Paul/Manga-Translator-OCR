@@ -1230,12 +1230,26 @@ def _apply_bubble_boxes(
         hits.sort(key=lambda i: (not in_ellipse(i), boxes[i].w * boxes[i].h))
         best = hits[0]
         block = block_boxes[int(comp_block[cid])]
-        if block_share(best, block) < _CUT_BLOCK_SHARE:
+        best_share = block_share(best, block)
+        if best_share < _WHOLE_BLOCK_SHARE:
             for i in hits[1:]:
                 if (
-                    boxes[i].score > boxes[best].score
-                    and block_share(i, block) >= _WHOLE_BLOCK_SHARE
+                    boxes[i].score <= boxes[best].score
+                    or block_share(i, block) < _WHOLE_BLOCK_SHARE
                 ):
+                    continue
+                iw = max(
+                    0,
+                    min(boxes[best].x2, boxes[i].x2) - max(boxes[best].x1, boxes[i].x1),
+                )
+                ih = max(
+                    0,
+                    min(boxes[best].y2, boxes[i].y2) - max(boxes[best].y1, boxes[i].y1),
+                )
+                is_stray_nested = (
+                    iw * ih >= _STRAY_BOX_SHARE * boxes[best].w * boxes[best].h
+                )
+                if best_share < _CUT_BLOCK_SHARE or is_stray_nested:
                     logger.debug(
                         "Layout: balloon box %s cuts its text block; using %s.",
                         (boxes[best].x1, boxes[best].y1, boxes[best].x2, boxes[best].y2),
