@@ -4984,10 +4984,12 @@ _MAX_DESKEW_DEGREES = 40.0
 _MIN_DESKEW_ELONGATION = 4.0
 # The straightened reading must beat the plain one by this much.
 _DESKEW_CONFIDENCE_GAIN = 0.1
-# Only lines of text are read straightened.  A short slanted SFX is often one
-# piece of a bigger SFX (one "ドキ" of "ドキドキ"); reading it alone would
-# half erase the lettering, so it keeps its plain reading.
+# Only lines of text are read straightened for the general rule.  A short
+# slanted SFX is rescued only when its plain reading fell below the SFX floor
+# and the straightened katakana/effect reading clears it by at least this much.
 _MIN_DESKEW_READING_CHARS = 5
+_DESKEW_SFX_CONFIDENCE_GAIN = 0.03
+_MIN_DESKEW_SFX_CHARS = 2
 
 
 def _text_block_tilt(mask: np.ndarray) -> float | None:
@@ -5213,11 +5215,7 @@ def _run_batched_ocr(
                     prev = best_balloon.get(task_idx)
                     if prev is None or straight.confidence > prev[0]:
                         best_balloon[task_idx] = (straight.confidence, straight)
-            elif (
-                len(_reading_core(straight.text)) >= _MIN_DESKEW_READING_CHARS
-                and straight.confidence is not None
-                and straight.confidence >= base_conf + _DESKEW_CONFIDENCE_GAIN
-            ):
+            elif _should_keep_deskewed_reading(reading, straight):
                 chosen[task_idx] = (straight, service_error, views_agree)
                 tilts[task_idx] = tilt
         for task_idx, (_, straight) in best_balloon.items():
@@ -5243,6 +5241,52 @@ def _run_batched_ocr(
     return results
 
 
+def _is_katakana_char(ch: str) -> bool:
+    code = ord(ch)
+    return 0x30A1 <= code <= 0x30FA
+
+
+def _should_keep_deskewed_reading(reading: OCRReading, straight: OCRReading) -> bool:
+    """True when a straightened OCR reading clearly beats the plain one.
+
+    For longer text (>= 5 core chars, e.g. slanted signs/covers), requires a
+    +0.10 confidence jump.  For short slanted SFX whose plain reading fell
+    below the lettering confidence floor (e.g. dotei2/14's 33-deg スリ… read
+    plain as んぃ… at 0.70 and upright as スリ… at 0.74), keep the upright
+    reading when it clears the floor with >= 2 core kana that are pure
+    katakana or effect-shaped (guarding against random short hiragana guesses
+    like この/そう on rotated art).
+    """
+    if straight.confidence is None:
+        return False
+    base_confidence = reading.confidence if reading.confidence is not None else 0.0
+    straight_text = straight.text.strip()
+    core = _reading_core(straight_text)
+    if (
+        len(core) >= _MIN_DESKEW_READING_CHARS
+        and straight.confidence >= base_confidence + _DESKEW_CONFIDENCE_GAIN
+    ):
+        return True
+    if (
+        len(core) >= _MIN_DESKEW_SFX_CHARS
+        and base_confidence < _lettering_floor(reading.text.strip())
+        and straight.confidence >= _lettering_floor(straight_text)
+        and straight.confidence >= base_confidence + _DESKEW_SFX_CONFIDENCE_GAIN
+    ):
+        clean = "".join(straight_text.split())
+        _, kana_count, kanji_count, _ = _script_profile(clean)
+        is_pure_katakana = (
+            kana_count > 0
+            and kanji_count == 0
+            and all(_is_katakana_char(ch) for ch in core)
+        )
+        if is_pure_katakana or _is_effect_like_source(
+            clean, kana_count=kana_count, kanji_count=kanji_count
+        ):
+            return True
+    return False
+
+
 def _deskewed_reading(
     ocr_engine, region: TextRegion, reading: OCRReading
 ) -> tuple[OCRReading, float | None]:
@@ -5259,12 +5303,7 @@ def _deskewed_reading(
         _rotate_expanded(region.cropped, tilt, cv2.BORDER_REPLICATE),
         _rotate_expanded(region.mask, tilt, cv2.BORDER_CONSTANT),
     )
-    base_confidence = reading.confidence if reading.confidence is not None else 0.0
-    if (
-        len(_reading_core(straight.text)) < _MIN_DESKEW_READING_CHARS
-        or straight.confidence is None
-        or straight.confidence < base_confidence + _DESKEW_CONFIDENCE_GAIN
-    ):
+    if not _should_keep_deskewed_reading(reading, straight):
         logger.debug(
             "  Text at (%d,%d) tilted %.0f deg; straightened reading not surer (conf=%s): '%s'",
             region.x,
