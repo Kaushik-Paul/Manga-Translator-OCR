@@ -584,6 +584,17 @@ def finish_page(
     ):
         if can_render and unit.bubble is not None:
             bubble = unit.bubble
+            avoid = bubble_avoid.get(unit_idx)
+            prev_local = rendered_pixel_mask[
+                bubble.y : bubble.y + bubble.h, bubble.x : bubble.x + bubble.w
+            ]
+            if np.any(prev_local):
+                prev_dilated = cv2.dilate(prev_local, np.ones((5, 5), np.uint8))
+                avoid = (
+                    prev_dilated
+                    if avoid is None
+                    else np.maximum(avoid, prev_dilated)
+                )
             rendered_result, did_render = render_text_in_bubble(
                 result,
                 translated,
@@ -592,10 +603,14 @@ def finish_page(
                 bubble.mask,
                 max_font_size=_balloon_font_cap(unit, bubble, image.shape[0]),
                 text_color=unit.text_color,
-                avoid_mask=bubble_avoid.get(unit_idx),
+                avoid_mask=avoid,
                 text_center=_region_glyph_center(unit.region),
             )
-            if did_render:
+            if did_render and not _render_collides_with_previous(
+                rendered_result=rendered_result,
+                result=result,
+                rendered_pixel_mask=rendered_pixel_mask,
+            ):
                 rendered_units += 1
                 changed = np.any(rendered_result != result, axis=2)
                 rendered_pixel_mask[changed] = 255
@@ -1067,14 +1082,13 @@ def _render_collides_with_balloons(
     unit_idx: int,
     renderable_unit_mask: list[bool],
 ) -> bool:
-    """Return True when balloon-less lettering draws onto another unit's balloon.
+    """Return True when a box render draws onto another unit's balloon.
 
-    ``render_text_on_image`` runs before ``_render_art_dialogue`` and does not
-    know about neighbouring balloon masks; catching overlaps here routes art
-    dialogue to ``_render_art_dialogue``, which carves out every balloon.
+    ``render_text_on_image`` runs for balloon-less lettering and for balloon
+    units whose bubble render fell back to the box renderer; catching overlaps
+    with any other unit's balloon keeps sibling balloons from overwriting each
+    other and routes art dialogue to ``_render_art_dialogue``.
     """
-    if unit.bubble is not None:
-        return False
     changed = np.any(rendered_result != result, axis=2)
     new_count = int(np.count_nonzero(changed))
     if new_count == 0:
