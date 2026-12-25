@@ -282,6 +282,8 @@ def prepare_page(
         )
         if in_confirmed_balloon:
             floor = _MIN_BALLOON_OCR_CONFIDENCE
+        elif _is_digit_kana_sfx(text):
+            floor = _MIN_DIGIT_KANA_SFX_OCR_CONFIDENCE
         elif views_agree:
             floor = _MIN_AGREED_LETTERING_OCR_CONFIDENCE
         else:
@@ -5730,6 +5732,13 @@ _MIN_LONG_LETTERING_OCR_CONFIDENCE = 0.60
 # need this much: wrong SFX reads reached 0.71, correct ones without agreeing
 # views 0.72+ (see _lettering_floor).
 _MIN_SFX_OCR_CONFIDENCE = 0.72
+# Handwritten B&W panting SFX on art can misread kana strokes as digits
+# (e.g. almarosso/30's ハヘッ -> １１ヘッ at conf=0.81 -> "ELEVEN-HEH").  Short
+# non-balloon readings mixing only digits and kana need near-certain confidence.
+_MIN_DIGIT_KANA_SFX_OCR_CONFIDENCE = 0.92
+_DIGIT_KANA_SFX_RE = re.compile(
+    r"^(?=.*[0-9０-９])(?=.*[ぁ-んァ-ヶー])[0-9０-９ぁ-んァ-ヶー]+$"
+)
 _MAX_SFX_READING_CHARS = 4
 # Inside balloons dialogue reads at 0.77+ on the test pages; a short reading
 # below this is lettering on the art that a balloon estimate took in
@@ -6031,6 +6040,12 @@ def _is_unsure_lettering_reading(
     return confidence < min(floor, _MIN_LONG_LETTERING_OCR_CONFIDENCE)
 
 
+def _is_digit_kana_sfx(text: str) -> bool:
+    """True for short non-balloon readings mixing only digits and kana."""
+    core = _reading_core(text)
+    return 0 < len(core) <= 6 and bool(_DIGIT_KANA_SFX_RE.match(core))
+
+
 def _lettering_floor(text: str) -> float:
     """Confidence floor for a single-view reading of lettering on the art.
 
@@ -6038,6 +6053,8 @@ def _lettering_floor(text: str) -> float:
     in at 0.60-0.71 (ぬぷっ as あぶっ, ずにゅう as いくらい), while correct
     SFX reads under 0.72 had views that agreed.
     """
+    if _is_digit_kana_sfx(text):
+        return _MIN_DIGIT_KANA_SFX_OCR_CONFIDENCE
     if 0 < len(_reading_core(text)) <= _MAX_SFX_READING_CHARS:
         return _MIN_SFX_OCR_CONFIDENCE
     return _MIN_LETTERING_OCR_CONFIDENCE
