@@ -682,8 +682,12 @@ def group_text_by_bubbles(
 # much more colourful (Lab chroma) than the text, and at least this colourful.
 _FOREIGN_CHROMA_GAP = 30.0
 _FOREIGN_MIN_CHROMA = 40.0
-# ...and when its largest piece is this many times the text's glyph size.
+# ...and when it includes a piece genuinely larger than dialogue glyphs in both
+# dimensions (a pair of vertically touching coloured emphasis glyphs in a
+# balloon like almarosso/12's セックスドラッグ has max(w,h) >= 2*glyph while
+# its narrow side stays 1x glyph size).
 _FOREIGN_SIZE_FACTOR = 2.0
+_FOREIGN_THICKNESS_FACTOR = 1.6
 
 
 def _without_colour_lettering(
@@ -725,8 +729,12 @@ def _without_colour_lettering(
     if sum(areas[c] for c in kept) < sum(areas[c] for c in foreign):
         return ids
     glyph = float(np.median([max(stats[c, 2], stats[c, 3]) for c in kept]))
-    biggest = max(max(stats[c, 2], stats[c, 3]) for c in foreign)
-    if biggest < _FOREIGN_SIZE_FACTOR * glyph:
+    has_big_sfx_piece = any(
+        max(stats[c, 2], stats[c, 3]) >= _FOREIGN_SIZE_FACTOR * glyph
+        and min(stats[c, 2], stats[c, 3]) >= _FOREIGN_THICKNESS_FACTOR * glyph
+        for c in foreign
+    )
+    if not has_big_sfx_piece:
         return ids
     logger.debug(
         "Layout: %d coloured lettering piece(s) left out of a balloon unit.", len(foreign)
