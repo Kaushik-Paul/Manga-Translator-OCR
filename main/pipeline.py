@@ -346,11 +346,14 @@ def prepare_page(
                     unit_region = _with_stray_marks(
                         image, text_mask, unit_region, group.bubble, text
                     )
-                elif style_hint == "dialogue" and _is_short_colored_lettering(
-                    text,
-                    unit_region
-                    if glyph_mask is None
-                    else _with_mask(unit_region, glyph_mask),
+                elif style_hint == "dialogue" and (
+                    _is_short_colored_lettering(
+                        text,
+                        unit_region
+                        if glyph_mask is None
+                        else _with_mask(unit_region, glyph_mask),
+                    )
+                    or _is_short_katakana_lettering(text)
                 ):
                     style_hint = "sfx"
             units.append(
@@ -373,9 +376,14 @@ def prepare_page(
             )
         else:
             style_hint = _infer_unit_style(text, ocr_region.w, ocr_region.h)
-            if style_hint == "dialogue" and _is_short_colored_lettering(
-                text,
-                ocr_region if glyph_mask is None else _with_mask(ocr_region, glyph_mask),
+            if style_hint == "dialogue" and (
+                _is_short_colored_lettering(
+                    text,
+                    ocr_region
+                    if glyph_mask is None
+                    else _with_mask(ocr_region, glyph_mask),
+                )
+                or _is_short_katakana_lettering(text)
             ):
                 style_hint = "sfx"
             units.append(
@@ -1220,6 +1228,17 @@ def _render_vertical_sfx(
     x1, y1 = max(0, int(region.x)), max(0, int(region.y))
     x2 = min(img_w, int(region.x + region.w))
     y2 = min(img_h, int(region.y + region.h))
+    # Derive the column box from the actual glyph footprint when available:
+    # _group_to_region pads crops (and clips at page edges like y=0), which can
+    # widen a tall column enough to drop its aspect below min_aspect.
+    if region.mask is not None and region.mask.shape[:2] == (region.h, region.w):
+        ys, xs = np.nonzero(region.mask > 0)
+        if xs.size > 0:
+            pad = 4
+            x1 = max(0, int(region.x + xs.min()) - pad)
+            y1 = max(0, int(region.y + ys.min()) - pad)
+            x2 = min(img_w, int(region.x + xs.max()) + 1 + pad)
+            y2 = min(img_h, int(region.y + ys.max()) + 1 + pad)
     col_w, col_h = x2 - x1, y2 - y1
     if col_w < 16 or col_h < col_w * min_aspect:
         return result, False
@@ -1265,7 +1284,7 @@ def _render_vertical_sfx(
 # The vertical render replaces a horizontal one whose letters are this many
 # times smaller.  A column only this much taller than wide qualifies: the
 # horizontal render exists, so the gain alone decides.
-_VERTICAL_SFX_GAIN = 1.8
+_VERTICAL_SFX_GAIN = 1.35
 _VERTICAL_SFX_PREFER_ASPECT = 1.6
 
 
@@ -5769,6 +5788,22 @@ def _balloon_font_cap(unit: RenderTextUnit, bubble: BubbleMask, page_h: int) -> 
     room = int(_BALLOON_FONT_SHARE * min(bubble.h, 1.5 * bubble.w))
     ceiling = int(bubble_min_font_size(page_h) * _BALLOON_FONT_MAX_FACTOR)
     return max(glyph_cap, min(room, ceiling))
+
+
+def _is_short_katakana_lettering(text: str) -> bool:
+    """Short pure-katakana lettering drawn straight on art is a sound effect.
+
+    Two-to-four character katakana SFX without small kana, prolongation marks,
+    or repeats (e.g. ビキ, スリ, ギシ, ゴク, ニヤ) would otherwise be tagged as
+    dialogue, skipping refined lettering erasure and vertical SFX rendering.
+    """
+    clean = "".join(text.split())
+    if not clean or any(c in clean for c in "。！？?!、,"):
+        return False
+    core = _reading_core(clean)
+    if not 2 <= len(core) <= 4:
+        return False
+    return all(_is_katakana_char(ch) for ch in core)
 
 
 def _is_short_colored_lettering(text: str, region: TextRegion) -> bool:
