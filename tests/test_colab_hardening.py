@@ -1,0 +1,484 @@
+"""Unit tests for Colab circuit breaker, zero-retry allocation, dispatcher, runner, and UI."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import threading
+import time
+import unittest
+from datetime import datetime, timezone
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+from colab_cli.client import (
+    AssignmentVariant,
+    ColabRequestError,
+    TooManyAssignmentsError,
+)
+from google.api_core.exceptions import NotFound
+
+from main.colab import pool, runner, space_dispatcher
+
+
+class _FakeBlob:
+    def __init__(self, store: dict[str, str], name: str) -> None:
+        self._store = store
+        self.name = name
+
+    def exists(self) -> bool:
+        return self.name in self._store
+
+    def download_as_text(self, encoding: str = "utf-8") -> str:
+        if self.name not in self._store:
+            raise NotFound(f"Blob not found: {self.name}")
+        return self._store[self.name]
+
+    def upload_from_string(self, data: str, content_type: str = "application/json") -> None:
+        self._store[self.name] = data
+
+    def upload_from_filename(self, filename: str) -> None:
+        self._store[self.name] = f"<file:{filename}>"
+
+    def delete(self) -> None:
+        if self.name not in self._store:
+            raise NotFound(f"Blob not found: {self.name}")
+        del self._store[self.name]
+
+
+class _FakeBucket:
+    def __init__(self) -> None:
+        self.store: dict[str, str] = {}
+
+    def blob(self, name: str) -> _FakeBlob:
+        return _FakeBlob(self.store, name)
+
+
+def _make_request_error(status_code: int, reason: str, body: str = "") -> ColabRequestError:
+    resp = SimpleNamespace(status_code=status_code, reason=reason, text=body)
+    req = SimpleNamespace(url="https://colab.research.google.com/tun/m/assign")
+    return ColabRequestError(
+        f"Failed to issue request POST /tun/m/assign: {reason}",
+        request=req,
+        response=resp,
+        response_body=body,
+    )
+
+
+def _make_gpu_assignment(endpoint: str = "m-s-shared-gpu") -> SimpleNamespace:
+    return SimpleNamespace(
+        endpoint=endpoint,
+        variant=AssignmentVariant.GPU,
+        runtime_proxy_info=SimpleNamespace(url="https://runtime.example", token="tok"),
+    )
+
+
+class TestColabCircuitBreakerAndPool(unittest.TestCase):
+    def setUp(self) -> None:
+        self.bucket = _FakeBucket()
+        self._saved_retries = os.environ.get("COLAB_CLI_ASSIGN_RETRIES")
+
+    def tearDown(self) -> None:
+        if self._saved_retries is None:
+            os.environ.pop("COLAB_CLI_ASSIGN_RETRIES", None)
+        else:
+            os.environ["COLAB_CLI_ASSIGN_RETRIES"] = self._saved_retries
+
+    def test_503_writes_refused_json_and_blocks_all_further_assigns(self) -> None:
+        client = MagicMock()
+        client.list_assignments.return_value = []
+        client.assign.side_effect = _make_request_error(
+            503, "Service Unavailable", '{"error": "capacity refused"}'
+        )
+
+        with patch.object(pool, "get_bucket", return_value=self.bucket):
+            with self.assertRaises(pool.ColabRefusedError) as ctx:
+                pool.discover_or_provision_vm(client, gpu="T4", high_mem=True)
+
+            # Exactly one assign attempt (no 5x retry, no high_mem=False fallback).
+            self.assertEqual(os.environ.get("COLAB_CLI_ASSIGN_RETRIES"), "0")
+            self.assertEqual(client.assign.call_count, 1)
+            self.assertEqual(client.list_assignments.call_count, 1)
+
+            # Shared GCS circuit breaker written with expected schema.
+            self.assertIn(pool.REFUSED_BLOB_PATH, self.bucket.store)
+            record = json.loads(self.bucket.store[pool.REFUSED_BLOB_PATH])
+            self.assertEqual(record["source"], "translator")
+            self.assertEqual(record["status_code"], 503)
+            self.assertTrue(record["timestamp"])
+            self.assertIn("503" if "503" in record["reason"] else "Service Unavailable", record["reason"])
+            self.assertEqual(ctx.exception.record["status_code"], 503)
+
+            # All further calls are blocked with 0 assign() and 0 list_assignments() calls.
+            with self.assertRaises(pool.ColabRefusedError):
+                pool.discover_or_provision_vm(client, gpu="T4", high_mem=True)
+
+            self.assertEqual(client.assign.call_count, 1)
+            self.assertEqual(client.list_assignments.call_count, 1)
+
+    def test_403_writes_refused_json_and_blocks_all_further_assigns(self) -> None:
+        client = MagicMock()
+        client.list_assignments.return_value = []
+        client.assign.side_effect = _make_request_error(
+            403, "Forbidden", '{"outcome": 5, "reason": "DENYLISTED"}'
+        )
+
+        with patch.object(pool, "get_bucket", return_value=self.bucket):
+            with self.assertRaises(pool.ColabRefusedError):
+                pool.discover_or_provision_vm(client, gpu="T4", high_mem=True)
+
+            self.assertEqual(client.assign.call_count, 1)
+            record = json.loads(self.bucket.store[pool.REFUSED_BLOB_PATH])
+            self.assertEqual(record["source"], "translator")
+            self.assertEqual(record["status_code"], 403)
+            self.assertIn("DENYLISTED", record["reason"])
+
+            with self.assertRaises(pool.ColabRefusedError):
+                pool.discover_or_provision_vm(client, gpu="L4", high_mem=False)
+
+            self.assertEqual(client.assign.call_count, 1)
+
+    def test_outcome_5_validation_error_writes_refused_json(self) -> None:
+        client = MagicMock()
+        client.list_assignments.return_value = []
+        client.assign.side_effect = ValueError(
+            "Validation error: {'outcome': 5, 'status': 'DENYLISTED'}"
+        )
+
+        with patch.object(pool, "get_bucket", return_value=self.bucket):
+            with self.assertRaises(pool.ColabRefusedError):
+                pool.discover_or_provision_vm(client, gpu="T4", high_mem=True)
+
+            self.assertEqual(client.assign.call_count, 1)
+            record = json.loads(self.bucket.store[pool.REFUSED_BLOB_PATH])
+            self.assertEqual(record["source"], "translator")
+            self.assertIn("outcome", record["reason"])
+
+    def test_412_rechecks_list_assignments_once_with_no_second_assign_and_attaches(self) -> None:
+        existing_vm = _make_gpu_assignment("m-s-from-colorizer")
+        client = MagicMock()
+        client.list_assignments.side_effect = [[], [existing_vm]]
+        client.assign.side_effect = TooManyAssignmentsError("HTTP 412 too many assignments")
+
+        fake_runtime = MagicMock()
+        with (
+            patch.object(pool, "get_bucket", return_value=self.bucket),
+            patch.object(pool.time, "sleep") as mock_sleep,
+            patch("colab_cli.runtime.ColabRuntime", return_value=fake_runtime),
+            patch.object(
+                pool,
+                "_inspect_vm_pool_state",
+                return_value={"managed": True, "stopping": False},
+            ),
+        ):
+            vm = pool.discover_or_provision_vm(client, gpu="T4", high_mem=True)
+
+        self.assertEqual(vm.endpoint, "m-s-from-colorizer")
+        self.assertFalse(vm.created)
+        self.assertEqual(client.assign.call_count, 1)
+        # Initial discovery + exactly one read-only recheck after 412.
+        self.assertEqual(client.list_assignments.call_count, 2)
+        mock_sleep.assert_called_once_with(5)
+        self.assertNotIn(pool.REFUSED_BLOB_PATH, self.bucket.store)
+
+    def test_412_without_existing_vm_raises_without_second_assign_or_refused_lock(self) -> None:
+        client = MagicMock()
+        client.list_assignments.side_effect = [[], []]
+        client.assign.side_effect = TooManyAssignmentsError("HTTP 412 too many assignments")
+
+        with (
+            patch.object(pool, "get_bucket", return_value=self.bucket),
+            patch.object(pool.time, "sleep") as mock_sleep,
+        ):
+            with self.assertRaises(RuntimeError) as ctx:
+                pool.discover_or_provision_vm(client, gpu="T4", high_mem=True)
+            self.assertNotIsInstance(ctx.exception, pool.ColabRefusedError)
+
+        self.assertEqual(client.assign.call_count, 1)
+        self.assertEqual(client.list_assignments.call_count, 2)
+        mock_sleep.assert_called_once_with(5)
+        self.assertNotIn(pool.REFUSED_BLOB_PATH, self.bucket.store)
+
+
+class TestSpaceColabDispatcher(unittest.TestCase):
+    def setUp(self) -> None:
+        self.bucket = _FakeBucket()
+
+    def test_dispatcher_stops_looping_on_colab_refused_error(self) -> None:
+        queue = MagicMock()
+        queue.requeue_stale_jobs.return_value = 0
+        queue.has_pending.return_value = True
+
+        dispatcher = space_dispatcher.SpaceColabDispatcher(queue)
+        dispatched_event = threading.Event()
+        assign_client = MagicMock()
+        assign_client.list_assignments.return_value = []
+
+        def _refuse_once(*args, **kwargs):
+            dispatched_event.set()
+            raise _make_request_error(503, "Service Unavailable")
+
+        assign_client.assign.side_effect = _refuse_once
+
+        with (
+            patch.object(pool, "get_bucket", return_value=self.bucket),
+            patch.object(space_dispatcher, "get_bucket", return_value=self.bucket),
+            patch.object(space_dispatcher, "has_colab_oauth_token", return_value=True),
+            patch.object(space_dispatcher, "build_colab_client", return_value=assign_client),
+            patch.object(space_dispatcher, "_upload_code_bundle", return_value="colab-queue/runtime/test.tar.gz"),
+            patch.object(space_dispatcher, "_ERROR_BACKOFF_SECONDS", 0.01),
+            patch.object(space_dispatcher, "_IDLE_POLL_SECONDS", 0.01),
+        ):
+            dispatcher.ensure_started()
+            try:
+                self.assertTrue(dispatched_event.wait(timeout=2.0))
+                # Wait long enough that an unpaused 10ms backoff loop would retry many times.
+                time.sleep(0.15)
+                self.assertTrue(dispatcher.is_paused)
+                self.assertEqual(assign_client.assign.call_count, 1)
+                self.assertIn(pool.REFUSED_BLOB_PATH, self.bucket.store)
+            finally:
+                dispatcher.stop()
+                if dispatcher._thread is not None:
+                    dispatcher._thread.join(timeout=2.0)
+
+    def test_clearing_lock_re_enables_dispatch(self) -> None:
+        pending_flag = {"pending": True}
+        queue = MagicMock()
+        queue.requeue_stale_jobs.return_value = 0
+        queue.has_pending.side_effect = lambda: pending_flag["pending"]
+
+        dispatcher = space_dispatcher.SpaceColabDispatcher(queue)
+        first_refusal = threading.Event()
+        second_success = threading.Event()
+
+        client = MagicMock()
+        client.list_assignments.return_value = []
+        call_num = {"n": 0}
+
+        def _assign_side_effect(*args, **kwargs):
+            call_num["n"] += 1
+            if call_num["n"] == 1:
+                first_refusal.set()
+                raise _make_request_error(503, "Service Unavailable")
+            return _make_gpu_assignment("m-s-recovered")
+
+        client.assign.side_effect = _assign_side_effect
+
+        fake_runtime = MagicMock()
+
+        def _exec_worker(*args, **kwargs):
+            pending_flag["pending"] = False
+            second_success.set()
+            return []
+
+        fake_runtime.execute_code.side_effect = _exec_worker
+
+        with (
+            patch.object(pool, "get_bucket", return_value=self.bucket),
+            patch.object(space_dispatcher, "get_bucket", return_value=self.bucket),
+            patch.object(space_dispatcher, "has_colab_oauth_token", return_value=True),
+            patch.object(space_dispatcher, "build_colab_client", return_value=client),
+            patch.object(space_dispatcher, "_upload_code_bundle", return_value="colab-queue/runtime/test.tar.gz"),
+            patch.object(space_dispatcher, "_ERROR_BACKOFF_SECONDS", 0.01),
+            patch.object(space_dispatcher, "_IDLE_POLL_SECONDS", 0.02),
+            patch("colab_cli.runtime.ColabRuntime", return_value=fake_runtime),
+            patch.object(pool, "_write_managed_marker"),
+        ):
+            dispatcher.ensure_started()
+            try:
+                self.assertTrue(first_refusal.wait(timeout=2.0))
+                time.sleep(0.08)
+                self.assertTrue(dispatcher.is_paused)
+                self.assertEqual(client.assign.call_count, 1)
+
+                # Notifying while lock still exists does not call Colab.
+                dispatcher.notify()
+                time.sleep(0.08)
+                self.assertTrue(dispatcher.is_paused)
+                self.assertEqual(client.assign.call_count, 1)
+
+                # Clearing the lock and resuming re-enables dispatch and completes the job.
+                self.assertTrue(pool.clear_colab_refusal())
+                self.assertIsNone(pool.get_colab_refusal())
+                dispatcher.resume()
+                self.assertTrue(second_success.wait(timeout=2.0))
+                self.assertFalse(dispatcher.is_paused)
+                self.assertEqual(client.assign.call_count, 2)
+            finally:
+                dispatcher.stop()
+                if dispatcher._thread is not None:
+                    dispatcher._thread.join(timeout=2.0)
+
+    def test_idle_dispatcher_does_not_poll_colab_apis(self) -> None:
+        queue = MagicMock()
+        queue.requeue_stale_jobs.return_value = 0
+        queue.has_pending.return_value = False
+
+        dispatcher = space_dispatcher.SpaceColabDispatcher(queue)
+        mock_build_client = MagicMock()
+
+        with (
+            patch.object(pool, "get_bucket", return_value=self.bucket),
+            patch.object(space_dispatcher, "has_colab_oauth_token", return_value=True),
+            patch.object(space_dispatcher, "build_colab_client", mock_build_client),
+            patch.object(space_dispatcher, "_IDLE_POLL_SECONDS", 0.01),
+        ):
+            dispatcher.ensure_started()
+            try:
+                time.sleep(0.1)
+                self.assertEqual(mock_build_client.call_count, 0)
+            finally:
+                dispatcher.stop()
+                if dispatcher._thread is not None:
+                    dispatcher._thread.join(timeout=2.0)
+
+
+class TestRunnerHardening(unittest.TestCase):
+    def setUp(self) -> None:
+        self.bucket = _FakeBucket()
+
+    def test_runner_single_gpu_sets_retries_zero_records_refusal_and_blocks_next_run(self) -> None:
+        failed_proc = subprocess.CompletedProcess(
+            args=["colab", "new"],
+            returncode=1,
+            stdout="",
+            stderr="Error: HTTP 503 Service Unavailable (outcome: 5)",
+        )
+        with (
+            patch.object(pool, "get_bucket", return_value=self.bucket),
+            patch.object(runner, "get_bucket", return_value=self.bucket),
+            patch.object(runner, "_find_colab_cli", return_value="/usr/bin/colab"),
+            patch.object(runner, "_upload_code_bundle", return_value="colab-queue/runtime/s.tar.gz"),
+            patch.object(runner.subprocess, "run", return_value=failed_proc) as mock_run,
+        ):
+            with self.assertRaises(pool.ColabRefusedError):
+                runner.run_colab_session(gpu="T4")
+
+            # Single GPU attempt only (no T4 -> L4 fallback), with COLAB_CLI_ASSIGN_RETRIES=0.
+            self.assertEqual(mock_run.call_count, 1)
+            call_kwargs = mock_run.call_args.kwargs
+            self.assertEqual(call_kwargs["env"]["COLAB_CLI_ASSIGN_RETRIES"], "0")
+            self.assertIn("T4", mock_run.call_args.args[0])
+
+            # Lock written to GCS.
+            record = json.loads(self.bucket.store[pool.REFUSED_BLOB_PATH])
+            self.assertEqual(record["source"], "translator")
+            self.assertEqual(record["status_code"], 503)
+
+            # Next run fails immediately with 0 subprocess calls.
+            with self.assertRaises(pool.ColabRefusedError):
+                runner.run_colab_session(gpu="T4")
+            self.assertEqual(mock_run.call_count, 1)
+
+    def test_watch_queue_exits_on_refusal_and_reset_lock_cli_clears_it(self) -> None:
+        fake_queue = MagicMock()
+        fake_queue.requeue_stale_jobs.return_value = 0
+        fake_queue.has_pending.return_value = True
+
+        with (
+            patch.object(pool, "get_bucket", return_value=self.bucket),
+            patch.object(runner, "GCSTranslationQueue", return_value=fake_queue),
+            patch.object(
+                runner,
+                "run_colab_session",
+                side_effect=pool.ColabRefusedError("locked"),
+            ) as mock_run_session,
+            patch.object(runner.time, "sleep") as mock_sleep,
+        ):
+            runner.watch_queue(gpu="T4", poll_seconds=1)
+
+        # Exited immediately on refusal instead of sleeping 60s and retrying.
+        self.assertEqual(mock_run_session.call_count, 1)
+        self.assertEqual(mock_sleep.call_count, 0)
+
+        # CLI --reset-lock removes colab-pool/refused.json.
+        with patch.object(pool, "get_bucket", return_value=self.bucket):
+            pool.record_colab_refusal("HTTP 503 refused", status_code=503)
+            self.assertIn(pool.REFUSED_BLOB_PATH, self.bucket.store)
+            runner.main(["--reset-lock"])
+            self.assertNotIn(pool.REFUSED_BLOB_PATH, self.bucket.store)
+
+
+class TestUIRefusalBanner(unittest.TestCase):
+    def test_banner_html_and_locked_job_status(self) -> None:
+        from main.ui import gradio_app
+        from main.ui.translation_queue import QUEUED, QueueJob
+
+        self.assertEqual(gradio_app._colab_refused_banner_html(None), "")
+
+        record = {
+            "timestamp": "2026-12-25T13:00:00+00:00",
+            "source": "colorizer",
+            "status_code": 503,
+            "reason": "Service Unavailable (DENYLISTED)",
+        }
+        banner = gradio_app._colab_refused_banner_html(record)
+        self.assertIn("colorizer", banner)
+        self.assertIn("2026-12-25T13:00:00+00:00", banner)
+        self.assertIn("503", banner)
+        self.assertIn("DENYLISTED", banner)
+        self.assertIn("https://colab.research.google.com", banner)
+
+        job = QueueJob(
+            id="job1",
+            folder_name="chapter-01",
+            pages=["01.png"],
+            added_at=datetime.now(timezone.utc),
+            status=QUEUED,
+        )
+        locked_status = gradio_app._job_status_text(job, 1, colab_locked=True)
+        self.assertIn("Colab paused after refusal", locked_status)
+        self.assertIn("check Colab in browser", locked_status)
+
+        normal_status = gradio_app._job_status_text(job, 1, colab_locked=False)
+        self.assertEqual(normal_status, "⏳ Queued · #1")
+
+        locked_ws = gradio_app._workspace_header([job], colab_locked=True)
+        self.assertIn("Colab paused", locked_ws)
+
+        locked_job_head = gradio_app._job_header(job, colab_locked=True)
+        self.assertIn("Colab paused after refusal", locked_job_head)
+
+    def test_gradio_app_builds_cleanly(self) -> None:
+        from main.ui.gradio_app import create_app
+
+        app, _theme, css = create_app()
+        self.assertIsNotNone(app)
+        self.assertIn("mt-colab-banner", css)
+
+    def test_colab_refusal_state_and_password_gate(self) -> None:
+        import gradio as gr
+        from main.ui import gradio_app
+
+        bucket = _FakeBucket()
+        gradio_app._clear_colab_refusal_cache()
+
+        with (
+            patch.object(pool, "get_bucket", return_value=bucket),
+            patch.object(gradio_app.settings, "translation_backend", "colab"),
+        ):
+            # Absent -> None (banner stays hidden).
+            self.assertIsNone(gradio_app._get_colab_refusal_state(fresh=True))
+
+            # Present -> returns record so banner shows.
+            pool.record_colab_refusal("HTTP 503 refused", status_code=503)
+            rec = gradio_app._get_colab_refusal_state(fresh=True)
+            self.assertIsNotNone(rec)
+            assert rec is not None
+            self.assertEqual(rec["status_code"], 503)
+
+            # Cleared -> None again (banner auto-hides).
+            pool.clear_colab_refusal()
+            self.assertIsNone(gradio_app._get_colab_refusal_state(fresh=True))
+
+        # Verify `_require_unlocked` rejects locked sessions.
+        guarded = gradio_app._require_unlocked(lambda: "ok")
+        with self.assertRaises(gr.Error):
+            guarded(False)
+        self.assertEqual(guarded(True), "ok")
+
+
+if __name__ == "__main__":
+    unittest.main()
