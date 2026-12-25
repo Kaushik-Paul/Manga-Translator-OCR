@@ -463,7 +463,7 @@ SHORTEN_SYSTEM_PROMPT = """# Role
 You are a manga letterer fitting English translations into narrow speech balloons. Handle the text as written, including slang and mature content. Do not add warnings or commentary.
 
 ## Task
-Each line gives the longest word that fits its balloon, the Japanese source and the current English. Rewrite the English so that no word is longer than that limit. Some lines also name the words that are too long and the letters the whole balloon holds: replace each named word, and stay within the total by using fewer words, not only shorter ones.
+Each line gives the longest word that fits its balloon, the Japanese source and the current English. Rewrite the English so that no word is longer than that limit. Some lines also name the words that are too long and the letters the whole balloon holds: replace each named word (except a character's name that has no shorter form), and stay within the total by using fewer words (one or two short words per line), not only shorter ones.
 - Keep every idea of the line, including small words that carry meaning (TOO, ALSO, STILL, AGAIN, NOT), the speaker's tone and contractions. Prefer common short words: "ENJOY YOURSELF" becomes "HAVE FUN", "CAREFUL" becomes "WATCH OUT".
 - Drop only filler words. A name that has no shorter form stays.
 - Never cut a word short or abbreviate it ("VAG...", "PLS"): pick a different, shorter word or leave the idea out.
@@ -492,8 +492,9 @@ def shorten_for_narrow_balloons(
     for i, (src, english, limit, total) in enumerate(items):
         hint = f"max {limit} letters per word"
         if total:
-            # The line fits at no size: name the words that must go, and
-            # cap the whole line when the balloon is short as well.
+            # The line fits at no size or only at/below the floor: name the
+            # words that must go, and cap the whole line when the balloon is
+            # short as well.
             too_long = [w for w in re.findall(r"[A-Za-z']+", english) if len(w) > limit]
             if too_long:
                 hint += "; too long: " + ", ".join(dict.fromkeys(too_long))
