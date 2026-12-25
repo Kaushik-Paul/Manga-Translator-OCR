@@ -542,10 +542,10 @@ def group_text_by_bubbles(
         _Fill(x=b.x1, y=b.y1, mask=np.ones((b.h, b.w), dtype=bool), valid=True)
         for b in valid_boxes
     ]
+    boxed_fill_to_box: dict[int, int] = {}
     if valid_boxes:
         # Map each valid fill to a detected balloon box that holds >= 80% of it
         # (skipping stray boxes nested inside a higher-scoring box).
-        boxed_fill_to_box: dict[int, int] = {}
         for fi, fill in enumerate(all_fills):
             if not fill.valid or fill.area == 0:
                 continue
@@ -621,6 +621,7 @@ def group_text_by_bubbles(
             uf.union(bridge, j)
     cut_roots = {uf.find(bridge) for _, bridge in cut_fills}
     bridges = {bridge for _, bridge in cut_fills}
+    boxed_roots = {uf.find(f) for f in box_fills | set(boxed_fill_to_box)}
 
     # unit key: ("bubble", root fill) or ("block", block index)
     unit_of_comp: dict[int, tuple[str, int]] = {}
@@ -684,6 +685,16 @@ def group_text_by_bubbles(
             # captions, titles): keep it as a single unit.
             for cid in ids:
                 unit_of_comp[cid] = ("block", bi)
+        elif in_bubble:
+            # A mask-only region can merge a real detected balloon with nearby
+            # outside SFX (e.g. dosei/55's tall translucent balloon イくぅーーーっ！
+            # merged with pink ジュプッ below it), dropping bubble_pixels below
+            # 50%.  Keep glyphs inside a detected balloon box as their own
+            # balloon unit and leave the outside SFX glyphs residual.
+            for root, cids in in_bubble.items():
+                if root in boxed_roots:
+                    for cid in cids:
+                        unit_of_comp[cid] = ("bubble", root)
         # Mask-only candidates outside balloons stay residual (legacy path).
 
     units: dict[tuple[str, int], list[int]] = {}
