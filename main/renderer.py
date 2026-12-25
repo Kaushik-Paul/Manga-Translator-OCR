@@ -1515,7 +1515,20 @@ def render_text_on_image(
                     avail_w=avail_w,
                     mask=box_clip_mask,
                 ) or []
-                if not line_positions:
+                if not line_positions or (
+                    _dialogue_text_outside_mask_fraction(
+                        positions=line_positions,
+                        lines=lines,
+                        font=font,
+                        stroke_width=stroke_width,
+                        mask=box_clip_mask,
+                        box_x=box_x,
+                        box_y=box_y,
+                        box_w=box_w,
+                        box_h=box_h,
+                    )
+                    > 0.02
+                ):
                     return _skip_render("dialogue clipped by bubble mask")
             else:
                 font, lines, line_spacing, line_metrics, start_y, line_positions = refit
@@ -4236,7 +4249,9 @@ def _non_bubble_dialogue_surface(
         anchor_mask=anchor_mask,
     )
     if high_confidence_surface is not None and _surface_covers_anchor(
-        anchor_mask, *high_confidence_surface[:4]
+        anchor_mask,
+        *high_confidence_surface[:4],
+        surface_mask=high_confidence_surface[4],
     ):
         return high_confidence_surface
 
@@ -4373,7 +4388,9 @@ def _non_bubble_dialogue_surface(
     local_mask = component[y1:y2, x1:x2].copy()
     if cv2.countNonZero(local_mask) < max(120, int(bw * bh * 0.25)):
         return None
-    if not _surface_covers_anchor(anchor_mask, x1, y1, bw, bh):
+    if not _surface_covers_anchor(
+        anchor_mask, x1, y1, bw, bh, surface_mask=local_mask
+    ):
         return None
 
     return x1, y1, bw, bh, local_mask
@@ -4386,11 +4403,13 @@ def _surface_covers_anchor(
     bw: int,
     bh: int,
     min_share: float = 0.45,
+    surface_mask: NDArray | None = None,
 ) -> bool:
-    """True when a candidate surface box covers enough of the unit's glyphs.
+    """True when a candidate surface covers enough of the unit's glyphs.
 
-    Prevents a small bright patch of shirt or background art from hijacking
-    a much taller multi-line narration block and shrinking its render box.
+    Checks actual mask pixels when ``surface_mask`` is provided so a concave
+    bright background wrapping around art narration cannot pass merely because
+    its rectangular bounding box encloses the glyphs.
     """
     if anchor_mask is None or anchor_mask.size == 0:
         return True
@@ -4402,7 +4421,12 @@ def _surface_covers_anchor(
     cx2, cy2 = min(aw, x1 + bw), min(ah, y1 + bh)
     if cx2 <= cx1 or cy2 <= cy1:
         return False
-    inside = int(np.count_nonzero(anchor_mask[cy1:cy2, cx1:cx2] > 0))
+    anchor_crop = anchor_mask[cy1:cy2, cx1:cx2] > 0
+    if surface_mask is not None and surface_mask.shape[:2] == (bh, bw):
+        mask_crop = surface_mask[cy1 - y1 : cy2 - y1, cx1 - x1 : cx2 - x1] > 0
+        inside = int(np.count_nonzero(anchor_crop & mask_crop))
+    else:
+        inside = int(np.count_nonzero(anchor_crop))
     return inside >= total * min_share
 
 
@@ -4512,7 +4536,9 @@ def _mask_anchored_neutral_dialogue_surface(
     local_mask = component[y1:y2, x1:x2].copy()
     if cv2.countNonZero(local_mask) < max(180, int(bw * bh * 0.22)):
         return None
-    if not _surface_covers_anchor(anchor_mask, x1, y1, bw, bh):
+    if not _surface_covers_anchor(
+        anchor_mask, x1, y1, bw, bh, surface_mask=local_mask
+    ):
         return None
     return x1, y1, bw, bh, local_mask
 
