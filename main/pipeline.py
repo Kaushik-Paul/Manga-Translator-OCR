@@ -5060,15 +5060,17 @@ def _shorten_narrow_balloon_lines(
             continue
         limit = max(_MIN_SHORTEN_WORD, longest - 2)
         total = 0
-        if size == 0:
-            # Fits at no size: the balloon's width, not the current wording,
-            # sets the limits ("PUTTING" can never fit a 52 px balloon).
+        if size <= floor:
+            # Fits at no size or only at/below the readable floor: let the
+            # balloon's width set the word and total-letter budgets so the
+            # prompt names every too-long word and asks for fewer words too.
             per_line, total = bubble_letter_budget(
                 unit.bubble.mask, page_h, avoid_masks.get(idx)
             )
             if per_line >= 2:
-                limit = min(longest - 1, per_line)
-            total = max(1, total)
+                target_line = per_line if size == 0 else max(3, per_line - 1)
+                limit = min(longest - 1, target_line)
+            total = max(1, total if size == 0 else int(total * 0.85))
         elif longest <= _MIN_SHORTEN_WORD:
             continue
         if limit < 2:
