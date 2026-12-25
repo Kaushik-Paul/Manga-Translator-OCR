@@ -528,6 +528,69 @@ def group_text_by_bubbles(
         binary,
     )
 
+    # --- 2c. demote background fills that swallow a boxed balloon fill ---
+    # A non-balloon surface (e.g. pale skin behind an SFX like ネニュッ!! on
+    # almarosso/37) can leak across a border spike into a real detected balloon
+    # (オラ！); invalidating the giant outer fill before union keeps the balloon
+    # intact and leaves the SFX on the lettering path.
+    valid_boxes = [
+        b
+        for b in (bubbles or [])
+        if b.w * b.h <= _MAX_BUBBLE_BOX_PAGE_SHARE * page_h * page_w
+    ]
+    if valid_boxes:
+        box_fill_wrappers = [
+            _Fill(x=b.x1, y=b.y1, mask=np.ones((b.h, b.w), dtype=bool), valid=True)
+            for b in valid_boxes
+        ]
+        # Map each valid fill to a detected balloon box that holds >= 80% of it
+        # (skipping stray boxes nested inside a higher-scoring box).
+        boxed_fill_to_box: dict[int, int] = {}
+        for fi, fill in enumerate(all_fills):
+            if not fill.valid or fill.area == 0:
+                continue
+            for bi, b in enumerate(valid_boxes):
+                if _share_inside_box(fill, box_fill_wrappers[bi]) < 0.80:
+                    continue
+                is_stray = any(
+                    oi != bi
+                    and other.score > b.score
+                    and max(0, min(b.x2, other.x2) - max(b.x1, other.x1))
+                    * max(0, min(b.y2, other.y2) - max(b.y1, other.y1))
+                    >= _STRAY_BOX_SHARE * b.w * b.h
+                    for oi, other in enumerate(valid_boxes)
+                )
+                if not is_stray:
+                    boxed_fill_to_box[fi] = bi
+                    break
+        for outer_i, outer in enumerate(all_fills):
+            if not outer.valid or outer.area == 0:
+                continue
+            ox2, oy2 = outer.x + outer.mask.shape[1], outer.y + outer.mask.shape[0]
+            for inner_i, bi in boxed_fill_to_box.items():
+                if outer_i == inner_i:
+                    continue
+                inner = all_fills[inner_i]
+                if outer.area < 2.0 * inner.area:
+                    continue
+                if _share_inside_box(outer, box_fill_wrappers[bi]) >= 0.50:
+                    continue
+                ix1, iy1 = max(outer.x, inner.x), max(outer.y, inner.y)
+                ix2 = min(ox2, inner.x + inner.mask.shape[1])
+                iy2 = min(oy2, inner.y + inner.mask.shape[0])
+                if ix2 <= ix1 or iy2 <= iy1:
+                    continue
+                sub_o = outer.mask[iy1 - outer.y : iy2 - outer.y, ix1 - outer.x : ix2 - outer.x]
+                sub_i = inner.mask[iy1 - inner.y : iy2 - inner.y, ix1 - inner.x : ix2 - inner.x]
+                if int(np.count_nonzero(sub_o & sub_i)) >= 0.25 * inner.area:
+                    outer.valid = False
+                    logger.debug(
+                        "Layout: demoted background fill (%d px) swallowing boxed balloon fill (%d px).",
+                        outer.area,
+                        inner.area,
+                    )
+                    break
+
     # --- 3. build units: split blocks across balloons, merge blocks sharing one ---
     uf = _UnionFind(len(all_fills))
     for i in range(len(all_fills)):
@@ -1267,16 +1330,6 @@ def _apply_bubble_boxes(
                 if votes:
                     box_of[c] = max(votes, key=votes.__getitem__)
 
-    # A fill whose glyphs all sit in one detected balloon but which spreads
-    # far outside it leaked through the outline: keep only its part inside.
-
-    for f, per_box in by_fill.items():
-        if f in split_fills or len(per_box) != 1 or sum(per_box.values()) < fill_pixels[f]:
-            continue
-        clipped = _clip_fill_to_box(all_fills[f], next(iter(per_box)), boxes)
-        if clipped is not None:
-            all_fills[f] = clipped
-
     fallback_ok: dict[int, bool] = {}
 
     def can_fallback_box(box_idx: int) -> bool:
@@ -1287,6 +1340,46 @@ def _apply_bubble_boxes(
             else:
                 fallback_ok[box_idx] = _box_has_balloon_surface(image, text_binary, b)
         return fallback_ok[box_idx]
+
+    # A fill whose glyphs sit in one detected balloon (even if the leaked fill
+    # also swallowed unboxed outside SFX from another block, e.g. almarosso/37's
+    # オラ！ leaking into ネニュッ!!) but which spreads far outside it leaked
+    # through the outline: clip it to the box and detach any outside glyphs.
+    for f, per_box in by_fill.items():
+        if f in split_fills or len(per_box) != 1:
+            continue
+        box_idx = next(iter(per_box))
+        has_outside = sum(per_box.values()) < fill_pixels[f]
+        if has_outside:
+            if not can_fallback_box(box_idx) or per_box[box_idx] < 80:
+                continue
+            f_comps = [c for c in comps if int(comp_fill[c]) == f]
+            in_blocks = {
+                int(comp_block[c]) for c in f_comps if box_of[c] == box_idx
+            }
+            # Never split a single text block in two: every block inside this
+            # box must sit >= 80% inside it before detaching outside blocks.
+            cuts_block = False
+            for bi in in_blocks:
+                b_comps = [c for c in f_comps if int(comp_block[c]) == bi]
+                b_tot = sum(int(stats[c, cv2.CC_STAT_AREA]) for c in b_comps)
+                b_in = sum(
+                    int(stats[c, cv2.CC_STAT_AREA])
+                    for c in b_comps
+                    if box_of[c] == box_idx
+                )
+                if b_in < 0.80 * max(1, b_tot):
+                    cuts_block = True
+                    break
+            if cuts_block:
+                continue
+        clipped = _clip_fill_to_box(all_fills[f], box_idx, boxes)
+        if clipped is not None:
+            all_fills[f] = clipped
+            if has_outside:
+                for c in comps:
+                    if int(comp_fill[c]) == f and box_of[c] != box_idx:
+                        comp_fill[c] = -1
 
     for c in comps:
         box_idx = box_of[c]

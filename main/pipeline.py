@@ -198,7 +198,13 @@ def prepare_page(
     for region_idx, region in enumerate(regions):
         if region_idx < len(group_regions):
             all_ocr_tasks.append(
-                (region_idx, 1, _ocr_view_of_group_region(region, text_mask))
+                (
+                    region_idx,
+                    1,
+                    _ocr_view_of_group_region(
+                        region, text_mask, groups[region_idx].bubble
+                    ),
+                )
             )
             continue
         ocr_regions = _split_region_for_ocr(region)
@@ -227,9 +233,14 @@ def prepare_page(
             ]
             reading, views_agree = _vote_lettering_reading(readings + [reading])
         in_balloon = region_idx < len(group_regions) and groups[region_idx].bubble is not None
+        in_confirmed_balloon = (
+            in_balloon and groups[region_idx].bubble.confirmed
+        )
         tilt = None
         if not in_balloon:
             reading, tilt = _deskewed_reading(ocr_engine, ocr_region, reading)
+        elif in_confirmed_balloon:
+            reading = _deskewed_balloon_reading(ocr_engine, ocr_region, reading)
         return (
             region_idx,
             sub_idx,
@@ -4996,7 +5007,12 @@ def _text_block_tilt(mask: np.ndarray) -> float | None:
     return tilt
 
 
-def _rotate_expanded(image: np.ndarray, degrees: float, border: int) -> np.ndarray:
+def _rotate_expanded(
+    image: np.ndarray,
+    degrees: float,
+    border: int,
+    border_value: tuple[int, ...] | int | None = None,
+) -> np.ndarray:
     """Rotate an image counter-clockwise, growing the canvas to keep every pixel."""
     h, w = image.shape[:2]
     matrix = cv2.getRotationMatrix2D((w / 2, h / 2), degrees, 1.0)
@@ -5004,9 +5020,96 @@ def _rotate_expanded(image: np.ndarray, degrees: float, border: int) -> np.ndarr
     new_w, new_h = int(h * sin + w * cos), int(h * cos + w * sin)
     matrix[0, 2] += new_w / 2 - w / 2
     matrix[1, 2] += new_h / 2 - h / 2
-    return cv2.warpAffine(
-        image, matrix, (new_w, new_h), flags=cv2.INTER_CUBIC, borderMode=border
+    kwargs: dict = {"flags": cv2.INTER_CUBIC, "borderMode": border}
+    if border_value is not None:
+        kwargs["borderValue"] = border_value
+    return cv2.warpAffine(image, matrix, (new_w, new_h), **kwargs)
+
+
+_MIN_BALLOON_DESKEW_TRIGGER = 0.55
+_MIN_BALLOON_DESKEW_CHARS = 3
+_BALLOON_DESKEW_ANGLES = (-10.0, 10.0, -20.0, 20.0)
+
+
+def _balloon_paper_border_color(region: TextRegion) -> tuple[int, int, int]:
+    """Median BGR paper colour of a balloon crop for clean rotated borders."""
+    if region.mask is not None and region.mask.shape[:2] == region.cropped.shape[:2]:
+        bg = region.cropped[region.mask == 0]
+        if bg.size >= 12:
+            med = np.median(bg.reshape(-1, 3), axis=0)
+            return (int(med[0]), int(med[1]), int(med[2]))
+    return (255, 255, 255)
+
+
+def _balloon_deskew_angles(region: TextRegion) -> list[float]:
+    """Candidate rotation angles for a failing/slanted confirmed balloon."""
+    if region.mask is not None and region.mask.shape[:2] == region.cropped.shape[:2]:
+        tilt = _text_block_tilt(region.mask > 0)
+        if tilt is not None:
+            return [tilt]
+    return list(_BALLOON_DESKEW_ANGLES)
+
+
+def _deskewed_balloon_reading(
+    ocr_engine, region: TextRegion, reading: OCRReading
+) -> OCRReading:
+    """Retry a failing confirmed speech balloon rotated upright.
+
+    Multi-column slanted handwritten balloons (e.g. almarosso/37's
+    うへっ…マジヤベェ…) are too square for whole-block PCA tilt detection and
+    drop below the balloon OCR confidence floor upright.  Only fires when a
+    confirmed balloon is already failing (conf < 0.55).
+    """
+    base_conf = reading.confidence if reading.confidence is not None else 0.0
+    if base_conf >= _MIN_BALLOON_DESKEW_TRIGGER:
+        return reading
+    border_bgr = _balloon_paper_border_color(region)
+    best = reading
+    best_conf = base_conf
+    best_deg = 0.0
+    has_mask = (
+        region.mask is not None and region.mask.shape[:2] == region.cropped.shape[:2]
     )
+    for deg in _balloon_deskew_angles(region):
+        rot_crop = _rotate_expanded(
+            region.cropped, deg, cv2.BORDER_CONSTANT, border_bgr
+        )
+        rot_mask = (
+            _rotate_expanded(region.mask, deg, cv2.BORDER_CONSTANT)
+            if has_mask
+            else None
+        )
+        cand = ocr_engine.extract_reading(rot_crop, rot_mask)
+        if (
+            cand.confidence is None
+            or len(_reading_core(cand.text)) < _MIN_BALLOON_DESKEW_CHARS
+        ):
+            continue
+        if cand.confidence > best_conf:
+            best = cand
+            best_conf = cand.confidence
+            best_deg = deg
+            if (
+                best_conf >= 0.62
+                and best_conf >= base_conf + _DESKEW_CONFIDENCE_GAIN
+            ):
+                break
+    if (
+        best is not reading
+        and best_conf >= max(_MIN_BALLOON_OCR_CONFIDENCE, base_conf + _DESKEW_CONFIDENCE_GAIN)
+    ):
+        logger.debug(
+            "  Balloon at (%d,%d) rotated %.0f deg, read: '%s' (conf=%.2f) over '%s' (conf=%.2f).",
+            region.x,
+            region.y,
+            best_deg,
+            best.text[:40],
+            best_conf,
+            reading.text[:40],
+            base_conf,
+        )
+        return best
+    return reading
 
 
 def _run_batched_ocr(
@@ -5032,7 +5135,7 @@ def _run_batched_ocr(
     all_readings = ocr_engine.extract_readings_batch(batch_inputs)
 
     chosen: list[tuple[OCRReading, str | None, bool]] = []
-    deskew_jobs: list[tuple[int, float, np.ndarray, np.ndarray]] = []
+    deskew_jobs: list[tuple[int, float, bool, np.ndarray, np.ndarray | None]] = []
     for task_idx, ((region_idx, _sub_idx, ocr_region), (base_idx, view_start, view_end)) in enumerate(
         zip(all_ocr_tasks, task_slices)
     ):
@@ -5046,6 +5149,9 @@ def _run_batched_ocr(
         chosen.append((reading, service_error, views_agree))
 
         in_balloon = region_idx < len(group_regions) and groups[region_idx].bubble is not None
+        in_confirmed_balloon = (
+            in_balloon and groups[region_idx].bubble.confirmed
+        )
         if (
             not in_balloon
             and ocr_region.mask is not None
@@ -5057,26 +5163,63 @@ def _run_batched_ocr(
                     (
                         task_idx,
                         tilt,
+                        False,
                         _rotate_expanded(ocr_region.cropped, tilt, cv2.BORDER_REPLICATE),
                         _rotate_expanded(ocr_region.mask, tilt, cv2.BORDER_CONSTANT),
                     )
                 )
+        elif in_confirmed_balloon:
+            base_conf = reading.confidence if reading.confidence is not None else 0.0
+            if base_conf < _MIN_BALLOON_DESKEW_TRIGGER:
+                border_bgr = _balloon_paper_border_color(ocr_region)
+                has_mask = (
+                    ocr_region.mask is not None
+                    and ocr_region.mask.shape[:2] == ocr_region.cropped.shape[:2]
+                )
+                for deg in _balloon_deskew_angles(ocr_region):
+                    deskew_jobs.append(
+                        (
+                            task_idx,
+                            deg,
+                            True,
+                            _rotate_expanded(
+                                ocr_region.cropped, deg, cv2.BORDER_CONSTANT, border_bgr
+                            ),
+                            _rotate_expanded(ocr_region.mask, deg, cv2.BORDER_CONSTANT)
+                            if has_mask
+                            else None,
+                        )
+                    )
 
     tilts: list[float | None] = [None] * len(all_ocr_tasks)
     if deskew_jobs:
         deskew_readings = ocr_engine.extract_readings_batch(
-            [(crop, mask) for _, _, crop, mask in deskew_jobs]
+            [(crop, mask) for _, _, _, crop, mask in deskew_jobs]
         )
-        for (task_idx, tilt, _, _), straight in zip(deskew_jobs, deskew_readings):
+        best_balloon: dict[int, tuple[float, OCRReading]] = {}
+        for (task_idx, tilt, is_balloon, _, _), straight in zip(deskew_jobs, deskew_readings):
             reading, service_error, views_agree = chosen[task_idx]
             base_conf = reading.confidence if reading.confidence is not None else 0.0
-            if (
+            if is_balloon:
+                if (
+                    straight.confidence is not None
+                    and len(_reading_core(straight.text)) >= _MIN_BALLOON_DESKEW_CHARS
+                    and straight.confidence
+                    >= max(_MIN_BALLOON_OCR_CONFIDENCE, base_conf + _DESKEW_CONFIDENCE_GAIN)
+                ):
+                    prev = best_balloon.get(task_idx)
+                    if prev is None or straight.confidence > prev[0]:
+                        best_balloon[task_idx] = (straight.confidence, straight)
+            elif (
                 len(_reading_core(straight.text)) >= _MIN_DESKEW_READING_CHARS
                 and straight.confidence is not None
                 and straight.confidence >= base_conf + _DESKEW_CONFIDENCE_GAIN
             ):
                 chosen[task_idx] = (straight, service_error, views_agree)
                 tilts[task_idx] = tilt
+        for task_idx, (_, straight) in best_balloon.items():
+            _, service_error, views_agree = chosen[task_idx]
+            chosen[task_idx] = (straight, service_error, views_agree)
 
     results = []
     for (region_idx, sub_idx, ocr_region), (reading, service_error, views_agree), tilt in zip(
@@ -5140,32 +5283,87 @@ def _deskewed_reading(
     return straight, tilt
 
 
-def _ocr_view_of_group_region(region: TextRegion, text_mask: np.ndarray) -> TextRegion:
-    """Copy of a group region with other units' glyphs painted out for OCR.
+def _ocr_view_of_group_region(
+    region: TextRegion,
+    text_mask: np.ndarray,
+    bubble: BubbleMask | None = None,
+) -> TextRegion:
+    """Copy of a group region with foreign glyphs and balloon borders painted out for OCR.
 
     Neighbouring balloons often intrude into a balloon's bounding box; OCR
-    would otherwise read their text into this unit.
+    would otherwise read their text into this unit.  On bright confirmed
+    balloons, jagged/spiky black balloon outlines intruding into the tight text
+    bbox (e.g. almarosso/37's くはああんっ♡ reading a top border spike as 人, or
+    うへっ…マジヤベェ… surrounded by spikes and pink skin) are also painted to
+    paper colour and cleared from the OCR crop mask.
     """
     page_mask = text_mask[region.y : region.y + region.h, region.x : region.x + region.w]
     own = region.mask > 0
-    foreign = (page_mask > 0) & ~own
-    if not np.any(foreign):
-        return region
-    foreign = cv2.dilate(foreign.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
-    foreign &= ~cv2.dilate(own.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)
-    background = region.cropped[(page_mask == 0)]
-    if background.size == 0:
-        return region
-    paper = np.median(background.reshape(-1, 3), axis=0).astype(np.uint8)
     cleaned = region.cropped.copy()
-    cleaned[foreign] = paper
+    cleaned_mask = region.mask.copy()
+    changed = False
+
+    foreign = (page_mask > 0) & ~own
+    if np.any(foreign):
+        foreign = cv2.dilate(foreign.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+        foreign &= ~cv2.dilate(own.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)
+        background = region.cropped[(page_mask == 0)]
+        if background.size > 0:
+            paper = np.median(background.reshape(-1, 3), axis=0).astype(np.uint8)
+            cleaned[foreign] = paper
+            changed = True
+
+    if bubble is not None and bubble.confirmed and bubble.area > 0:
+        b_in_r = np.zeros((region.h, region.w), dtype=np.uint8)
+        ix1, iy1 = max(region.x, bubble.x), max(region.y, bubble.y)
+        ix2, iy2 = min(region.x + region.w, bubble.x + bubble.w), min(
+            region.y + region.h, bubble.y + bubble.h
+        )
+        if ix2 > ix1 and iy2 > iy1:
+            b_in_r[
+                iy1 - region.y : iy2 - region.y, ix1 - region.x : ix2 - region.x
+            ] = bubble.mask[
+                iy1 - bubble.y : iy2 - bubble.y, ix1 - bubble.x : ix2 - bubble.x
+            ]
+        inside = b_in_r > 0
+        bg_px = cleaned[inside & (page_mask == 0)]
+        if bg_px.size >= 60:
+            paper = np.median(bg_px.reshape(-1, 3), axis=0).astype(np.uint8)
+            paper_gray = int(
+                cv2.cvtColor(paper.reshape(1, 1, 3), cv2.COLOR_BGR2GRAY)[0, 0]
+            )
+            if paper_gray >= 200 and np.any(~inside):
+                inner = cv2.erode(b_in_r, np.ones((5, 5), np.uint8)) > 0
+                gray = cv2.cvtColor(cleaned, cv2.COLOR_BGR2GRAY)
+                dark = gray < 180
+                n_cc, lbls = cv2.connectedComponents(
+                    dark.astype(np.uint8), connectivity=8
+                )
+                cleaned[~inside] = paper
+                cleaned_mask[~inside] = 0
+                for cid in range(1, n_cc):
+                    comp = lbls == cid
+                    if not np.any(comp & ~inside):
+                        continue
+                    # Remove dark strokes that sit >= 25% outside the eroded
+                    # interior (balloon outline spikes / outside art), while
+                    # keeping real glyphs deep inside the balloon intact.
+                    if float(np.mean(~inner[comp])) >= 0.25:
+                        cleaned[comp] = paper
+                        cleaned_mask[comp] = 0
+                if not np.any(cleaned_mask):
+                    cleaned_mask = region.mask
+                changed = True
+
+    if not changed:
+        return region
     return TextRegion(
         x=region.x,
         y=region.y,
         w=region.w,
         h=region.h,
         cropped=cleaned,
-        mask=region.mask,
+        mask=cleaned_mask,
     )
 
 
