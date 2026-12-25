@@ -355,8 +355,12 @@ def inpaint_text_region(
         # Speech bubbles and narration boxes are cleaner when the detected text
         # is painted back to the local paper colour before a small inpaint pass.
         # Telea alone tends to leave grey/black ink shadows in large glyph holes.
+        # Interpolate smoothly across clean surrounding paper so translucent or
+        # subtly graded balloons (e.g. dosei/48's grey-to-white balloon) do not
+        # get bright flat ghost silhouettes in the shape of the erased glyphs.
         cleaned = region.copy()
-        cleaned[mask > 0] = paper_fill
+        local_paper = _local_paper_fill(region, mask, paper_fill, inside=inside)
+        cleaned[mask > 0] = local_paper[mask > 0]
         # Where the text sat on a wide non-paper surface (a translucent
         # balloon over art, a panel-border band), continue that surface
         # instead of stamping paper-coloured patches.
@@ -390,6 +394,55 @@ def inpaint_text_region(
 
 # Max per-channel distance from the paper colour that still counts as paper.
 _SURFACE_DIFF = 18
+
+
+def _local_paper_fill(
+    region: NDArray,
+    mask: NDArray,
+    paper_fill: np.ndarray,
+    inside: NDArray | None = None,
+) -> NDArray:
+    """Smooth per-pixel paper colour interpolated from clean surrounding paper.
+
+    On flat white balloons this matches ``paper_fill`` everywhere.  On gently
+    graded or translucent balloons (where the local paper drifts by 5-18 levels
+    across the balloon, below ``_SURFACE_DIFF``), normalized Gaussian smoothing
+    of clean paper pixels avoids stamping flat ghost silhouettes in the shape
+    of erased glyphs while ignoring dark ink and the immediate glyph halo.
+    """
+    erase = mask > 0
+    gray = cv2.cvtColor(region, cv2.COLOR_BGR2GRAY)
+    ink = gray.astype(np.int16) < cv2.medianBlur(gray, 11).astype(np.int16) - 25
+    if int(paper_fill.mean()) > 128:
+        ink |= gray < 60
+    diff = np.max(np.abs(region.astype(np.int16) - paper_fill.astype(np.int16)), axis=2)
+    # Exclude a thin fringe around the erase mask so anti-aliased white halos
+    # next to dark glyphs do not brighten the sampled translucent paper.
+    fringe = cv2.dilate(mask, np.ones((5, 5), np.uint8)) > 0
+    paper_src = ~fringe & ~ink & (diff <= _SURFACE_DIFF)
+    if inside is not None:
+        paper_src &= inside
+    if int(np.count_nonzero(paper_src)) < 40:
+        out = np.empty_like(region)
+        out[:] = paper_fill
+        return out
+
+    w_map = paper_src.astype(np.float32)
+    sigma = float(np.clip(min(region.shape[0], region.shape[1]) * 0.18, 12.0, 28.0))
+    w_blur = cv2.GaussianBlur(w_map, (0, 0), sigmaX=sigma, sigmaY=sigma)
+    num = cv2.GaussianBlur(
+        region.astype(np.float32) * w_map[:, :, None],
+        (0, 0),
+        sigmaX=sigma,
+        sigmaY=sigma,
+    )
+    out = np.empty_like(region)
+    out[:] = paper_fill
+    valid = (w_blur > 0.05) & erase
+    if np.any(valid):
+        interp = num[valid] / w_blur[valid, None]
+        out[valid] = np.clip(np.rint(interp), 0, 255).astype(np.uint8)
+    return out
 
 
 def _surface_background(
