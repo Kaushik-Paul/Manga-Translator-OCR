@@ -259,18 +259,42 @@ def _flood_fills_for_components(
     # than the glyph footprint itself (otherwise the "fill" is just the
     # paper-coloured glyph area on top of artwork).
     roi_sat = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)[:, :, 1]
+    roi_gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
     for idx, fill in enumerate(fills):
         if not fill.valid:
             continue
         # Balloon paper is unsaturated across its whole interior; skin,
         # clothes and coloured backgrounds are not (measured on the surface
-        # itself, so one lucky sample cannot pass a whole region).
+        # itself, so one lucky sample cannot pass a whole region).  An
+        # ultra-flat bright pastel balloon (e.g. kaki/83's sky-blue はー…
+        # oval) is allowed through for model blocks; _demote_unboxed_art_fills
+        # still requires a closed dark outline to keep it.
         surface = fill.mask & ~own_d
         if np.count_nonzero(surface) >= 16:
             sat = roi_sat[surface]
-            if float(np.median(sat)) > 30 or float(np.percentile(sat, 90)) > 40:
-                fill.valid = False
-                continue
+            sat_med = float(np.median(sat))
+            sat_p90 = float(np.percentile(sat, 90))
+            if sat_med > 30 or sat_p90 > 40:
+                surf_gray = roi_gray[surface]
+                fys, fxs = np.nonzero(fill.mask)
+                fbox_area = max(
+                    1,
+                    (int(fxs.max()) - int(fxs.min()) + 1)
+                    * (int(fys.max()) - int(fys.min()) + 1),
+                )
+                is_flat_pastel = (
+                    not require_paper
+                    and sat_med <= 50
+                    and sat_p90 <= 65
+                    and float(np.median(surf_gray)) >= 220.0
+                    and float(np.percentile(surf_gray, 10)) >= 200.0
+                    and float(np.percentile(surf_gray, 90) - np.percentile(surf_gray, 10))
+                    <= 20.0
+                    and float(fill.area) / fbox_area >= 0.65
+                )
+                if not is_flat_pastel:
+                    fill.valid = False
+                    continue
         members = [c for c, f in comp_to_fill.items() if f == idx]
         if not members:
             fill.valid = False
@@ -761,6 +785,7 @@ def group_text_by_bubbles(
     groups = _merge_split_columns(groups, bubbles or [], (page_h, page_w))
     groups = _merge_narrow_overlapping_balloons(groups, page_h)
     _recover_unmasked_balloon_groups(groups, image, binary, bubbles or [])
+    _recover_unmasked_block_balloons(groups, image, binary, blocks)
     _mark_confirmed_balloons(groups, bubbles or [], (page_h, page_w), image)
     _recover_unmasked_balloon_ink(groups, image, binary)
     _absorb_unclaimed_balloon_marks(
@@ -2013,7 +2038,23 @@ def _is_closed_white_balloon(
     if step_ring >= 0.75:
         return True
     small_limit = max(90, int(round(page_h * 0.08)))
-    return med_in >= 240.0 and max(bubble.w, bubble.h) <= small_limit and step_ring >= 0.55
+    if med_in >= 240.0 and max(bubble.w, bubble.h) <= small_limit and step_ring >= 0.55:
+        return True
+    # Thin 1-px black-outlined small balloons sitting over a white background
+    # (e.g. kaki/56's はっ, kaki/83's blue はー… over a bright window) dilute a
+    # 7x7 outer ring with white background pixels; check whether the immediate
+    # 1-px perimeter has dark outline ink within 2 px.
+    compact_limit = max(120, int(round(page_h * 0.10)))
+    if max(bubble.w, bubble.h) <= compact_limit:
+        rim1 = (cv2.dilate(local_mask, np.ones((3, 3), np.uint8)) > 0) & ~inner
+        if np.any(rim1):
+            min_near = cv2.erode(gray, np.ones((5, 5), np.uint8))
+            rim_dark = float(
+                np.mean((med_in - min_near[rim1].astype(np.float32)) >= 35.0)
+            )
+            if rim_dark >= 0.70:
+                return True
+    return False
 
 
 def _mark_confirmed_balloons(
@@ -2364,6 +2405,183 @@ def _recover_unmasked_balloon_groups(
             box.w,
             box.h,
             box.score,
+        )
+
+
+def _recover_unmasked_block_balloons(
+    groups: list[TextGroup],
+    image: NDArray,
+    page_text_binary: NDArray,
+    blocks: list[DetectedBlock],
+) -> None:
+    """Recover unmasked YOLO text blocks sitting inside closed small balloons.
+
+    When comic-text-detector's block head confidently boxes tiny text inside a
+    small speech balloon (e.g. kaki/96's ふー or kaki/56's はっ) but its seg
+    mask leaves zero pixels there and RT-DETR-v2 misses the tiny oval, flood-
+    fill the enclosing closed bright balloon and extract its interior strokes.
+    """
+    if not blocks:
+        return
+    page_h, page_w = image.shape[:2]
+    max_area = 0.04 * page_h * page_w
+    dilate7 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+    erode3 = np.ones((3, 3), np.uint8)
+
+    for blk in blocks:
+        if blk.score < 0.55 or blk.w < 8 or blk.h < 12:
+            continue
+        bx1, by1 = max(0, blk.x1), max(0, blk.y1)
+        bx2, by2 = min(page_w, blk.x2), min(page_h, blk.y2)
+        if bx2 <= bx1 or by2 <= by1:
+            continue
+        if int(np.count_nonzero(page_text_binary[by1:by2, bx1:bx2] > 0)) >= 20:
+            continue
+        if any(
+            min(bx2, g.x2) > max(bx1, g.x1)
+            and min(by2, g.y2) > max(by1, g.y1)
+            and (min(bx2, g.x2) - max(bx1, g.x1))
+            * (min(by2, g.y2) - max(by1, g.y1))
+            >= 0.20 * max(1, (bx2 - bx1) * (by2 - by1))
+            for g in groups
+        ):
+            continue
+
+        pad = int(max(blk.w, blk.h) * 1.25) + 16
+        rx1, ry1 = max(0, bx1 - pad), max(0, by1 - pad)
+        rx2, ry2 = min(page_w, bx2 + pad), min(page_h, by2 + pad)
+        roi = image[ry1:ry2, rx1:rx2]
+        roi_h, roi_w = roi.shape[:2]
+        gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+        sat = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)[:, :, 1]
+
+        lx1, ly1, lx2, ly2 = bx1 - rx1, by1 - ry1, bx2 - rx1, by2 - ry1
+        bright_in_blk = (gray[ly1:ly2, lx1:lx2] >= 215) & (sat[ly1:ly2, lx1:lx2] <= 50)
+        if int(np.count_nonzero(bright_in_blk)) < 25:
+            continue
+        paper = _dominant_color(roi[ly1:ly2, lx1:lx2][bright_in_blk].reshape(-1, 3))
+
+        # Suppress thin interior ink strokes inside the YOLO block box so the
+        # flood fill spans the entire closed balloon interior cleanly.
+        blk_ink = (gray[ly1:ly2, lx1:lx2] < 180)
+        fill_img = roi.copy()
+        blk_ink_full = np.zeros((roi_h, roi_w), dtype=np.uint8)
+        blk_ink_full[ly1:ly2, lx1:lx2] = blk_ink.astype(np.uint8) * 255
+        blk_ink_d = cv2.dilate(blk_ink_full, np.ones((5, 5), np.uint8)) > 0
+        fill_img[blk_ink_d] = paper
+        fill_img = cv2.medianBlur(fill_img, 3)
+
+        edges = cv2.Canny(cv2.GaussianBlur(gray, (3, 3), 0), 30, 90)
+        edges[blk_ink_d] = 0
+        barrier = cv2.dilate(edges, np.ones((2, 2), np.uint8))
+        base_mask = np.zeros((roi_h + 2, roi_w + 2), np.uint8)
+        base_mask[1:-1, 1:-1] = (barrier > 0).astype(np.uint8)
+
+        seed_ys, seed_xs = np.nonzero(bright_in_blk)
+        k = seed_ys.size // 2
+        sy, sx = ly1 + int(seed_ys[k]), lx1 + int(seed_xs[k])
+        if base_mask[sy + 1, sx + 1]:
+            continue
+        flags = 4 | cv2.FLOODFILL_MASK_ONLY | cv2.FLOODFILL_FIXED_RANGE | (255 << 8)
+        cv2.floodFill(fill_img, base_mask, (sx, sy), 0, (20, 20, 20), (20, 20, 20), flags)
+        region = base_mask[1:-1, 1:-1] == 255
+        if not region.any():
+            continue
+        open_sides = (rx1 > 0, ry1 > 0, rx2 < page_w, ry2 < page_h)
+        if (
+            (open_sides[0] and region[:, 0].any())
+            or (open_sides[1] and region[0, :].any())
+            or (open_sides[2] and region[:, -1].any())
+            or (open_sides[3] and region[-1, :].any())
+        ):
+            continue
+
+        filled_u8 = _fill_holes(region.astype(np.uint8) * 255)
+        filled = _regularize_balloon_shape(filled_u8)
+        f_area = int(np.count_nonzero(filled))
+        if f_area < max(200, int(1.2 * blk.w * blk.h)) or f_area > max_area:
+            continue
+        fys, fxs = np.nonzero(filled)
+        fx1, fy1, fx2, fy2 = (
+            int(fxs.min()),
+            int(fys.min()),
+            int(fxs.max()) + 1,
+            int(fys.max()) + 1,
+        )
+        tight_mask = filled[fy1:fy2, fx1:fx2].astype(np.uint8) * 255
+        bubble = BubbleMask(
+            x=rx1 + fx1,
+            y=ry1 + fy1,
+            mask=tight_mask,
+            confirmed=True,
+        )
+        if not _is_closed_white_balloon(image, bubble, page_h):
+            continue
+
+        b_roi = image[bubble.y : bubble.y + bubble.h, bubble.x : bubble.x + bubble.w]
+        erode_r = max(2, int(round(min(bubble.w, bubble.h) * 0.08)))
+        ek = cv2.getStructuringElement(
+            cv2.MORPH_ELLIPSE, (2 * erode_r + 1, 2 * erode_r + 1)
+        )
+        inner = cv2.erode(tight_mask, ek) > 0
+        inner_area = int(np.count_nonzero(inner))
+        if inner_area < 48:
+            continue
+        b_lab = cv2.cvtColor(b_roi, cv2.COLOR_BGR2Lab).astype(np.float32)
+        paper_lab = cv2.cvtColor(
+            paper.reshape(1, 1, 3), cv2.COLOR_BGR2Lab
+        ).astype(np.float32)[0, 0]
+        dist = np.linalg.norm(b_lab - paper_lab, axis=2)
+        # Paper fills most of the interior (use median rather than p75 since
+        # tiny balloons can be 25-35% glyph ink).
+        if float(np.median(dist[inner])) > 12.0:
+            continue
+
+        ink = ((dist >= 35.0) & inner).astype(np.uint8)
+        inner_edge = inner & ~(cv2.erode(inner.astype(np.uint8) * 255, erode3) > 0)
+        n_cc, cc_labels, cc_stats, _ = cv2.connectedComponentsWithStats(ink, connectivity=8)
+        kept = np.zeros_like(ink)
+        kept_area = 0
+        for cid in range(1, n_cc):
+            area = int(cc_stats[cid, cv2.CC_STAT_AREA])
+            if area < 8:
+                continue
+            piece = cc_labels == cid
+            if np.any(piece & inner_edge):
+                continue
+            kept[piece] = 255
+            kept_area += area
+        if kept_area < 20 or kept_area > 0.45 * inner_area:
+            continue
+
+        dilated = cv2.dilate(kept, dilate7) & tight_mask
+        iys, ixs = np.nonzero(dilated)
+        if iys.size == 0:
+            continue
+        gy1, gy2 = int(iys.min()), int(iys.max()) + 1
+        gx1, gx2 = int(ixs.min()), int(ixs.max()) + 1
+        groups.append(
+            TextGroup(
+                x1=bubble.x + gx1,
+                y1=bubble.y + gy1,
+                x2=bubble.x + gx2,
+                y2=bubble.y + gy2,
+                text_mask=dilated[gy1:gy2, gx1:gx2].copy(),
+                bubble=bubble,
+                component_ids=[],
+            )
+        )
+        logger.debug(
+            "Layout: recovered unmasked YOLO block (%d,%d,%dx%d, score=%.2f) inside closed balloon (%d,%d,%dx%d).",
+            blk.x1,
+            blk.y1,
+            blk.w,
+            blk.h,
+            blk.score,
+            bubble.x,
+            bubble.y,
+            bubble.w,
+            bubble.h,
         )
 
 
