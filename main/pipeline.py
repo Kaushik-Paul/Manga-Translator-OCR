@@ -5989,6 +5989,9 @@ _OCR_PUNCT_RE = re.compile(r"[\s…．.。、・,:;!?！？♡♥❤～〜ー\-]
 _MIN_PUNCT_FRAGMENT_RATIO = 0.02
 # Lettering this short beside such a piece is likely part of the same SFX.
 _MAX_SFX_PIECE_CHARS = 3
+# Multi-char dialogue blocks at least this long must not lose OCR confidence or
+# gain zero characters when a punctuation-only fragment tries to merge into them.
+_MIN_DIALOGUE_PUNCT_PROTECT_CHARS = 6
 # A one-character SFX fragment that cannot be merged takes along short SFX
 # lettering up to this many glyph sizes away (art can sit between the pieces),
 # with glyphs at most this many times bigger or smaller and ink this close
@@ -6036,6 +6039,56 @@ def _box_gap(a: TextRegion, b: TextRegion) -> int:
     dx = max(b.x - (a.x + a.w), a.x - (b.x + b.w), 0)
     dy = max(b.y - (a.y + a.h), a.y - (b.y + b.h), 0)
     return max(dx, dy)
+
+
+def _box_intersection_area(a: TextRegion, b: TextRegion) -> int:
+    """Overlap area in pixels between two region bounding boxes."""
+    ix = min(a.x + a.w, b.x + b.w) - max(a.x, b.x)
+    iy = min(a.y + a.h, b.y + b.h) - max(a.y, b.y)
+    return ix * iy if ix > 0 and iy > 0 else 0
+
+
+def _union_overlaps_other(
+    fragment: RenderTextUnit,
+    neighbour: RenderTextUnit,
+    units: list[RenderTextUnit],
+) -> bool:
+    """True when merging `fragment` and `neighbour` newly intrudes onto a third unit.
+
+    An axis-aligned union across a neighbouring column (e.g. a trailing `...`
+    joining an adjacent dialogue block) pulls that third unit's glyphs into
+    `union.cropped`, duplicating its lines and garbling OCR.
+    """
+    ux1 = min(fragment.region.x, neighbour.region.x)
+    uy1 = min(fragment.region.y, neighbour.region.y)
+    ux2 = max(
+        fragment.region.x + fragment.region.w,
+        neighbour.region.x + neighbour.region.w,
+    )
+    uy2 = max(
+        fragment.region.y + fragment.region.h,
+        neighbour.region.y + neighbour.region.h,
+    )
+    for other in units:
+        if other is fragment or other is neighbour:
+            continue
+        if not _reading_core(other.source_text):
+            continue
+        ox1, oy1 = other.region.x, other.region.y
+        ox2, oy2 = ox1 + other.region.w, oy1 + other.region.h
+        ix = min(ux2, ox2) - max(ux1, ox1)
+        iy = min(uy2, oy2) - max(uy1, oy1)
+        if ix <= 0 or iy <= 0:
+            continue
+        ov_union = ix * iy
+        ov_existing = max(
+            _box_intersection_area(neighbour.region, other.region),
+            _box_intersection_area(fragment.region, other.region),
+        )
+        other_area = max(1, other.region.w * other.region.h)
+        if ov_union - ov_existing >= 0.05 * other_area:
+            return True
+    return False
 
 
 def _union_region(image: np.ndarray, members: list[TextRegion]) -> TextRegion:
@@ -6114,6 +6167,7 @@ def _merge_lettering_fragments(
             if u is not fragment
             and u.bubble is None
             and _box_gap(u.region, fragment.region) <= max_gap
+            and not _union_overlaps_other(fragment, u, result)
         ]
         neighbour = min(
             neighbours, key=lambda u: _box_gap(u.region, fragment.region), default=None
@@ -6124,10 +6178,27 @@ def _merge_lettering_fragments(
             reading = ocr_engine.extract_reading(union.cropped, union.mask)
             text = reading.text.strip()
             core = _reading_core(text)
+            neighbour_core_len = len(_reading_core(neighbour.source_text))
+            punct_into_clean_dialogue = (
+                is_punct_piece(fragment)
+                and neighbour.style_hint == "dialogue"
+                and neighbour_core_len >= _MIN_DIALOGUE_PUNCT_PROTECT_CHARS
+            )
+            dialogue_ok = not punct_into_clean_dialogue or (
+                len(core) > neighbour_core_len
+                and (
+                    neighbour.ocr_confidence is None
+                    or (
+                        reading.confidence is not None
+                        and reading.confidence >= neighbour.ocr_confidence
+                    )
+                )
+            )
             if (
                 reading.confidence is not None
                 and len(core) >= 2
-                and len(core) >= len(_reading_core(neighbour.source_text))
+                and len(core) >= neighbour_core_len
+                and dialogue_ok
                 and not _is_unsure_lettering_reading(
                     text, reading.confidence, _lettering_floor(text)
                 )
