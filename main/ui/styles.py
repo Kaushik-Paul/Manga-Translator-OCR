@@ -377,6 +377,71 @@ CUSTOM_CSS = """
     white-space: nowrap !important;
 }
 
+/* ── Colab refusal warning banner ───────────────────── */
+.mt-colab-banner {
+    align-items: center !important;
+    justify-content: space-between !important;
+    flex-wrap: wrap !important;
+    gap: 0.75rem 1rem !important;
+    padding: 1rem 1.2rem !important;
+    border: 1.5px solid color-mix(in srgb, var(--mt-danger) 45%, transparent) !important;
+    border-radius: 16px !important;
+    background: color-mix(in srgb, var(--mt-danger) 10%, var(--background-fill-primary)) !important;
+}
+
+.mt-colab-banner.hide {
+    display: none !important;
+}
+
+.mt-colab-banner-body {
+    flex: 1 1 320px !important;
+    min-width: 0 !important;
+}
+
+.mt-colab-alert-title {
+    font-size: 0.98rem;
+    font-weight: 800;
+    color: var(--mt-danger);
+    margin-bottom: 0.25rem;
+}
+
+.mt-colab-alert-meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.35rem 0.75rem;
+    font-size: 0.84rem;
+    color: var(--body-text-color);
+    margin-bottom: 0.3rem;
+}
+
+.mt-colab-alert-reason {
+    font-size: 0.82rem;
+    font-family: var(--font-mono);
+    color: var(--body-text-color);
+    background: color-mix(in srgb, var(--mt-danger) 8%, var(--background-fill-secondary));
+    border: 1px solid color-mix(in srgb, var(--mt-danger) 25%, transparent);
+    border-radius: 8px;
+    padding: 0.4rem 0.6rem;
+    margin: 0.3rem 0;
+    overflow-wrap: anywhere;
+}
+
+.mt-colab-alert-hint {
+    font-size: 0.84rem;
+    color: var(--body-text-color-subdued);
+}
+
+.mt-colab-alert-hint a {
+    color: var(--mt-danger);
+    font-weight: 700;
+    text-decoration: underline;
+}
+
+.mt-colab-reset-btn {
+    flex: 0 0 auto !important;
+    white-space: nowrap !important;
+}
+
 /* ── Cards ──────────────────────────────────────────── */
 .mt-columns {
     align-items: flex-start !important;
