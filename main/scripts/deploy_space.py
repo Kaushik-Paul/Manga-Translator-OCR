@@ -66,6 +66,7 @@ DEPLOY_IGNORE_PATTERNS = [
     "FUTURE_FIXES.md",
     "main/cli.py",
     "main/scripts/**",
+    "tests/**",
     # Laptop CLI watcher only; the Space uses pool.py / space_dispatcher.py directly.
     "main/colab/runner.py",
 ]
