@@ -538,11 +538,11 @@ def group_text_by_bubbles(
         for b in (bubbles or [])
         if b.w * b.h <= _MAX_BUBBLE_BOX_PAGE_SHARE * page_h * page_w
     ]
+    box_fill_wrappers = [
+        _Fill(x=b.x1, y=b.y1, mask=np.ones((b.h, b.w), dtype=bool), valid=True)
+        for b in valid_boxes
+    ]
     if valid_boxes:
-        box_fill_wrappers = [
-            _Fill(x=b.x1, y=b.y1, mask=np.ones((b.h, b.w), dtype=bool), valid=True)
-            for b in valid_boxes
-        ]
         # Map each valid fill to a detected balloon box that holds >= 80% of it
         # (skipping stray boxes nested inside a higher-scoring box).
         boxed_fill_to_box: dict[int, int] = {}
@@ -590,6 +590,11 @@ def group_text_by_bubbles(
                         inner.area,
                     )
                     break
+
+    # --- 2d. demote unboxed fills over shaded/tinted clothing or walls ---
+    _demote_unboxed_art_fills(
+        image, binary, all_fills, box_fills, box_fill_wrappers
+    )
 
     # --- 3. build units: split blocks across balloons, merge blocks sharing one ---
     uf = _UnionFind(len(all_fills))
@@ -744,9 +749,9 @@ def group_text_by_bubbles(
     groups = _absorb_text_inside_balloons(groups)
     groups = _merge_split_columns(groups, bubbles or [], (page_h, page_w))
     groups = _merge_narrow_overlapping_balloons(groups, page_h)
-    _recover_unmasked_balloon_ink(groups, image, binary)
     _recover_unmasked_balloon_groups(groups, image, binary, bubbles or [])
     _mark_confirmed_balloons(groups, bubbles or [], (page_h, page_w), image)
+    _recover_unmasked_balloon_ink(groups, image, binary)
     _absorb_unclaimed_balloon_marks(
         groups, labels, stats, valid_comp, claimed, dropped_colour_ids, chroma, image
     )
@@ -1680,6 +1685,76 @@ def _merge_narrow_overlapping_balloons(
     return groups
 
 
+def _demote_unboxed_art_fills(
+    image: NDArray,
+    text_binary: NDArray,
+    all_fills: list[_Fill],
+    box_fills: set[int],
+    box_fill_wrappers: list[_Fill],
+) -> None:
+    """Invalidate unboxed flood fills over shaded/tinted clothing or walls.
+
+    Flood fills inside RT-DETR-v2 balloon boxes (including translucent or
+    pastel balloons) and compact closed white balloons stay intact.  Unboxed
+    fills that are neither boxed nor closed white balloons are only kept when
+    their surface is genuinely flat, achromatic white paper (or flat black),
+    not beige clothing, shaded walls, or textured art.
+    """
+    page_h = image.shape[0]
+    dilate7 = np.ones((7, 7), np.uint8)
+    for fi, fill in enumerate(all_fills):
+        if not fill.valid or fill.area == 0 or fi in box_fills:
+            continue
+        if any(_share_inside_box(fill, bw) >= 0.50 for bw in box_fill_wrappers):
+            continue
+        ys, xs = np.nonzero(fill.mask)
+        if ys.size == 0:
+            continue
+        mx1, my1 = int(xs.min()), int(ys.min())
+        mx2, my2 = int(xs.max()) + 1, int(ys.max()) + 1
+        tight_mask = fill.mask[my1:my2, mx1:mx2].astype(np.uint8) * 255
+        tight_bubble = BubbleMask(x=fill.x + mx1, y=fill.y + my1, mask=tight_mask)
+        if _is_closed_white_balloon(image, tight_bubble, page_h):
+            continue
+        fx1, fy1 = tight_bubble.x, tight_bubble.y
+        fx2, fy2 = fx1 + tight_bubble.w, fy1 + tight_bubble.h
+        roi = image[fy1:fy2, fx1:fx2]
+        tm_d = cv2.dilate(text_binary[fy1:fy2, fx1:fx2], dilate7) > 0
+        surf = (tight_mask > 0) & ~tm_d
+        if int(np.count_nonzero(surf)) < 16:
+            continue
+        gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)[surf]
+        sat = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)[:, :, 1][surf]
+        med_gray = float(np.median(gray))
+        gray_p10, gray_p90 = (float(v) for v in np.percentile(gray, (10, 90)))
+        gray_std = float(np.std(gray))
+        sat_med, sat_p90 = (float(v) for v in np.percentile(sat, (50, 90)))
+        is_flat_black = (
+            med_gray <= 60.0
+            and sat_med <= 15.0
+            and (gray_p90 - gray_p10) <= 25.0
+            and gray_std <= 20.0
+        )
+        is_flat_white = (
+            med_gray >= 238.0
+            and sat_med <= 10.0
+            and sat_p90 <= 20.0
+            and (gray_p90 - gray_p10) <= 20.0
+            and gray_std <= 18.0
+        )
+        if not (is_flat_white or is_flat_black):
+            fill.valid = False
+            logger.debug(
+                "Layout: demoted unboxed shaded/tinted surface fill "
+                "(%d px, gray=%.0f±%.1f, sat=%.0f/%.0f).",
+                fill.area,
+                med_gray,
+                gray_std,
+                sat_med,
+                sat_p90,
+            )
+
+
 def _is_closed_white_balloon(
     image: NDArray, bubble: BubbleMask, page_h: int
 ) -> bool:
@@ -1782,7 +1857,7 @@ def _recover_unmasked_balloon_ink(
     dilate11 = np.ones((11, 11), np.uint8)
     for g in groups:
         b = g.bubble
-        if b is None or b.w < 16 or b.h < 16:
+        if b is None or not b.confirmed or b.w < 16 or b.h < 16:
             continue
         roi = image[b.y : b.y + b.h, b.x : b.x + b.w]
         lab = cv2.cvtColor(roi, cv2.COLOR_BGR2Lab).astype(np.float32)
