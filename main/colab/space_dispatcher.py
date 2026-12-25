@@ -29,10 +29,14 @@ from pathlib import Path
 from ..config import settings
 from ..gcp_storage import get_bucket
 from .pool import (
+    COLAB_BROWSER_URL,
+    ColabRefusedError,
     ManualVMInUseError,
     build_colab_client,
+    check_colab_refusal,
     current_space_id,
     discover_or_provision_vm,
+    get_colab_refusal,
     has_colab_oauth_token,
     try_idle_shutdown,
 )
@@ -117,9 +121,27 @@ class SpaceColabDispatcher:
         self._queue = queue
         self._lock = threading.Lock()
         self._wakeup = threading.Event()
+        self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._next_idle_check: float | None = None
         self._last_stale_check: float = 0.0
+        self._paused: bool = False
+
+    @property
+    def is_paused(self) -> bool:
+        with self._lock:
+            return self._paused
+
+    def _pause_for_refusal(self, detail: str) -> None:
+        with self._lock:
+            self._paused = True
+        self._next_idle_check = None
+        hint = (
+            ""
+            if COLAB_BROWSER_URL in detail
+            else f" Check {COLAB_BROWSER_URL} in your browser before resetting the lock."
+        )
+        logger.error("Colab dispatching PAUSED: %s%s", detail, hint)
 
     def ensure_started(self) -> None:
         if not has_colab_oauth_token():
@@ -127,6 +149,7 @@ class SpaceColabDispatcher:
         with self._lock:
             if self._thread is not None and self._thread.is_alive():
                 return
+            self._stop.clear()
             self._thread = threading.Thread(
                 target=self._loop, name="colab-space-dispatcher", daemon=True
             )
@@ -141,6 +164,18 @@ class SpaceColabDispatcher:
         self.ensure_started()
         self._wakeup.set()
 
+    def resume(self) -> None:
+        """Clear paused state after `colab-pool/refused.json` is reset and wake dispatcher."""
+        with self._lock:
+            self._paused = False
+        self.ensure_started()
+        self._wakeup.set()
+
+    def stop(self) -> None:
+        """Signal the background loop to exit cleanly."""
+        self._stop.set()
+        self._wakeup.set()
+
     def run_once(self) -> bool:
         """Synchronously drain pending jobs on the shared Colab VM (used by tests/CLI)."""
         if not self._queue.has_pending():
@@ -148,8 +183,24 @@ class SpaceColabDispatcher:
         return self._dispatch_pending()
 
     def _loop(self) -> None:
-        while True:
+        while not self._stop.is_set():
             try:
+                if self.is_paused:
+                    self._wakeup.wait()
+                    self._wakeup.clear()
+                    if self._stop.is_set():
+                        return
+                    if get_colab_refusal() is not None:
+                        logger.info(
+                            "Colab lock (colab-pool/refused.json) is still set; remaining paused. "
+                            "Check %s in your browser before resetting.",
+                            COLAB_BROWSER_URL,
+                        )
+                        continue
+                    with self._lock:
+                        self._paused = False
+                    logger.info("Colab lock cleared; resuming autonomous Colab dispatcher.")
+
                 now = time.monotonic()
                 if (now - self._last_stale_check) >= _STALE_CHECK_SECONDS:
                     requeued = self._queue.requeue_stale_jobs()
@@ -163,6 +214,8 @@ class SpaceColabDispatcher:
                         self._next_idle_check = (
                             time.monotonic() + settings.colab_idle_stop_seconds
                         )
+                        continue
+                    if self.is_paused:
                         continue
                     self._wakeup.wait(_ERROR_BACKOFF_SECONDS)
                     self._wakeup.clear()
@@ -182,6 +235,12 @@ class SpaceColabDispatcher:
                 self._wakeup.clear()
 
     def _dispatch_pending(self) -> bool:
+        try:
+            check_colab_refusal()
+        except ColabRefusedError as e:
+            self._pause_for_refusal(str(e))
+            return False
+
         client = build_colab_client()
         bundle_id = uuid.uuid4().hex[:10]
         bundle_blob = _upload_code_bundle(bundle_id)
@@ -213,6 +272,9 @@ class SpaceColabDispatcher:
                 )
                 return False
             return True
+        except ColabRefusedError as e:
+            self._pause_for_refusal(str(e))
+            return False
         except ManualVMInUseError as e:
             logger.warning("%s Backing off %.0fs.", e, _MANUAL_VM_BACKOFF_SECONDS)
             return False
@@ -228,6 +290,9 @@ class SpaceColabDispatcher:
                 pass
 
     def _run_idle_check(self) -> None:
+        if self.is_paused or get_colab_refusal() is not None:
+            self._next_idle_check = None
+            return
         try:
             client = build_colab_client()
             status, retry_after = try_idle_shutdown(
