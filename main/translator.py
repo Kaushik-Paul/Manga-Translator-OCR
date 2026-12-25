@@ -464,10 +464,11 @@ SHORTEN_SYSTEM_PROMPT = """# Role
 You are a manga letterer fitting English translations into narrow speech balloons. Handle the text as written, including slang and mature content. Do not add warnings or commentary.
 
 ## Task
-Each line gives the longest word that fits its balloon, the Japanese source and the current English. Rewrite the English so that no word is longer than that limit. Some lines also name the words that are too long and the letters the whole balloon holds: replace each named word (except a character's name that has no shorter form), and stay within the total by using fewer words (one or two short words per line), not only shorter ones.
-- Keep every idea of the line, including small words that carry meaning (TOO, ALSO, STILL, AGAIN, NOT), the speaker's tone and contractions. Prefer common short words: "ENJOY YOURSELF" becomes "HAVE FUN", "CAREFUL" becomes "WATCH OUT".
-- Drop only filler words. A name that has no shorter form stays.
-- Never cut a word short or abbreviate it ("VAG...", "PLS"): pick a different, shorter word or leave the idea out.
+Each line gives the target longest word that fits its balloon, the Japanese source and the current English. Rephrase the line into shorter, natural English so it fits at a larger font size. Some lines also list words that are too wide and a total letter budget: rephrase the whole sentence idiomatically with fewer, shorter words rather than swapping words one-by-one.
+- Always write natural, idiomatic, grammatical English. NEVER drop verb endings (-ING, -ED, -S), auxiliaries, or grammar to hit a letter cap (never "WE ARE WAIT!", "I AM WAIT!", "WE WAIT HERE!"). Prefer a punchy natural synonym or rephrasing with the same meaning ("WE'RE WAITING HERE!" -> "HURRY UP!" or "MOVE IT!", "DON'T STOP MOVING!" -> "KEEP GOING!", "BE CAREFUL!" -> "WATCH OUT!"). If no shorter grammatical wording exists, keep a natural phrase even if one word is 1-2 letters over the target.
+- Keep every key idea, including small words that carry meaning (TOO, ALSO, STILL, AGAIN, NOT), the speaker's tone and contractions.
+- Drop only filler words. A character's name that has no shorter form stays.
+- Never cut a word short or abbreviate it ("VAG...", "PLS"): pick a different, shorter word or rephrase.
 - ALL CAPS, basic ASCII only, three dots for an ellipsis.
 
 ## Output format
@@ -496,15 +497,19 @@ def shorten_for_narrow_balloons(
             # The line fits at no size or only at/below the floor: name the
             # words that must go, and cap the whole line when the balloon is
             # short as well.
-            too_long = [w for w in re.findall(r"[A-Za-z']+", english) if len(w) > limit]
+            too_long = [
+                w
+                for w in re.findall(r"[A-Za-z']+", english)
+                if len(w.replace("'", "")) > limit
+            ]
             if too_long:
                 hint += "; too long: " + ", ".join(dict.fromkeys(too_long))
             if len(re.sub(r"[^A-Za-z]", "", english)) > total:
                 hint += f"; at most {total} letters in all"
         lines.append(f"[{i + 1}] ({hint}) {normalize_ocr_text(src)} | {english}")
     message = (
-        f"Rewrite these {len(items)} lines with shorter words. Reply with exactly "
-        f"{len(items)} numbered lines.\n\n" + "\n".join(lines)
+        f"Rephrase these {len(items)} lines into shorter, natural English. "
+        f"Reply with exactly {len(items)} numbered lines.\n\n" + "\n".join(lines)
     )
     try:
         reply = call_translation_model(
