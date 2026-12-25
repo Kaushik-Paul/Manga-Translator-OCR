@@ -881,6 +881,23 @@ def _boxes_overlap_heavily(a: DetectedBlock, b: DetectedBlock) -> bool:
     return (iw * ih) / min_area >= _MAX_SPLIT_BOX_OVERLAP
 
 
+def _is_narrow_overlapping_split(
+    a: DetectedBlock, b: DetectedBlock, page_h: int
+) -> bool:
+    """True when splitting a fill along ``a`` and ``b`` would make an unrenderably
+    narrow vertical lobe overlapping its sibling (e.g. karamitsuku/87's 47 px
+    right lobe overlapping its 69 px left lobe inside one connected balloon).
+    """
+    min_font = max(12, int(round(page_h * 0.008)))
+    max_narrow_w = max(48, int(round(4.0 * min_font)))
+    narrow = a if a.w <= b.w else b
+    if narrow.w >= max_narrow_w or narrow.h < 1.8 * narrow.w:
+        return False
+    ix = min(a.x2, b.x2) - max(a.x1, b.x1)
+    iy = min(a.y2, b.y2) - max(a.y1, b.y1)
+    return ix >= 0.15 * min(a.w, b.w) and iy >= 0.40 * min(a.h, b.h)
+
+
 def _split_box_fill(fill: _Fill, box: DetectedBlock) -> _Fill:
     """Intersect a split flood fill with a detected balloon's interior ellipse.
 
@@ -1024,6 +1041,7 @@ def _apply_bubble_boxes(
         ]
         if len(qualifying) >= 2 and any(
             not _boxes_overlap_heavily(boxes[a], boxes[b])
+            and not _is_narrow_overlapping_split(boxes[a], boxes[b], page_h)
             for idx_a, a in enumerate(qualifying)
             for b in qualifying[idx_a + 1 :]
         ):
