@@ -610,38 +610,47 @@ def group_text_by_bubbles(
     # balloon unit when its glyphs are a sensible share of the "balloon".
     groups: list[TextGroup] = []
     claimed = np.zeros(n, dtype=bool)
+    dropped_colour_ids: set[int] = set()
     chroma: NDArray | None = None
     for key, ids in units.items():
+        bubble: BubbleMask | None = None
+        root = key[1]
+        members: list[int] = []
+        if key[0] == "bubble":
+            members = [
+                f for f in range(len(all_fills)) if all_fills[f].valid and uf.find(f) == root
+            ]
+            bubble = _union_fills([all_fills[f] for f in members])
+            if bubble.area == 0:
+                bubble = None
         if key[0] == "bubble" and len(ids) > 1:
             if chroma is None:
                 lab = cv2.cvtColor(image, cv2.COLOR_BGR2LAB).astype(np.float32)
                 chroma = np.hypot(lab[..., 1] - 128.0, lab[..., 2] - 128.0)
-            ids = _without_colour_lettering(ids, labels, stats, chroma)
+            kept_ids = _without_colour_lettering(
+                ids, labels, stats, chroma, bubble_fill=bubble
+            )
+            if len(kept_ids) < len(ids):
+                dropped_colour_ids.update(set(ids) - set(kept_ids))
+                ids = kept_ids
         gx1, gy1, gx2, gy2 = _bbox_of(stats, ids)
         local = labels[gy1:gy2, gx1:gx2]
         gmask = np.isin(local, ids).astype(np.uint8) * 255
-        bubble: BubbleMask | None = None
-        if key[0] == "bubble":
-            root = key[1]
-            members = [f for f in range(len(all_fills)) if all_fills[f].valid and uf.find(f) == root]
-            bubble = _union_fills([all_fills[f] for f in members])
-            if bubble.area == 0:
-                bubble = None
-            else:
-                bubble = _include_text_footprint(bubble, gmask, gx1, gy1)
-                split_ids = {
-                    all_fills[f].split_from
+        if bubble is not None:
+            bubble = _include_text_footprint(bubble, gmask, gx1, gy1)
+            split_ids = {
+                all_fills[f].split_from
+                for f in members
+                if all_fills[f].split_from is not None
+            }
+            if len(split_ids) == 1:
+                bubble.split_from = next(iter(split_ids))
+            if root in cut_roots:
+                bubble.parts = [
+                    _fill_in_frame(all_fills[f], bubble)
                     for f in members
-                    if all_fills[f].split_from is not None
-                }
-                if len(split_ids) == 1:
-                    bubble.split_from = next(iter(split_ids))
-                if root in cut_roots:
-                    bubble.parts = [
-                        _fill_in_frame(all_fills[f], bubble)
-                        for f in members
-                        if f not in bridges
-                    ]
+                    if f not in bridges
+                ]
         groups.append(
             TextGroup(
                 x1=gx1, y1=gy1, x2=gx2, y2=gy2,
@@ -659,6 +668,9 @@ def group_text_by_bubbles(
     _recover_unmasked_balloon_ink(groups, image, binary)
     _recover_unmasked_balloon_groups(groups, image, binary, bubbles or [])
     _mark_confirmed_balloons(groups, bubbles or [], (page_h, page_w), image)
+    _absorb_unclaimed_balloon_marks(
+        groups, labels, stats, valid_comp, claimed, dropped_colour_ids, chroma, image
+    )
 
     residual_ids = np.nonzero(valid_comp & ~claimed)[0]
     residual = (
@@ -691,17 +703,25 @@ _FOREIGN_THICKNESS_FACTOR = 1.6
 
 
 def _without_colour_lettering(
-    ids: list[int], labels: NDArray, stats: NDArray, chroma: NDArray
+    ids: list[int],
+    labels: NDArray,
+    stats: NDArray,
+    chroma: NDArray,
+    bubble_fill: BubbleMask | None = None,
 ) -> list[int]:
     """A balloon unit's glyph components without coloured SFX lettering.
 
     A see-through balloon's box ellipse and its text block's box can take in
     strokes of a big coloured SFX beside the balloon (dosei/30: pink グボッ
-    over the balloon's tail); they were erased with the balloon's text and
-    left blotches.  Components far more colourful than the rest of the
-    unit's text are dropped when they include a piece much bigger than its
-    glyphs, so they go to the lettering path instead.  A coloured word in
-    dark dialogue is glyph-sized and stays.
+    over the balloon's tail; dosei/48: pink ズップッ straddling the rim of
+    ママっ！); they were erased with the balloon's text into blotches and
+    turned its English pink.  High-chroma pieces are dropped when either:
+    - they include a piece much bigger than the unit's dialogue glyphs in both
+      dimensions, or
+    - the balloon has neutral dialogue glyphs strictly inside ``bubble_fill``
+      while the bright coloured pieces protrude outside ``bubble_fill``.
+    A coloured emphasis word inside dark dialogue (almarosso/12's pink
+    セックスドラッグ) is glyph-sized and strictly inside the balloon, so it stays.
     """
     if len(ids) < 2:
         return ids
@@ -710,6 +730,41 @@ def _without_colour_lettering(
         x, y, w, h = (int(v) for v in stats[cid, :4])
         local = labels[y : y + h, x : x + w] == cid
         ink[cid] = float(np.percentile(chroma[y : y + h, x : x + w][local], 80))
+
+    if bubble_fill is not None and bubble_fill.area > 0:
+        neutral = [c for c in ids if ink[c] < 18.0]
+        bright = [c for c in ids if ink[c] >= _FOREIGN_MIN_CHROMA]
+        if len(neutral) >= 2 and bright:
+            bx1, by1 = bubble_fill.x, bubble_fill.y
+            bx2, by2 = bx1 + bubble_fill.w, by1 + bubble_fill.h
+
+            def _outside_fill_frac(cid: int) -> float:
+                x, y, w, h = (int(v) for v in stats[cid, :4])
+                comp = labels[y : y + h, x : x + w] == cid
+                total = int(np.count_nonzero(comp))
+                if total == 0:
+                    return 0.0
+                ix1, iy1 = max(x, bx1), max(y, by1)
+                ix2, iy2 = min(x + w, bx2), min(y + h, by2)
+                if ix2 <= ix1 or iy2 <= iy1:
+                    return 1.0
+                sub_comp = comp[iy1 - y : iy2 - y, ix1 - x : ix2 - x]
+                sub_fill = (
+                    bubble_fill.mask[iy1 - by1 : iy2 - by1, ix1 - bx1 : ix2 - bx1] > 0
+                )
+                return 1.0 - float(np.count_nonzero(sub_comp & sub_fill)) / total
+
+            if (
+                max(_outside_fill_frac(c) for c in neutral) < 0.10
+                and max(_outside_fill_frac(c) for c in bright) >= 0.20
+            ):
+                kept_rim = [c for c in ids if c not in bright]
+                logger.debug(
+                    "Layout: %d rim-protruding coloured lettering piece(s) left out of a balloon unit.",
+                    len(bright),
+                )
+                return kept_rim
+
     areas = {cid: int(stats[cid, cv2.CC_STAT_AREA]) for cid in ids}
     order = sorted(ids, key=lambda c: ink[c])
     half, seen, reference = sum(areas.values()) / 2.0, 0, ink[order[-1]]
@@ -740,6 +795,103 @@ def _without_colour_lettering(
         "Layout: %d coloured lettering piece(s) left out of a balloon unit.", len(foreign)
     )
     return kept
+
+
+def _absorb_unclaimed_balloon_marks(
+    groups: list[TextGroup],
+    labels: NDArray,
+    stats: NDArray,
+    valid_comp: NDArray,
+    claimed: NDArray,
+    dropped_colour_ids: set[int],
+    chroma: NDArray | None,
+    image: NDArray,
+) -> None:
+    """Absorb unclaimed detector-mask punctuation strictly inside confirmed balloons.
+
+    Small punctuation marks in ``text_mask`` (e.g. ``！`` below ``ママっ`` on
+    dosei/48) can miss region extraction and stay in residual, leaving the mark
+    unerased below the English translation.  Attach them to the confirmed
+    balloon they sit inside when aligned with its text and matching its chroma.
+    """
+    unclaimed = [
+        int(c) for c in np.nonzero(valid_comp & ~claimed)[0] if int(c) not in dropped_colour_ids
+    ]
+    if not unclaimed:
+        return
+    confirmed = [g for g in groups if g.bubble is not None and g.bubble.confirmed]
+    if not confirmed:
+        return
+    if chroma is None:
+        lab = cv2.cvtColor(image, cv2.COLOR_BGR2LAB).astype(np.float32)
+        chroma = np.hypot(lab[..., 1] - 128.0, lab[..., 2] - 128.0)
+
+    page_h, page_w = image.shape[:2]
+    for g in confirmed:
+        b = g.bubble
+        assert b is not None
+        g_local = g.text_mask > 0
+        if not np.any(g_local):
+            continue
+        g_chroma = float(
+            np.percentile(chroma[g.y1 : g.y2, g.x1 : g.x2][g_local], 80)
+        )
+        glyph = (
+            float(np.median([max(stats[c, 2], stats[c, 3]) for c in g.component_ids]))
+            if g.component_ids
+            else float(max(16, min(g.w, g.h)))
+        )
+        max_gap = max(18.0, 1.5 * glyph)
+        added: list[int] = []
+        for cid in unclaimed:
+            if claimed[cid]:
+                continue
+            cx, cy, cw, ch, area = (int(v) for v in stats[cid, :5])
+            if max(cw, ch) > 1.5 * glyph or area > max(400, int(glyph * glyph)):
+                continue
+            # Must sit strictly inside this balloon's mask.
+            if cx < b.x or cy < b.y or cx + cw > b.x + b.w or cy + ch > b.y + b.h:
+                continue
+            comp = labels[cy : cy + ch, cx : cx + cw] == cid
+            in_b = b.mask[cy - b.y : cy + ch - b.y, cx - b.x : cx + cw - b.x] > 0
+            if float(np.mean(in_b[comp])) < 0.90:
+                continue
+            # Aligned with the group's text column/row and close to it.
+            dx = max(g.x1 - (cx + cw), 0, cx - g.x2)
+            dy = max(g.y1 - (cy + ch), 0, cy - g.y2)
+            vert_aligned = cx + cw > g.x1 - 4 and cx < g.x2 + 4 and dy <= max_gap
+            horiz_aligned = cy + ch > g.y1 - 4 and cy < g.y2 + 4 and dx <= max_gap
+            if not (vert_aligned or horiz_aligned):
+                continue
+            c_chroma = float(
+                np.percentile(chroma[cy : cy + ch, cx : cx + cw][comp], 80)
+            )
+            if abs(c_chroma - g_chroma) >= 25.0:
+                continue
+            added.append(cid)
+
+        if not added:
+            continue
+        nx1 = max(0, min(g.x1, *(int(stats[c, 0]) for c in added)))
+        ny1 = max(0, min(g.y1, *(int(stats[c, 1]) for c in added)))
+        nx2 = min(page_w, max(g.x2, *(int(stats[c, 0] + stats[c, 2]) for c in added)))
+        ny2 = min(page_h, max(g.y2, *(int(stats[c, 1] + stats[c, 3]) for c in added)))
+        merged = np.zeros((ny2 - ny1, nx2 - nx1), dtype=np.uint8)
+        merged[g.y1 - ny1 : g.y2 - ny1, g.x1 - nx1 : g.x2 - nx1] = g.text_mask
+        sub_labels = labels[ny1:ny2, nx1:nx2]
+        merged[np.isin(sub_labels, added)] = 255
+        g.x1, g.y1, g.x2, g.y2 = nx1, ny1, nx2, ny2
+        g.text_mask = merged
+        g.component_ids = sorted(set(g.component_ids) | set(added))
+        g.bubble = _include_text_footprint(b, merged, nx1, ny1)
+        for cid in added:
+            claimed[cid] = True
+        logger.debug(
+            "Layout: absorbed %d unclaimed mark(s) inside confirmed balloon at (%d,%d).",
+            len(added),
+            b.x,
+            b.y,
+        )
 
 
 # Balloon boxes larger than this share of the page are panels, not balloons.
