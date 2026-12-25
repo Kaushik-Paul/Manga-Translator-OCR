@@ -658,7 +658,7 @@ def group_text_by_bubbles(
     groups = _merge_narrow_overlapping_balloons(groups, page_h)
     _recover_unmasked_balloon_ink(groups, image, binary)
     _recover_unmasked_balloon_groups(groups, image, binary, bubbles or [])
-    _mark_confirmed_balloons(groups, bubbles or [], (page_h, page_w))
+    _mark_confirmed_balloons(groups, bubbles or [], (page_h, page_w), image)
 
     residual_ids = np.nonzero(valid_comp & ~claimed)[0]
     residual = (
@@ -1419,18 +1419,59 @@ def _merge_narrow_overlapping_balloons(
     return groups
 
 
+def _is_closed_white_balloon(
+    image: NDArray, bubble: BubbleMask, page_h: int
+) -> bool:
+    """True when an unboxed flood fill is visibly a compact white speech balloon.
+
+    RT-DETR-v2 sometimes misses crisp black-outlined SFX balloons (almarosso/12's
+    ゴクッ) or tiny white oval moan balloons (pentacle/52's はぁ).  A plain white
+    panel wall (kaki/56's ちゅぷっ) is larger, irregular (fill ratio < 0.65), and
+    lacks a closed contrast ring around its perimeter.
+    """
+    if bubble.w < 16 or bubble.h < 16:
+        return False
+    fill_ratio = float(bubble.area) / max(1, bubble.w * bubble.h)
+    if fill_ratio < 0.65:
+        return False
+    h, w = image.shape[:2]
+    pad = 6
+    x1, y1 = max(0, bubble.x - pad), max(0, bubble.y - pad)
+    x2, y2 = min(w, bubble.x + bubble.w + pad), min(h, bubble.y + bubble.h + pad)
+    local_mask = np.zeros((y2 - y1, x2 - x1), dtype=np.uint8)
+    local_mask[
+        bubble.y - y1 : bubble.y + bubble.h - y1,
+        bubble.x - x1 : bubble.x + bubble.w - x1,
+    ] = (bubble.mask > 0).astype(np.uint8) * 255
+    outer = (cv2.dilate(local_mask, np.ones((7, 7), np.uint8)) > 0) & ~(local_mask > 0)
+    inner = local_mask > 0
+    if not np.any(outer) or not np.any(inner):
+        return False
+    gray = cv2.cvtColor(image[y1:y2, x1:x2], cv2.COLOR_BGR2GRAY)
+    med_in = float(np.median(gray[inner]))
+    if med_in < 230.0:
+        return False
+    step_ring = float(np.mean((med_in - gray[outer].astype(np.float32)) >= 35.0))
+    if step_ring >= 0.75:
+        return True
+    small_limit = max(90, int(round(page_h * 0.08)))
+    return med_in >= 240.0 and max(bubble.w, bubble.h) <= small_limit and step_ring >= 0.55
+
+
 def _mark_confirmed_balloons(
     groups: list[TextGroup],
     bubbles: list[DetectedBlock],
     page_shape: tuple[int, int],
+    image: NDArray | None = None,
 ) -> None:
-    """Tag each balloon with whether a detected balloon box covers its glyphs.
+    """Tag each balloon with whether a detected balloon box or closed outline confirms it.
 
     A flood fill over a plain white panel wall (kaki/56's handwritten ちゅぷっ
     SFX) produces a valid-looking ``BubbleMask`` without any speech balloon
     around it.  Marking those as unconfirmed lets the OCR gate apply the
     stricter lettering/SFX confidence floor and style inference to them while
-    real balloons keep the relaxed balloon floor.
+    real balloons (boxed by RT-DETR-v2 or bounded by a closed bright outline)
+    keep the relaxed balloon floor.
     """
     page_h, page_w = page_shape
     valid_boxes = [
@@ -1441,9 +1482,6 @@ def _mark_confirmed_balloons(
     for g in groups:
         if g.bubble is None:
             continue
-        if not valid_boxes:
-            g.bubble.confirmed = False
-            continue
         ys, xs = np.nonzero(g.text_mask)
         if ys.size == 0:
             g.bubble.confirmed = False
@@ -1452,7 +1490,12 @@ def _mark_confirmed_balloons(
         covered = np.zeros(ys.size, dtype=bool)
         for b in valid_boxes:
             covered |= (px >= b.x1) & (px < b.x2) & (py >= b.y1) & (py < b.y2)
-        g.bubble.confirmed = float(np.mean(covered)) >= 0.5
+        if float(np.mean(covered)) >= 0.5:
+            g.bubble.confirmed = True
+        elif image is not None and _is_closed_white_balloon(image, g.bubble, page_h):
+            g.bubble.confirmed = True
+        else:
+            g.bubble.confirmed = False
 
 
 def _recover_unmasked_balloon_ink(
