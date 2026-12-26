@@ -49,7 +49,7 @@ cd Manga-Translator-OCR
 
 No model weights are needed locally: detection and OCR run on Modal (see "Deploying Models to Modal" below), and the Modal services download their models themselves.
 
-* **Fonts (`main/fonts/`)**: The comic and CJK fonts the renderer uses ship with the repository. You can also add your favorite custom `.ttf` or `.otf` fonts (e.g., WildWords, AnimeAce) into the `main/fonts/` folder. These will be used to render the translated English text cleanly onto the speech bubbles.
+* **Fonts (`main/fonts/`)**: The comic fonts the renderer uses (`animeace2.otf`, `CCWildWordsRoman.ttf`) ship with the repository. You can also add your favorite custom `.ttf` or `.otf` fonts into the `main/fonts/` folder. These will be used to render the translated English text cleanly onto the speech bubbles.
   * *Important:* After adding your fonts, you must update the font search lists at the top of `main/renderer.py` (e.g., `_DIALOGUE_FONT_SEARCH_PATHS`) to include your new font filenames so the pipeline knows which ones to use.
 
 ### 3. Install dependencies
