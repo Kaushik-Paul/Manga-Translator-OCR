@@ -18,10 +18,13 @@ import logging
 import os
 import re
 import socket
+import tarfile
+import tempfile
 import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from pathlib import Path
 
 from ..gcp_storage import get_bucket
 
@@ -38,9 +41,16 @@ COLAB_BROWSER_URL = "https://colab.research.google.com"
 
 PROJECT_NAME = "translator"
 PROJECT_DIR = f"/content/{PROJECT_NAME}"
-VENV_DIR = f"/content/venvs/{PROJECT_NAME}"
-WORKER_PID_PATH = f"{PROJECT_DIR}/worker.pid"
 LEASE_TTL_SECONDS = 180
+
+_PROJECT_ROOT = Path(__file__).resolve().parents[2]
+_RUNTIME_PREFIX = "colab-queue/runtime"
+# Large unused CJK fonts are excluded so the code bundle stays ~150 KB.
+_SKIP_FONTS = {
+    "NotoSansCJK-Bold.ttc",
+    "wqy-zenhei.ttc",
+    "DroidSansFallbackFull.ttf",
+}
 
 _JSON_SENTINEL = "__POOL_JSON__:"
 _HTTP_STATUS_RE = re.compile(r"\b(401|403|412|429|500|502|503|504)\b")
@@ -534,3 +544,23 @@ else:
         return "stopped", 0.0
     logger.debug("Idle shutdown skipped for %s (%s).", existing.endpoint, status)
     return status, retry_after
+
+
+def upload_code_bundle(bundle_id: str) -> str:
+    """Tar `main/` (excluding pycache and large unused CJK fonts) and upload to GCS."""
+    blob_name = f"{_RUNTIME_PREFIX}/{bundle_id}.tar.gz"
+    with tempfile.NamedTemporaryFile(suffix=".tar.gz", delete=False) as tmp:
+        tar_path = Path(tmp.name)
+    try:
+        with tarfile.open(tar_path, "w:gz") as tf:
+            for path in (_PROJECT_ROOT / "main").rglob("*"):
+                if "__pycache__" in path.parts or path.suffix == ".pyc":
+                    continue
+                if path.name in _SKIP_FONTS:
+                    continue
+                if path.is_file():
+                    tf.add(path, arcname=str(path.relative_to(_PROJECT_ROOT)))
+        get_bucket().blob(blob_name).upload_from_filename(str(tar_path))
+        return blob_name
+    finally:
+        tar_path.unlink(missing_ok=True)

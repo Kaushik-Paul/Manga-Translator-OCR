@@ -17,9 +17,7 @@ Usage:
 
 Environment variables (read from .env):
     COLAB_GPU                Configured Colab GPU (default: T4; L4 also supported)
-    COLAB_IDLE_SECONDS       Seconds to keep models warm after queue empties (default: 120)
     COLAB_POLL_SECONDS       Watcher poll interval when idle (default: 20)
-    COLAB_PARALLEL_PAGES     Concurrent pages inside Colab (default: 4)
 """
 
 from __future__ import annotations
@@ -30,7 +28,6 @@ import os
 import shutil
 import subprocess
 import sys
-import tarfile
 import tempfile
 import time
 import uuid
@@ -46,6 +43,7 @@ from .pool import (
     extract_refusal_details,
     format_refusal_message,
     record_colab_refusal,
+    upload_code_bundle as _upload_code_bundle,
 )
 from .queue import GCSTranslationQueue
 
@@ -53,13 +51,6 @@ logger = logging.getLogger(__name__)
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 _WORKER_SCRIPT = Path(__file__).resolve().parent / "worker.py"
-_RUNTIME_PREFIX = "colab-queue/runtime"
-# Large unused CJK fonts are excluded so the code bundle stays ~150 KB.
-_SKIP_FONTS = {
-    "NotoSansCJK-Bold.ttc",
-    "wqy-zenhei.ttc",
-    "DroidSansFallbackFull.ttf",
-}
 _WORKER_ENV_KEYS = (
     "BASE_URL",
     "API_KEY",
@@ -68,8 +59,8 @@ _WORKER_ENV_KEYS = (
     "GCP_SERVICE_ACCOUNT_BASE64",
     "GCP_BUCKET_NAME",
     "HF_TOKEN",
-    "COLAB_IDLE_SECONDS",
-    "COLAB_PARALLEL_PAGES",
+    "COLAB_PHASE1_WORKERS",
+    "COLAB_PHASE2_WORKERS",
 )
 _SERVICE_NAME = "manga-colab-watcher.service"
 
@@ -91,34 +82,13 @@ def _configured_gpu(primary: str | None) -> str:
     return (primary or settings.colab_gpu or "T4").strip().upper() or "T4"
 
 
-def _upload_code_bundle(session: str) -> str:
-    blob_name = f"{_RUNTIME_PREFIX}/{session}.tar.gz"
-    with tempfile.NamedTemporaryFile(suffix=".tar.gz", delete=False) as tmp:
-        tar_path = Path(tmp.name)
-    try:
-        with tarfile.open(tar_path, "w:gz") as tf:
-            for path in (_PROJECT_ROOT / "main").rglob("*"):
-                if "__pycache__" in path.parts or path.suffix == ".pyc":
-                    continue
-                if path.name in _SKIP_FONTS:
-                    continue
-                if path.is_file():
-                    tf.add(path, arcname=str(path.relative_to(_PROJECT_ROOT)))
-        get_bucket().blob(blob_name).upload_from_filename(str(tar_path))
-        return blob_name
-    finally:
-        tar_path.unlink(missing_ok=True)
-
-
-def _build_worker_env_file(bundle_blob: str, idle_seconds: int | None) -> Path:
+def _build_worker_env_file(bundle_blob: str) -> Path:
     lines: list[str] = []
     for key in _WORKER_ENV_KEYS:
         val = os.getenv(key, "").strip()
         if val:
             lines.append(f"{key}={val}")
     lines.append(f"COLAB_BUNDLE_BLOB={bundle_blob}")
-    if idle_seconds is not None:
-        lines.append(f"COLAB_IDLE_SECONDS={idle_seconds}")
     with tempfile.NamedTemporaryFile("w", suffix=".env", delete=False, encoding="utf-8") as tmp:
         tmp.write("\n".join(lines) + "\n")
         return Path(tmp.name)
@@ -126,7 +96,6 @@ def _build_worker_env_file(bundle_blob: str, idle_seconds: int | None) -> Path:
 
 def run_colab_session(
     gpu: str | None = None,
-    idle_seconds: int | None = None,
 ) -> bool:
     """Allocate a Colab GPU VM once, drain the GCS queue, and always release the VM."""
     check_colab_refusal()
@@ -134,7 +103,7 @@ def run_colab_session(
     candidate = _configured_gpu(gpu)
     session = f"manga-{uuid.uuid4().hex[:8]}"
     bundle_blob = _upload_code_bundle(session)
-    env_file = _build_worker_env_file(bundle_blob, idle_seconds)
+    env_file = _build_worker_env_file(bundle_blob)
 
     allocated = False
     try:
@@ -208,17 +177,15 @@ def run_colab_session(
 def watch_queue(
     gpu: str | None = None,
     poll_seconds: int = 20,
-    idle_seconds: int | None = None,
 ) -> None:
     """Poll GCS for pending jobs and launch Colab whenever work arrives."""
     queue = GCSTranslationQueue()
     stale_check_every = 180.0
     last_stale_check = 0.0
     logger.info(
-        "Watching GCS queue (poll=%ds, gpu=%s, idle=%ss)...",
+        "Watching GCS queue (poll=%ds, gpu=%s)...",
         poll_seconds,
         _configured_gpu(gpu),
-        idle_seconds if idle_seconds is not None else os.getenv("COLAB_IDLE_SECONDS", "120"),
     )
     while True:
         try:
@@ -231,7 +198,7 @@ def watch_queue(
 
             if queue.has_pending():
                 logger.info("Pending job(s) detected in GCS; starting Colab GPU worker.")
-                ok = run_colab_session(gpu=gpu, idle_seconds=idle_seconds)
+                ok = run_colab_session(gpu=gpu)
                 if not ok:
                     logger.warning("Colab run failed; backing off 60s before retry.")
                     time.sleep(60)
@@ -256,7 +223,7 @@ def _service_path() -> Path:
     return Path.home() / ".config" / "systemd" / "user" / _SERVICE_NAME
 
 
-def _install_service(gpu: str | None, poll_seconds: int, idle_seconds: int | None) -> None:
+def _install_service(gpu: str | None, poll_seconds: int) -> None:
     uv_bin = shutil.which("uv") or str(Path.home() / ".local" / "bin" / "uv")
     cmd_parts = [
         uv_bin,
@@ -270,8 +237,6 @@ def _install_service(gpu: str | None, poll_seconds: int, idle_seconds: int | Non
     ]
     if gpu:
         cmd_parts.extend(["--gpu", gpu])
-    if idle_seconds is not None:
-        cmd_parts.extend(["--idle-seconds", str(idle_seconds)])
 
     unit = (
         "[Unit]\n"
@@ -349,12 +314,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=int(os.getenv("COLAB_POLL_SECONDS", "20")),
         help="Seconds between GCS checks in --watch mode (default: 20).",
     )
-    parser.add_argument(
-        "--idle-seconds",
-        type=int,
-        default=None,
-        help="Seconds Colab stays warm after draining the queue (default: 120).",
-    )
     return parser.parse_args(argv)
 
 
@@ -367,7 +326,7 @@ def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
 
     if args.install_service:
-        _install_service(args.gpu, args.poll_seconds, args.idle_seconds)
+        _install_service(args.gpu, args.poll_seconds)
         return
     if args.uninstall_service:
         _uninstall_service()
@@ -388,12 +347,12 @@ def main(argv: list[str] | None = None) -> None:
             logger.info("No pending jobs in GCS queue.")
             return
         try:
-            ok = run_colab_session(gpu=args.gpu, idle_seconds=args.idle_seconds)
+            ok = run_colab_session(gpu=args.gpu)
         except ColabRefusedError as e:
             logger.error("%s", e)
             sys.exit(1)
         sys.exit(0 if ok else 1)
-    watch_queue(gpu=args.gpu, poll_seconds=args.poll_seconds, idle_seconds=args.idle_seconds)
+    watch_queue(gpu=args.gpu, poll_seconds=args.poll_seconds)
 
 
 if __name__ == "__main__":
