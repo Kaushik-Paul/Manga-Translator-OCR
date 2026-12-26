@@ -1861,6 +1861,75 @@ def _lettering_ink_strokes(
 _MIN_COLORED_LETTERING_MASK_COVERAGE = 0.50
 _MIN_COLORED_LETTERING_REACH_COVERAGE = 0.85
 _MIN_COLORED_LETTERING_INK_PIXELS = 40
+_EDGE_CLIP_MAX_CHARS = 3
+_EDGE_CLIP_MAX_PAGE_SHARE = 0.08
+_EDGE_CLIP_INK_MAX_DIFF = 45.0
+
+
+def _is_page_edge_clipped_short_lettering(
+    image: np.ndarray, unit: RenderTextUnit
+) -> bool:
+    """True when a tiny non-balloon SFX/moan is physically cut off by a page edge.
+
+    When a 1-3 character moan on the art is sliced by y=0 (or another page
+    border), the remaining half-glyph often resembles a different kana
+    (dosei/18: top-clipped はぁ reads as よあ -> "YEAH"). Leave it untouched.
+    """
+    region = unit.region
+    if unit.bubble is not None or region.mask is None:
+        return False
+    core = _reading_core(unit.source_text)
+    if not (0 < len(core) <= _EDGE_CLIP_MAX_CHARS):
+        return False
+    ys, xs = np.nonzero(region.mask)
+    if ys.size == 0:
+        return False
+    img_h, img_w = image.shape[:2]
+    gx1, gy1 = region.x + int(xs.min()), region.y + int(ys.min())
+    gx2, gy2 = region.x + int(xs.max()) + 1, region.y + int(ys.max()) + 1
+    gw, gh = gx2 - gx1, gy2 - gy1
+    if max(gw, gh) > max(64, int(round(img_h * _EDGE_CLIP_MAX_PAGE_SHARE))):
+        return False
+    margin = max(10, int(round(0.35 * min(gw, gh))))
+    near_top = gy1 <= margin
+    near_bottom = gy2 >= img_h - margin
+    near_left = gx1 <= margin
+    near_right = gx2 >= img_w - margin
+    if not (near_top or near_bottom or near_left or near_right):
+        return False
+
+    ink = _lettering_ink_lab(image, unit)
+    if ink is None:
+        return False
+    pad = max(6, int(round(0.25 * min(gw, gh))))
+    sx1 = 0 if near_left else max(0, gx1 - pad)
+    sy1 = 0 if near_top else max(0, gy1 - pad)
+    sx2 = img_w if near_right else min(img_w, gx2 + pad)
+    sy2 = img_h if near_bottom else min(img_h, gy2 + pad)
+    lab = cv2.cvtColor(image[sy1:sy2, sx1:sx2], cv2.COLOR_BGR2Lab).astype(np.float32)
+    close = (np.linalg.norm(lab - ink, axis=2) < _EDGE_CLIP_INK_MAX_DIFF).astype(np.uint8)
+    own = np.zeros((sy2 - sy1, sx2 - sx1), dtype=np.uint8)
+    rx1, ry1 = max(sx1, region.x), max(sy1, region.y)
+    rx2, ry2 = min(sx2, region.x + region.w), min(sy2, region.y + region.h)
+    own[ry1 - sy1 : ry2 - sy1, rx1 - sx1 : rx2 - sx1] = (
+        region.mask[ry1 - region.y : ry2 - region.y, rx1 - region.x : rx2 - region.x] > 0
+    ).astype(np.uint8)
+    seed = cv2.dilate(own, np.ones((5, 5), np.uint8)) > 0
+    bridged = cv2.dilate(close, np.ones((3, 3), np.uint8))
+    _, labels = cv2.connectedComponents(bridged, connectivity=8)
+    seed_ids = [int(i) for i in np.unique(labels[seed]) if i > 0]
+    if not seed_ids:
+        return False
+    connected = np.isin(labels, seed_ids) & (close > 0)
+    if near_top and sy1 == 0 and np.any(connected[:2, :]):
+        return True
+    if near_bottom and sy2 == img_h and np.any(connected[-2:, :]):
+        return True
+    if near_left and sx1 == 0 and np.any(connected[:, :2]):
+        return True
+    if near_right and sx2 == img_w and np.any(connected[:, -2:]):
+        return True
+    return False
 
 
 def _colored_lettering_ink_coverage(
@@ -1998,6 +2067,13 @@ def _drop_partial_colored_lettering(
         core = _reading_core(unit.source_text)
         if unit.bubble is not None or not core:
             kept.append(unit)
+            continue
+        if _is_page_edge_clipped_short_lettering(image, unit):
+            logger.debug(
+                "  Left lettering '%s' alone: short lettering clipped at page edge.",
+                unit.source_text[:40],
+            )
+            dropped += 1
             continue
         siblings = (
             unsure_sibling_regions.get(unit.parent_region_index, ())
