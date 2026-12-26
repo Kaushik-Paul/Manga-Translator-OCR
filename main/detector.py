@@ -96,10 +96,6 @@ class TextRegion:
     mask: NDArray | None = None  # Per-pixel text mask for this region
 
     @property
-    def bbox(self) -> tuple[int, int, int, int]:
-        return (self.x, self.y, self.w, self.h)
-
-    @property
     def center(self) -> tuple[int, int]:
         return (self.x + self.w // 2, self.y + self.h // 2)
 
@@ -132,7 +128,6 @@ class DetectedBlock:
 class DetectionResult:
     """Full detector output for one page."""
 
-    regions: list[TextRegion]
     text_mask: NDArray
     blocks: list[DetectedBlock]
     # Speech balloon boxes from the bubble detector (may be empty).
@@ -198,8 +193,6 @@ class ModalTextDetector:
         self,
         image: NDArray,
         text_threshold: float = 0.15,
-        min_area: int = 30,
-        padding: int = 5,
     ) -> DetectionResult:
         self._ensure_modal()
 
@@ -226,19 +219,14 @@ class ModalTextDetector:
         ]
 
         text_mask = self._decode_mask(text_mask_bytes, expected_h=h, expected_w=w)
-        regions = self._extract_regions_from_mask(
-            image, text_mask, min_area=min_area, padding=padding
-        )
-        regions = _sort_manga_order(regions, page_width=w)
         logger.debug(
-            "Detected %d mask regions, %d text blocks and %d balloons using Modal "
+            "Detected %d text blocks and %d balloons using Modal "
             "comic-text-detector.",
-            len(regions),
             len(blocks),
             len(bubbles),
         )
         return DetectionResult(
-            regions=regions, text_mask=text_mask, blocks=blocks, bubbles=bubbles
+            text_mask=text_mask, blocks=blocks, bubbles=bubbles
         )
 
     def _extract_regions_from_mask(
