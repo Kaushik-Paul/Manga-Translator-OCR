@@ -49,12 +49,6 @@ _NARROW_DIALOGUE_FONT_SEARCH_PATHS = _font_paths(
     "animeace2.otf",
 )
 
-_CJK_DIALOGUE_FONT_SEARCH_PATHS = _font_paths(
-    "NotoSansCJK-Bold.ttc",
-    "wqy-zenhei.ttc",
-    "DroidSansFallbackFull.ttf",
-)
-
 
 def _find_font(search_paths: list[str]) -> str | None:
     """Find an available font from an ordered path list."""
@@ -68,9 +62,6 @@ _DIALOGUE_FONT_PATH = _find_font(_DIALOGUE_FONT_SEARCH_PATHS)
 _SFX_FONT_PATH = _find_font(_SFX_FONT_SEARCH_PATHS) or _DIALOGUE_FONT_PATH
 _NARROW_DIALOGUE_FONT_PATH = (
     _find_font(_NARROW_DIALOGUE_FONT_SEARCH_PATHS) or _DIALOGUE_FONT_PATH
-)
-_CJK_DIALOGUE_FONT_PATH = (
-    _find_font(_CJK_DIALOGUE_FONT_SEARCH_PATHS) or _DIALOGUE_FONT_PATH
 )
 _DEFAULT_FONT_PATH = _DIALOGUE_FONT_PATH or _SFX_FONT_PATH
 
@@ -954,8 +945,6 @@ def render_text_on_image(
     is_tall_dialogue = text_style == "dialogue" and box_h > box_w * 1.20
     if font_path:
         font_file = font_path
-    elif _contains_cjk(text):
-        font_file = _CJK_DIALOGUE_FONT_PATH
     elif text_style == "sfx":
         font_file = _SFX_FONT_PATH
     elif is_tall_dialogue:
@@ -5272,20 +5261,6 @@ def _is_ellipsis_like(text: str) -> bool:
     if not compact:
         return False
     return all(ch in ".…·･・" for ch in compact)
-
-
-def _contains_cjk(text: str) -> bool:
-    """Return True if the string contains CJK characters."""
-    for c in text:
-        code = ord(c)
-        if (
-            0x3040 <= code <= 0x30FF  # Hiragana / Katakana
-            or 0x3400 <= code <= 0x4DBF  # CJK Extension A
-            or 0x4E00 <= code <= 0x9FFF  # CJK Unified Ideographs
-            or 0xF900 <= code <= 0xFAFF  # CJK Compatibility Ideographs
-        ):
-            return True
-    return False
 
 
 def _split_long_token_to_fit(
