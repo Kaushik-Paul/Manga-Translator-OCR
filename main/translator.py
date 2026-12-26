@@ -221,7 +221,6 @@ class TranslationConstraint:
 
     style: str | None = None
     max_words: int | None = None
-    max_chars: int | None = None
 
 
 def translate_texts(
@@ -358,12 +357,7 @@ def translate_texts(
     repair_candidates: list[tuple[int, int, str]] = []
     for mapped_idx, (orig_idx, src_text) in enumerate(indexed_texts):
         candidate = translated_map.get(mapped_idx, "")
-        constraint = (
-            constraints[orig_idx]
-            if constraints is not None and orig_idx < len(constraints)
-            else None
-        )
-        if _needs_repair_translation(src_text, candidate, constraint):
+        if _needs_repair_translation(src_text, candidate):
             repair_candidates.append((mapped_idx, orig_idx, src_text))
 
     if repair_candidates:
@@ -405,16 +399,11 @@ def translate_texts(
                 repaired_map = _parse_numbered_response(
                     repair_response, len(repair_candidates)
                 )
-                for repair_idx, (mapped_idx, orig_idx, src_text) in enumerate(
+                for repair_idx, (mapped_idx, _orig_idx, src_text) in enumerate(
                     repair_candidates
                 ):
                     fixed = repaired_map.get(repair_idx, "").strip()
-                    constraint = (
-                        constraints[orig_idx]
-                        if constraints is not None and orig_idx < len(constraints)
-                        else None
-                    )
-                    if fixed and not _needs_repair_translation(src_text, fixed, constraint):
+                    if fixed and not _needs_repair_translation(src_text, fixed):
                         translated_map[mapped_idx] = fixed
                 break
             except TruncatedResponseError as e:
@@ -433,18 +422,11 @@ def translate_texts(
                     )
                     if repaired_map:
                         repaired_map.pop(max(repaired_map), None)
-                    for repair_idx, (mapped_idx, orig_idx, src_text) in enumerate(
+                    for repair_idx, (mapped_idx, _orig_idx, src_text) in enumerate(
                         repair_candidates
                     ):
                         fixed = repaired_map.get(repair_idx, "").strip()
-                        constraint = (
-                            constraints[orig_idx]
-                            if constraints is not None and orig_idx < len(constraints)
-                            else None
-                        )
-                        if fixed and not _needs_repair_translation(
-                            src_text, fixed, constraint
-                        ):
+                        if fixed and not _needs_repair_translation(src_text, fixed):
                             translated_map[mapped_idx] = fixed
             except Exception as e:
                 if attempt < max_retries - 1:
@@ -463,14 +445,14 @@ def translate_texts(
         # not silently fall back to Japanese and get restored on the page.
         for mapped_idx, orig_idx, src_text in repair_candidates:
             current = translated_map.get(mapped_idx, "")
+            if not _needs_repair_translation(src_text, current):
+                continue
+
             constraint = (
                 constraints[orig_idx]
                 if constraints is not None and orig_idx < len(constraints)
                 else None
             )
-            if not _needs_repair_translation(src_text, current, constraint):
-                continue
-
             tag = _constraint_tag(constraint)
             tagged_source = f"{tag} {src_text}".strip()
             singleton_message = (
@@ -487,9 +469,7 @@ def translate_texts(
                     ).strip()
                     singleton_map = _parse_numbered_response(singleton_response, 1)
                     fixed = singleton_map.get(0, "").strip()
-                    if fixed and not _needs_repair_translation(
-                        src_text, fixed, constraint
-                    ):
+                    if fixed and not _needs_repair_translation(src_text, fixed):
                         translated_map[mapped_idx] = fixed
                         break
                 except Exception as e:
@@ -575,7 +555,7 @@ def shorten_for_narrow_balloons(
     results: list[str] = []
     for i, (src, _english, _limit, _total) in enumerate(items):
         text = parsed.get(i, "").strip()
-        if not text or _needs_repair_translation(src, text, None):
+        if not text or _needs_repair_translation(src, text):
             results.append("")
         else:
             results.append(_postprocess_translation(text))
@@ -650,11 +630,7 @@ def _contains_cjk(text: str) -> bool:
     return False
 
 
-def _needs_repair_translation(
-    source: str,
-    translated: str,
-    constraint: TranslationConstraint | None = None,
-) -> bool:
+def _needs_repair_translation(source: str, translated: str) -> bool:
     """Return True only for clearly broken translations."""
     tgt = translated.strip()
     src = source.strip()
@@ -702,14 +678,6 @@ def _needs_repair_translation(
     # Mid-word truncated translation (e.g. "YOUR PUSSY IS CL", "... MY B")
     if _looks_truncated_translation(src, tgt):
         return True
-    # Generic safety net: if the translation is predominantly ASCII English
-    # (>60% ASCII letters) and has reasonable length, trust it even if other
-    # heuristics might have flagged it. This prevents false positives on
-    # valid translations that contain onomatopoeia, partial romaji, or
-    # unconventional phrasing.
-    ascii_letters = sum(1 for c in tgt if c.isascii() and c.isalpha())
-    if ascii_letters >= 3 and ascii_letters / max(len(tgt), 1) >= 0.4:
-        return False
     return False
 
 
@@ -874,7 +842,7 @@ _VALID_VOWELLESS_EXACT = {
     "jr", "sr", "vs", "pm", "km", "cm", "kg", "mg", "ml", "hp", "mp",
     "xp", "lv", "id", "ip", "uk", "us", "jp", "ng", "bg", "cg", "fx",
     "sf", "bl", "gl", "sm", "ol", "jk", "jd", "jc", "js", "av", "vr",
-    "gg", "wp", "dm", "mv", "pv", "tv", "sns", "npc", "rpg", "fps",
+    "gg", "wp", "dm", "mv", "pv", "sns", "npc", "rpg", "fps",
     "gps", "sms", "mms", "pdf", "png", "jpg", "gif", "mp3", "mp4",
 }
 
