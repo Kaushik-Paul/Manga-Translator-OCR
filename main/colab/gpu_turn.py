@@ -22,6 +22,7 @@ import os
 import sys
 import time
 import traceback
+from dataclasses import replace
 from pathlib import Path
 
 _DEFAULT_COLAB_PHASE2_WORKERS = 12
@@ -45,7 +46,6 @@ def _emit_reply(payload: dict) -> None:
 
 def _run_job(queue, job, cfg, out_dir: Path) -> str:
     from main.colab.queue import DONE, FAILED, STOPPED
-    from main.config import Settings
     from main.gcp_storage import (
         cleanup_local_files,
         download_images,
@@ -111,18 +111,10 @@ def _run_job(queue, job, cfg, out_dir: Path) -> str:
 
         translated_dir = out_dir / "translated" / folder_name
         translated_dir.mkdir(parents=True, exist_ok=True)
-        translate_cfg = Settings(
-            base_url=cfg.base_url,
-            api_key=cfg.api_key,
-            model=cfg.model,
-            translation_max_concurrent_calls=cfg.translation_max_concurrent_calls,
-            source_lang=cfg.source_lang,
+        translate_cfg = replace(
+            cfg,
             model_backend="local",
             translation_backend="colab",
-            colab_gpu=cfg.colab_gpu,
-            colab_idle_stop_seconds=cfg.colab_idle_stop_seconds,
-            modal_max_parallel_pages=cfg.modal_max_parallel_pages,
-            gradio_action_password=cfg.gradio_action_password,
             output_dir=translated_dir,
         )
 
@@ -258,25 +250,18 @@ def main() -> None:
 
     from main.colab.local_models import preload_models
     from main.colab.queue import GCSTranslationQueue
-    from main.config import Settings, settings
+    from main.config import settings
 
     _OUT_DIR.mkdir(parents=True, exist_ok=True)
     parallel_pages = _int_env(
         "COLAB_PHASE2_WORKERS",
         max(_DEFAULT_COLAB_PHASE2_WORKERS, settings.translation_max_concurrent_calls),
     )
-    cfg = Settings(
-        base_url=settings.base_url,
-        api_key=settings.api_key,
-        model=settings.model,
-        translation_max_concurrent_calls=settings.translation_max_concurrent_calls,
-        source_lang=settings.source_lang,
+    cfg = replace(
+        settings,
         model_backend="local",
         translation_backend="colab",
-        colab_gpu=settings.colab_gpu,
-        colab_idle_stop_seconds=settings.colab_idle_stop_seconds,
         modal_max_parallel_pages=parallel_pages,
-        gradio_action_password=settings.gradio_action_password,
         output_dir=_OUT_DIR,
     )
     cfg.validate()

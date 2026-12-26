@@ -14,7 +14,7 @@ from __future__ import annotations
 import logging
 import traceback
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from ..config import Settings, settings
@@ -94,19 +94,7 @@ def run_translation_pipeline(
     translated_dir.mkdir(parents=True, exist_ok=True)
 
     # Config override pointing output to the translated dir
-    translate_cfg = Settings(
-        base_url=cfg.base_url,
-        api_key=cfg.api_key,
-        model=cfg.model,
-        translation_max_concurrent_calls=cfg.translation_max_concurrent_calls,
-        source_lang=cfg.source_lang,
-        model_backend=cfg.model_backend,
-        translation_backend=cfg.translation_backend,
-        colab_gpu=cfg.colab_gpu,
-        modal_max_parallel_pages=cfg.modal_max_parallel_pages,
-        gradio_action_password=cfg.gradio_action_password,
-        output_dir=translated_dir,
-    )
+    translate_cfg = replace(cfg, output_dir=translated_dir)
 
     translated_paths: list[Path] = []
     total = result.total

@@ -19,8 +19,6 @@ import base64
 import json
 import logging
 import os
-import tarfile
-import tempfile
 import threading
 import time
 import uuid
@@ -39,18 +37,12 @@ from .pool import (
     get_colab_refusal,
     has_colab_oauth_token,
     try_idle_shutdown,
+    upload_code_bundle as _upload_code_bundle,
 )
 
 logger = logging.getLogger(__name__)
 
-_PROJECT_ROOT = Path(__file__).resolve().parents[2]
 _WORKER_SCRIPT = Path(__file__).resolve().parent / "worker.py"
-_RUNTIME_PREFIX = "colab-queue/runtime"
-_SKIP_FONTS = {
-    "NotoSansCJK-Bold.ttc",
-    "wqy-zenhei.ttc",
-    "DroidSansFallbackFull.ttf",
-}
 _WORKER_ENV_KEYS = (
     "BASE_URL",
     "API_KEY",
@@ -59,7 +51,6 @@ _WORKER_ENV_KEYS = (
     "GCP_SERVICE_ACCOUNT_BASE64",
     "GCP_BUCKET_NAME",
     "HF_TOKEN",
-    "COLAB_PARALLEL_PAGES",
     "COLAB_PHASE1_WORKERS",
     "COLAB_PHASE2_WORKERS",
 )
@@ -68,25 +59,6 @@ _MANUAL_VM_BACKOFF_SECONDS = 60.0
 _ERROR_BACKOFF_SECONDS = 60.0
 _IDLE_POLL_SECONDS = 30.0
 _STALE_CHECK_SECONDS = 180.0
-
-
-def _upload_code_bundle(bundle_id: str) -> str:
-    blob_name = f"{_RUNTIME_PREFIX}/{bundle_id}.tar.gz"
-    with tempfile.NamedTemporaryFile(suffix=".tar.gz", delete=False) as tmp:
-        tar_path = Path(tmp.name)
-    try:
-        with tarfile.open(tar_path, "w:gz") as tf:
-            for path in (_PROJECT_ROOT / "main").rglob("*"):
-                if "__pycache__" in path.parts or path.suffix == ".pyc":
-                    continue
-                if path.name in _SKIP_FONTS:
-                    continue
-                if path.is_file():
-                    tf.add(path, arcname=str(path.relative_to(_PROJECT_ROOT)))
-        get_bucket().blob(blob_name).upload_from_filename(str(tar_path))
-        return blob_name
-    finally:
-        tar_path.unlink(missing_ok=True)
 
 
 def _build_worker_payload_b64(bundle_blob: str) -> str:
@@ -175,12 +147,6 @@ class SpaceColabDispatcher:
         """Signal the background loop to exit cleanly."""
         self._stop.set()
         self._wakeup.set()
-
-    def run_once(self) -> bool:
-        """Synchronously drain pending jobs on the shared Colab VM (used by tests/CLI)."""
-        if not self._queue.has_pending():
-            return True
-        return self._dispatch_pending()
 
     def _loop(self) -> None:
         while not self._stop.is_set():
