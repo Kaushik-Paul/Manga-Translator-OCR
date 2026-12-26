@@ -677,6 +677,8 @@ def group_text_by_bubbles(
             for cid in loose:
                 ccx = (cx1[cid] + cx2[cid]) / 2.0
                 ccy = (cy1[cid] + cy2[cid]) / 2.0
+                lx1, ly1, lx2, ly2 = int(cx1[cid]), int(cy1[cid]), int(cx2[cid]), int(cy2[cid])
+                comp_mask = labels[ly1:ly2, lx1:lx2] == cid
                 best: int | None = None
                 best_d = float("inf")
                 for root in roots:
@@ -693,6 +695,37 @@ def group_text_by_bubbles(
                     d_box = dx * dx + dy * dy
                     max_reach = max(16.0, 0.12 * min(rx2 - rx1, ry2 - ry1))
                     if d_box > max_reach * max_reach:
+                        continue
+                    # Must sit inside or touch the actual balloon fill mask
+                    # (within 2 px), not just the empty corner of its bounding
+                    # rectangle across the balloon border (dotei2/15: a
+                    # detached ッ stroke outside わ、私もよ's outline).
+                    rf_h, rf_w = rf.mask.shape[:2]
+                    ox1 = max(rf.x, lx1 - 2)
+                    oy1 = max(rf.y, ly1 - 2)
+                    ox2 = min(rf.x + rf_w, lx2 + 2)
+                    oy2 = min(rf.y + rf_h, ly2 + 2)
+                    if ox2 <= ox1 or oy2 <= oy1:
+                        continue
+                    fill_patch = rf.mask[oy1 - rf.y : oy2 - rf.y, ox1 - rf.x : ox2 - rf.x] > 0
+                    if not np.any(fill_patch):
+                        continue
+                    # Dilate the small local fill slice by 2 px and test overlap
+                    # with the component's actual pixels.
+                    cx_o1, cy_o1 = max(lx1, ox1), max(ly1, oy1)
+                    cx_o2, cy_o2 = min(lx2, ox2), min(ly2, oy2)
+                    if cx_o2 <= cx_o1 or cy_o2 <= cy_o1:
+                        continue
+                    near_fill = cv2.dilate(
+                        fill_patch.astype(np.uint8), np.ones((5, 5), np.uint8)
+                    ) > 0
+                    sub_fill = near_fill[
+                        cy_o1 - oy1 : cy_o2 - oy1, cx_o1 - ox1 : cx_o2 - ox1
+                    ]
+                    sub_comp = comp_mask[
+                        cy_o1 - ly1 : cy_o2 - ly1, cx_o1 - lx1 : cx_o2 - lx1
+                    ]
+                    if not np.any(sub_fill & sub_comp):
                         continue
                     # When a loose glyph lies inside or on the edge of a lobe,
                     # break ties by distance to that lobe's glyph bbox.
@@ -1633,6 +1666,18 @@ def _apply_bubble_boxes(
                     if int(comp_fill[c]) == f and box_of[c] != box_idx:
                         comp_fill[c] = -1
 
+    # Boxes that already have a valid non-split flood fill are solid-outline
+    # balloons (not see-through): an un-filled glyph grazing the outer edge of
+    # such a box across the balloon border (e.g. dotei2/15's detached ッ stroke
+    # beside わ、私もよ) must not get a synthetic box_fill that pulls it inside.
+    valid_fill_of_box: dict[int, list[int]] = {}
+    for f, per_box in by_fill.items():
+        if f in split_fills or not all_fills[f].valid:
+            continue
+        for bi, px in per_box.items():
+            if px >= _MIN_SPLIT_SHARE * fill_pixels[f]:
+                valid_fill_of_box.setdefault(bi, []).append(f)
+
     for c in comps:
         box_idx = box_of[c]
         if box_idx is None:
@@ -1641,7 +1686,31 @@ def _apply_bubble_boxes(
         if f in split_fills:
             comp_fill[c] = split_box_fill(f, box_idx)
         elif (f < 0 or not all_fills[f].valid) and can_fallback_box(box_idx):
-            comp_fill[c] = box_fill(box_idx)
+            existing = valid_fill_of_box.get(box_idx)
+            if existing:
+                # Only attach if the glyph touches an existing valid fill of
+                # this balloon (within 2 px); otherwise leave it un-filled.
+                cx1_c = int(stats[c, cv2.CC_STAT_LEFT])
+                cy1_c = int(stats[c, cv2.CC_STAT_TOP])
+                cx2_c = cx1_c + int(stats[c, cv2.CC_STAT_WIDTH])
+                cy2_c = cy1_c + int(stats[c, cv2.CC_STAT_HEIGHT])
+                matched_fill: int | None = None
+                for ef_idx in existing:
+                    ef = all_fills[ef_idx]
+                    ef_h, ef_w = ef.mask.shape[:2]
+                    ox1 = max(ef.x, cx1_c - 2)
+                    oy1 = max(ef.y, cy1_c - 2)
+                    ox2 = min(ef.x + ef_w, cx2_c + 2)
+                    oy2 = min(ef.y + ef_h, cy2_c + 2)
+                    if ox2 <= ox1 or oy2 <= oy1:
+                        continue
+                    if np.any(ef.mask[oy1 - ef.y : oy2 - ef.y, ox1 - ef.x : ox2 - ef.x]):
+                        matched_fill = ef_idx
+                        break
+                if matched_fill is not None:
+                    comp_fill[c] = matched_fill
+            else:
+                comp_fill[c] = box_fill(box_idx)
     for f in split_fills:
         all_fills[f].valid = False
     if split_fills:
