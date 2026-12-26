@@ -25,8 +25,8 @@ from ..ocr import (
     OCRReading,
     build_ocr_preprocess_variants,
     crop_with_mask,
-    is_noisy_ocr_text,
-    score_ocr_candidate,
+    pick_best_ocr_candidate,
+    should_refine_ocr_reading,
 )
 
 logger = logging.getLogger(__name__)
@@ -352,8 +352,7 @@ class LocalOCREngine:
         variant_crops: list[NDArray] = []
         variant_slices: list[tuple[int, int]] = []
         for idx, (crop, base) in enumerate(zip(crops, base_readings)):
-            area = crop.shape[0] * crop.shape[1]
-            if not base.text or area >= 50000 or is_noisy_ocr_text(base.text):
+            if should_refine_ocr_reading(base):
                 variants = build_ocr_preprocess_variants(crop)
                 start = len(variant_crops)
                 variant_crops.extend(variants)
@@ -366,15 +365,9 @@ class LocalOCREngine:
         variant_readings = self._run_manga_ocr_batch(variant_crops)
         results = list(base_readings)
         for idx, (start, end) in zip(refine_indices, variant_slices):
-            candidates = [
-                r
-                for r in [base_readings[idx], *variant_readings[start:end]]
-                if r.text
-            ]
-            if not candidates:
-                results[idx] = OCRReading("")
-            else:
-                results[idx] = max(candidates, key=lambda r: score_ocr_candidate(r.text))
+            results[idx] = pick_best_ocr_candidate(
+                [base_readings[idx], *variant_readings[start:end]]
+            )
         return results
 
     def _run_manga_ocr_batch(self, images: list[NDArray]) -> list[OCRReading]:
