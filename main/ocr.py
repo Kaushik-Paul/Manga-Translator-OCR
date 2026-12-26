@@ -114,18 +114,13 @@ class ModalOCREngine:
         self, image: NDArray, region_mask: NDArray | None = None
     ) -> OCRReading:
         """
-        Extract text and its confidence with parallel multi-pass refinement.
-
-        The base OCR call is made first. If multipass refinement is needed,
-        all 4 image variants are sent to Modal in a single batched .map() call
-        instead of 4 sequential round-trips.
+        Extract text and its confidence, refining only empty or visibly noisy
+        base readings with a single batched `.map()` call.
         """
         self._ensure_modal()
         crop = crop_with_mask(image, region_mask)
         base = self._run_manga_ocr(crop)
-        area = crop.shape[0] * crop.shape[1]
-        should_refine = not base.text or area >= 50000 or is_noisy_ocr_text(base.text)
-        if not should_refine:
+        if not should_refine_ocr_reading(base):
             return base
 
         # Batch all variants into a single .map() call for parallel inference
@@ -141,10 +136,37 @@ class ModalOCREngine:
             logger.warning("Modal OCR .map() failed, returning base text: %s", e)
             return base
 
-        candidates = [r for r in [base, *results] if r.text]
-        if not candidates:
-            return OCRReading("")
-        return max(candidates, key=lambda r: score_ocr_candidate(r.text))
+        return pick_best_ocr_candidate([base, *results])
+
+
+_CANDIDATE_CONFIDENCE_WINDOW = 0.15
+
+
+def should_refine_ocr_reading(reading: OCRReading) -> bool:
+    """Return True only when a base reading is empty or visibly noisy."""
+    if reading.error:
+        return False
+    if not reading.text:
+        return True
+    return is_noisy_ocr_text(reading.text)
+
+
+def pick_best_ocr_candidate(candidates: list[OCRReading]) -> OCRReading:
+    """Select the strongest non-empty OCR candidate without letting low-confidence
+    hallucinations override confident readings."""
+    valid = [r for r in candidates if r.text]
+    if not valid:
+        return OCRReading("")
+    confs = [r.confidence for r in valid if r.confidence is not None]
+    if confs:
+        best_conf = max(confs)
+        floor = best_conf - _CANDIDATE_CONFIDENCE_WINDOW
+        near_best = [
+            r for r in valid if r.confidence is not None and r.confidence >= floor
+        ]
+        if near_best:
+            valid = near_best
+    return max(valid, key=lambda r: (score_ocr_candidate(r.text), r.confidence or 0.0))
 
 
 def crop_with_mask(image: NDArray, region_mask: NDArray | None) -> NDArray:
@@ -220,10 +242,8 @@ def score_ocr_candidate(text: str) -> float:
 
 
 def build_ocr_preprocess_variants(image: NDArray) -> list[NDArray]:
-    """Generate a small set of OCR-friendly image variants."""
+    """Generate contrast/edge-enhanced image variants for failing OCR crops."""
     variants: list[NDArray] = []
-
-    variants.append(cv2.resize(image, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC))
 
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
     clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(gray)
