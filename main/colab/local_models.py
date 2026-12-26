@@ -19,13 +19,14 @@ import numpy as np
 from numpy.typing import NDArray
 from PIL import Image
 
-from ..detector import DetectedBlock, DetectionResult, extract_regions_from_mask
+from ..detector import DetectedBlock, DetectionResult
 from ..inpainter import _context_boxes
 from ..ocr import (
     OCRReading,
-    _is_common_ocr_char,
-    _is_kana,
-    _is_kanji,
+    build_ocr_preprocess_variants,
+    crop_with_mask,
+    is_noisy_ocr_text,
+    score_ocr_candidate,
 )
 
 logger = logging.getLogger(__name__)
@@ -46,18 +47,6 @@ _BUBBLE_CONF_THRESHOLD = 0.4
 # OCR model (same weights as main/scripts/modal_ocr_service.py)
 _OCR_MODEL_ID = "muscgab/manga-ocr-base-CPT"
 _OCR_BATCH_SIZE = 16
-_COMMON_JP_PATTERNS = (
-    "です",
-    "ます",
-    "ない",
-    "する",
-    "して",
-    "それ",
-    "これ",
-    "お",
-    "あ",
-    "ん",
-)
 
 # LaMa inpainting model (same weights & geometry as main/scripts/modal_inpaint_service.py)
 _LAMA_REPO = "ogkalu/lama-manga-onnx-dynamic"
@@ -172,8 +161,6 @@ class LocalTextDetector:
         self,
         image: NDArray,
         text_threshold: float = 0.15,
-        min_area: int = 30,
-        padding: int = 5,
     ) -> DetectionResult:
         self._ensure_loaded()
         threshold = max(0.0, min(1.0, float(text_threshold)))
@@ -250,17 +237,13 @@ class LocalTextDetector:
                             DetectedBlock(x1, y1, x2, y2, float(scores[int(idx)]))
                         )
 
-        regions = extract_regions_from_mask(
-            image, text_mask, min_area=min_area, padding=padding
-        )
         logger.debug(
-            "Detected %d mask regions, %d text blocks and %d balloons locally.",
-            len(regions),
+            "Detected %d text blocks and %d balloons locally.",
             len(blocks),
             len(bubbles),
         )
         return DetectionResult(
-            regions=regions, text_mask=text_mask, blocks=blocks, bubbles=bubbles
+            text_mask=text_mask, blocks=blocks, bubbles=bubbles
         )
 
     def _detect_bubbles_locked(self, image: NDArray) -> list[DetectedBlock]:
@@ -349,9 +332,6 @@ class LocalOCREngine:
             self._special_ids = set(tokenizer.all_special_ids)
             logger.info("Loaded local manga-ocr on %s.", device)
 
-    def extract_text(self, image: NDArray, region_mask: NDArray | None = None) -> str:
-        return self.extract_reading(image, region_mask).text
-
     def extract_reading(
         self, image: NDArray, region_mask: NDArray | None = None
     ) -> OCRReading:
@@ -365,7 +345,7 @@ class LocalOCREngine:
             return []
         self._ensure_loaded()
 
-        crops = [self._crop_with_mask(img, mask) for img, mask in items]
+        crops = [crop_with_mask(img, mask) for img, mask in items]
         base_readings = self._run_manga_ocr_batch(crops)
 
         refine_indices: list[int] = []
@@ -373,8 +353,8 @@ class LocalOCREngine:
         variant_slices: list[tuple[int, int]] = []
         for idx, (crop, base) in enumerate(zip(crops, base_readings)):
             area = crop.shape[0] * crop.shape[1]
-            if not base.text or area >= 50000 or self._is_noisy_text(base.text):
-                variants = self._build_preprocess_variants(crop)
+            if not base.text or area >= 50000 or is_noisy_ocr_text(base.text):
+                variants = build_ocr_preprocess_variants(crop)
                 start = len(variant_crops)
                 variant_crops.extend(variants)
                 variant_slices.append((start, len(variant_crops)))
@@ -394,7 +374,7 @@ class LocalOCREngine:
             if not candidates:
                 results[idx] = OCRReading("")
             else:
-                results[idx] = max(candidates, key=lambda r: self._score_candidate(r.text))
+                results[idx] = max(candidates, key=lambda r: score_ocr_candidate(r.text))
         return results
 
     def _run_manga_ocr_batch(self, images: list[NDArray]) -> list[OCRReading]:
@@ -453,7 +433,6 @@ class LocalOCREngine:
                             OCRReading(
                                 text=text,
                                 confidence=sum(probs) / len(probs),
-                                min_confidence=min(probs),
                             )
                         )
                     else:
@@ -462,81 +441,6 @@ class LocalOCREngine:
                 logger.warning("Local manga-ocr batch failed: %s", e)
                 readings.extend(OCRReading("", error=str(e)) for _ in chunk)
         return readings
-
-    @staticmethod
-    def _crop_with_mask(image: NDArray, region_mask: NDArray | None) -> NDArray:
-        if region_mask is None or region_mask.shape[:2] != image.shape[:2]:
-            return image
-
-        if region_mask.max() > 1:
-            _, binary = cv2.threshold(region_mask, 127, 255, cv2.THRESH_BINARY)
-        else:
-            binary = (region_mask > 0).astype(np.uint8) * 255
-
-        if cv2.countNonZero(binary) < 20:
-            return image
-
-        x, y, w, h = cv2.boundingRect(binary)
-        pad_x = max(8, int(w * 0.35))
-        pad_y = max(8, int(h * 0.45))
-        x1 = max(0, x - pad_x)
-        y1 = max(0, y - pad_y)
-        x2 = min(image.shape[1], x + w + pad_x)
-        y2 = min(image.shape[0], y + h + pad_y)
-        return image[y1:y2, x1:x2].copy()
-
-    @staticmethod
-    def _is_noisy_text(text: str) -> bool:
-        t = text.strip()
-        if not t:
-            return True
-        invalid = sum(1 for c in t if not _is_common_ocr_char(c))
-        punctuation = sum(1 for c in t if c in "…．．。、・,.:;!?！？♡♥❤～〜")
-        kana = sum(1 for c in t if _is_kana(c))
-        kanji = sum(1 for c in t if _is_kanji(c))
-        if invalid > max(2, len(t) // 8):
-            return True
-        if len(t) >= 24 and kanji == 0 and kana > 12 and punctuation > 6:
-            return True
-        if len(t) >= 18 and punctuation > len(t) * 0.35:
-            return True
-        return False
-
-    @staticmethod
-    def _score_candidate(text: str) -> float:
-        t = text.strip()
-        if not t:
-            return -1e9
-        score = 0.0
-        kanji = sum(1 for c in t if _is_kanji(c))
-        kana = sum(1 for c in t if _is_kana(c))
-        punctuation = sum(1 for c in t if c in "…．．。、・,.:;!?！？♡♥❤～〜")
-        invalid = sum(1 for c in t if not _is_common_ocr_char(c))
-        score += kanji * 2.0 + kana * 1.2
-        score -= punctuation * 0.35
-        score -= invalid * 3.0
-        for token in _COMMON_JP_PATTERNS:
-            score += t.count(token) * 1.7
-        repeated = len(re.findall(r"(.)\1{4,}", t))
-        score -= repeated * 2.5
-        if "。" in t or "、" in t:
-            score += 1.0
-        if len(t) < 2:
-            score -= 2.0
-        return score
-
-    @staticmethod
-    def _build_preprocess_variants(image: NDArray) -> list[NDArray]:
-        variants: list[NDArray] = []
-        variants.append(cv2.resize(image, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC))
-        gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-        clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(gray)
-        variants.append(cv2.cvtColor(clahe, cv2.COLOR_GRAY2BGR))
-        _, otsu = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-        variants.append(cv2.cvtColor(otsu, cv2.COLOR_GRAY2BGR))
-        kernel = np.array([[0, -1, 0], [-1, 5, -1], [0, -1, 0]], dtype=np.float32)
-        variants.append(cv2.filter2D(image, -1, kernel))
-        return variants
 
 
 class LocalInpainter:
