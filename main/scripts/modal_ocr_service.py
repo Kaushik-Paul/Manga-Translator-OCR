@@ -14,6 +14,8 @@ import modal
 
 app = modal.App("manga-ocr-service")
 
+_OCR_MODEL_ID = "muscgab/manga-ocr-base-CPT"
+
 # Build a container image with all dependencies manga-ocr needs.
 manga_ocr_image = (
     modal.Image.debian_slim(python_version="3.12")
@@ -21,6 +23,7 @@ manga_ocr_image = (
         "manga-ocr>=0.1.12",
         "Pillow>=10.0",
         "opencv-python-headless>=4.9",
+        "safetensors>=0.4",
     )
 )
 
@@ -48,7 +51,10 @@ class MangaOCRCPU:
     def load_model(self) -> None:
         from manga_ocr import MangaOcr
 
-        self.model = MangaOcr(force_cpu=True)
+        self.model = MangaOcr(
+            pretrained_model_name_or_path=_OCR_MODEL_ID,
+            force_cpu=True,
+        )
 
     @modal.method()
     def ocr(self, image_bytes: bytes) -> str:
@@ -107,18 +113,22 @@ class MangaOCRCPU:
                     out.sequences,
                     out.scores,
                     getattr(out, "beam_indices", None),
-                    normalize_logits=False,
+                    normalize_logits=True,
                 )[0]
             sequence = out.sequences[0].cpu()
             text = post_process(mocr.tokenizer.decode(sequence, skip_special_tokens=True))
             special = set(mocr.tokenizer.all_special_ids)
+            eos_id = mocr.tokenizer.eos_token_id
             # Transition scores cover the tokens after the decoder start token.
             generated = sequence[-len(log_probs):].tolist()
-            probs = [
-                math.exp(float(score))
-                for token, score in zip(generated, log_probs.cpu().tolist())
-                if token not in special
-            ]
+            probs: list[float] = []
+            for token, score in zip(generated, log_probs.cpu().tolist()):
+                if eos_id is not None and token == eos_id:
+                    break
+                if token in special:
+                    continue
+                if math.isfinite(score):
+                    probs.append(math.exp(float(score)))
             if not probs:
                 return {"text": text.strip(), "confidence": None, "min_confidence": None}
             return {
