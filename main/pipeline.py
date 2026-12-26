@@ -431,6 +431,8 @@ def prepare_page(
         unsure_sibling_regions,
     )
     unsure_ocr_units += left_partial
+    units, left_unmasked = _drop_unmasked_sfx_lettering(units, ocr_engine)
+    unsure_ocr_units += left_unmasked
 
     if empty_ocr_units:
         logger.warning(
@@ -1860,7 +1862,12 @@ def _lettering_ink_strokes(
 # half-erased and translated from a partial crop.
 _MIN_COLORED_LETTERING_MASK_COVERAGE = 0.50
 _MIN_COLORED_LETTERING_REACH_COVERAGE = 0.85
+_MIN_COLORED_LETTERING_HARD_REACH_COVERAGE = 0.70
 _MIN_COLORED_LETTERING_INK_PIXELS = 40
+_SPARSE_SFX_MAX_FILL = 0.12
+_SPARSE_SFX_MAX_MASK_PIXELS = 1000
+_MASKED_SFX_MIN_CHARS = 2
+_MASKED_SFX_MAX_CHARS = 5
 _EDGE_CLIP_MAX_CHARS = 3
 _EDGE_CLIP_MAX_PAGE_SHARE = 0.08
 _EDGE_CLIP_INK_MAX_DIFF = 45.0
@@ -2106,8 +2113,11 @@ def _drop_partial_colored_lettering(
         if coverage is not None:
             mask_cov, reach_cov = coverage
             if (
-                mask_cov < _MIN_COLORED_LETTERING_MASK_COVERAGE
-                and reach_cov < _MIN_COLORED_LETTERING_REACH_COVERAGE
+                (
+                    mask_cov < _MIN_COLORED_LETTERING_MASK_COVERAGE
+                    and reach_cov < _MIN_COLORED_LETTERING_REACH_COVERAGE
+                )
+                or reach_cov < _MIN_COLORED_LETTERING_HARD_REACH_COVERAGE
             ):
                 logger.debug(
                     "  Left lettering '%s' alone: mask covers %.0f%% of its ink "
@@ -2120,6 +2130,130 @@ def _drop_partial_colored_lettering(
                 continue
         kept.append(unit)
     return kept, dropped
+
+
+_SMALL_TO_LARGE_HIRA = str.maketrans("ぁぃぅぇぉっゃゅょゎ", "あいうえおつやゆよわ")
+
+
+def _to_hiragana(text: str) -> str:
+    """Fold Katakana (ァ-ヶ) to Hiragana (ぁ-ゖ) for script-agnostic kana comparison."""
+    out: list[str] = []
+    for ch in text:
+        code = ord(ch)
+        if 0x30A1 <= code <= 0x30F6:
+            out.append(chr(code - 0x60))
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _drop_unmasked_sfx_lettering(
+    units: list[RenderTextUnit],
+    ocr_engine,
+) -> tuple[list[RenderTextUnit], int]:
+    """Leave short non-balloon kana SFX alone when the detector mask misses part of it.
+
+    OCR crops are padded around ``region.mask``, so manga-ocr can read glyphs
+    sitting outside the mask (e.g. ``hige/8`` reading ``むにゅ`` when only ``ゅ``
+    is masked, ``almarosso/30`` reading ``ビクッ`` when ``ッ♡`` is unmasked, or
+    ``karamitsuku/164`` reading ``フッ…`` from a slice of ``イラッ…``). Erasing
+    only ``region.mask`` then leaves the unmasked characters behind.
+
+    Drops two cases:
+    1. Tiny sparse masks (``fill < 0.12`` and ``mask_px < 1000``, e.g.
+       ``karamitsuku/164``'s ``ギッ`` of ``ギッシ`` and ``hige/8``'s ``むにゅ``).
+    2. Short kana lettering whose masked-only OCR (everything outside a small
+       dilation of ``region.mask`` whited out) loses characters, drops below
+       ``_MIN_SFX_OCR_CONFIDENCE``, or shares no kana with the base reading.
+    """
+    candidates: list[tuple[int, RenderTextUnit, np.ndarray]] = []
+    drop_indices: set[int] = set()
+    for idx, unit in enumerate(units):
+        if unit.bubble is not None:
+            continue
+        region = unit.region
+        if region.mask is None or region.mask.shape[:2] != (region.h, region.w):
+            continue
+        core = _reading_core(unit.source_text)
+        if not (_MASKED_SFX_MIN_CHARS <= len(core) <= _MASKED_SFX_MAX_CHARS):
+            continue
+        if not all(_is_kana_char(ch) for ch in core):
+            continue
+        ys, xs = np.nonzero(region.mask)
+        if xs.size == 0:
+            continue
+        gw = int(xs.max()) - int(xs.min()) + 1
+        gh = int(ys.max()) - int(ys.min()) + 1
+        mask_px = int(xs.size)
+        fill = mask_px / float(max(1, gw * gh))
+        if fill < _SPARSE_SFX_MAX_FILL and mask_px < _SPARSE_SFX_MAX_MASK_PIXELS:
+            logger.debug(
+                "  Left lettering '%s' alone: sparse mask (fill=%.2f, px=%d).",
+                unit.source_text[:40],
+                fill,
+                mask_px,
+            )
+            drop_indices.add(idx)
+            continue
+        k = max(7, int(round(0.20 * min(gw, gh)))) | 1
+        keep = cv2.dilate(
+            (region.mask > 0).astype(np.uint8),
+            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)),
+        )
+        masked_crop = region.cropped.copy()
+        masked_crop[keep == 0] = 255
+        candidates.append((idx, unit, masked_crop))
+
+    if candidates:
+        if hasattr(ocr_engine, "extract_readings_batch"):
+            readings = ocr_engine.extract_readings_batch(
+                [(crop, unit.region.mask) for _, unit, crop in candidates]
+            )
+        else:
+            workers = min(3, len(candidates))
+            if workers > 1:
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    readings = list(
+                        pool.map(
+                            lambda item: ocr_engine.extract_reading(
+                                item[2], item[1].region.mask
+                            ),
+                            candidates,
+                        )
+                    )
+            else:
+                _, u0, c0 = candidates[0]
+                readings = [ocr_engine.extract_reading(c0, u0.region.mask)]
+
+        for (idx, unit, _crop), masked in zip(candidates, readings):
+            if masked.error:
+                continue
+            base_hira = _to_hiragana(_reading_core(unit.source_text))
+            masked_hira = _to_hiragana(_reading_core(masked.text))
+            exact_kana_match = (
+                base_hira.translate(_SMALL_TO_LARGE_HIRA)
+                == masked_hira.translate(_SMALL_TO_LARGE_HIRA)
+            )
+            low_conf = (
+                not exact_kana_match
+                and masked.confidence is not None
+                and masked.confidence < _MIN_SFX_OCR_CONFIDENCE
+            )
+            lost_chars = len(masked_hira) < len(base_hira)
+            no_shared_kana = not (set(base_hira) & set(masked_hira))
+            if lost_chars or low_conf or no_shared_kana:
+                logger.debug(
+                    "  Left lettering '%s' alone: masked-only OCR read '%s' (conf=%s).",
+                    unit.source_text[:40],
+                    masked.text[:40],
+                    "?" if masked.confidence is None else f"{masked.confidence:.2f}",
+                )
+                drop_indices.add(idx)
+
+    if not drop_indices:
+        return units, 0
+    kept = [u for i, u in enumerate(units) if i not in drop_indices]
+    return kept, len(drop_indices)
 
 
 def _orphan_text_mask(
