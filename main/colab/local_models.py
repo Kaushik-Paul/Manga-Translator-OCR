@@ -43,8 +43,8 @@ _BUBBLE_INPUT_SIZE = 640
 _BUBBLE_LABEL = 0
 _BUBBLE_CONF_THRESHOLD = 0.4
 
-# OCR model (same weights as manga-ocr)
-_OCR_MODEL_ID = "kha-white/manga-ocr-base"
+# OCR model (same weights as main/scripts/modal_ocr_service.py)
+_OCR_MODEL_ID = "muscgab/manga-ocr-base-CPT"
 _OCR_BATCH_SIZE = 16
 _COMMON_JP_PATTERNS = (
     "です",
@@ -335,9 +335,9 @@ class LocalOCREngine:
             device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
             feature_extractor = AutoImageProcessor.from_pretrained(_OCR_MODEL_ID)
             tokenizer = AutoTokenizer.from_pretrained(_OCR_MODEL_ID)
-            # manga-ocr-base ships pytorch_model.bin; skip the extra safetensors PR fetch.
+            # manga-ocr-base-CPT ships model.safetensors (no pytorch_model.bin).
             model = VisionEncoderDecoderModel.from_pretrained(
-                _OCR_MODEL_ID, use_safetensors=False
+                _OCR_MODEL_ID, use_safetensors=True
             )
             model.to(device)
             model.eval()
@@ -427,7 +427,7 @@ class LocalOCREngine:
                         out.sequences,
                         out.scores,
                         getattr(out, "beam_indices", None),
-                        normalize_logits=False,
+                        normalize_logits=True,
                     )
                 sequences = out.sequences.cpu()
                 log_probs_cpu = log_probs.cpu()
