@@ -48,7 +48,7 @@ manga-translator-ocr/
 │   │   ├── worker.py            # Shared-pool Colab VM coordinator (`/content/pool/gpu.lock`, leases, VRAM handoff)
 │   │   ├── gpu_turn.py          # Isolated GPU worker subprocess (`/content/venvs/translator`, `worker.pid`)
 │   │   └── runner.py            # Optional local launcher & systemd watcher
-│   ├── fonts/                   # Bundled comic fonts (animeace2.otf, CCWildWordsRoman.ttf, CJK fonts), tracked in git
+│   ├── fonts/                   # Bundled comic fonts (animeace2.otf, CCWildWordsRoman.ttf), tracked in git
 │   ├── scripts/                 # Deployment and utility scripts
 │   │   ├── modal_ocr_service.py     # Modal CPU OCR service definition
 │   │   ├── modal_detector_service.py # Modal detector service definition

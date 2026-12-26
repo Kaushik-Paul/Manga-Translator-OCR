@@ -45,12 +45,6 @@ LEASE_TTL_SECONDS = 180
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 _RUNTIME_PREFIX = "colab-queue/runtime"
-# Large unused CJK fonts are excluded so the code bundle stays ~150 KB.
-_SKIP_FONTS = {
-    "NotoSansCJK-Bold.ttc",
-    "wqy-zenhei.ttc",
-    "DroidSansFallbackFull.ttf",
-}
 
 _JSON_SENTINEL = "__POOL_JSON__:"
 _HTTP_STATUS_RE = re.compile(r"\b(401|403|412|429|500|502|503|504)\b")
@@ -547,7 +541,7 @@ else:
 
 
 def upload_code_bundle(bundle_id: str) -> str:
-    """Tar `main/` (excluding pycache and large unused CJK fonts) and upload to GCS."""
+    """Tar `main/` (excluding pycache) and upload to GCS."""
     blob_name = f"{_RUNTIME_PREFIX}/{bundle_id}.tar.gz"
     with tempfile.NamedTemporaryFile(suffix=".tar.gz", delete=False) as tmp:
         tar_path = Path(tmp.name)
@@ -555,8 +549,6 @@ def upload_code_bundle(bundle_id: str) -> str:
         with tarfile.open(tar_path, "w:gz") as tf:
             for path in (_PROJECT_ROOT / "main").rglob("*"):
                 if "__pycache__" in path.parts or path.suffix == ".pyc":
-                    continue
-                if path.name in _SKIP_FONTS:
                     continue
                 if path.is_file():
                     tf.add(path, arcname=str(path.relative_to(_PROJECT_ROOT)))
