@@ -859,8 +859,6 @@ def render_text_on_image(
             surface = _non_bubble_dialogue_surface(
                 region_image=result[box_y : box_y + box_h, box_x : box_x + box_w],
                 text=text,
-                box_w=box_w,
-                box_h=box_h,
                 anchor_mask=surface_anchor_mask,
             )
             if surface is None:
@@ -1244,8 +1242,6 @@ def render_text_on_image(
         text=text,
         box_w=box_w,
         box_h=box_h,
-        text_style=text_style,
-        bubble_used=bubble_used,
     ):
         return _skip_render("tiny/noise text")
 
@@ -1442,7 +1438,6 @@ def render_text_on_image(
     line_positions: list[tuple[int, int]] = []
     if clip_dialogue_to_mask:
         line_positions = _place_dialogue_lines_in_mask(
-            lines=lines,
             line_metrics=line_metrics,
             line_spacing=line_spacing,
             start_y=start_y,
@@ -1505,7 +1500,6 @@ def render_text_on_image(
                 stroke_width = _stroke_width_for_font(font)
                 start_y = box_y + local_start_y
                 line_positions = _place_dialogue_lines_in_mask(
-                    lines=lines,
                     line_metrics=line_metrics,
                     line_spacing=line_spacing,
                     start_y=start_y,
@@ -1642,7 +1636,6 @@ def _dialogue_render_has_contrast(
 
 def _place_dialogue_lines_in_mask(
     *,
-    lines: list[str],
     line_metrics: list[tuple[int, int, int, int]],
     line_spacing: int,
     start_y: int,
@@ -1768,7 +1761,6 @@ def _refit_dialogue_inside_mask(
             for local_start_y in _candidate_mask_start_ys(centered, text_padding, slack):
                 start_y = box_y + local_start_y
                 positions = _place_dialogue_lines_in_mask(
-                    lines=lines,
                     line_metrics=metrics,
                     line_spacing=line_spacing,
                     start_y=start_y,
@@ -2957,8 +2949,6 @@ def _surface_mask_from_estimated_bubble_box(
     surface = _non_bubble_dialogue_surface(
         region_image=crop,
         text=translated_text,
-        box_w=bw,
-        box_h=bh,
     )
     if surface is None:
         return None
@@ -3630,24 +3620,13 @@ def _fit_text_to_box(
             allow_char_wrap=True,
             width_slack=no_hyphen_width_slack,
         )
-        if lines:
-            return font, lines, spacing
-
-    if style == "dialogue":
-        font, lines, spacing, _, _ = _layout_at_size(
-            min_size,
-            allow_hyphenation=False,
-            allow_char_wrap=False,
-            width_slack=no_hyphen_width_slack,
-        )
         return font, lines, spacing
 
-    # Absolute last resort: allow both hyphenation and character wrapping for
-    # non-dialogue only.
     font, lines, spacing, _, _ = _layout_at_size(
         min_size,
-        allow_hyphenation=True,
-        allow_char_wrap=True,
+        allow_hyphenation=False,
+        allow_char_wrap=False,
+        width_slack=no_hyphen_width_slack,
     )
     return font, lines, spacing
 
@@ -3904,8 +3883,6 @@ def _should_skip_render_text(
     text: str,
     box_w: int,
     box_h: int,
-    text_style: str,
-    bubble_used: bool,
 ) -> bool:
     """Suppress truly tiny noise that would be unreadable."""
     clean = " ".join(text.split())
@@ -3961,8 +3938,6 @@ def _non_bubble_dialogue_has_safe_surface(
     return _non_bubble_dialogue_surface(
         region_image=region_image,
         text=text,
-        box_w=box_w,
-        box_h=box_h,
     ) is not None
 
 
@@ -4223,8 +4198,6 @@ def _mask_neighborhood_sample(
 def _non_bubble_dialogue_surface(
     region_image: NDArray,
     text: str,
-    box_w: int,
-    box_h: int,
     anchor_mask: NDArray | None = None,
 ) -> tuple[int, int, int, int, NDArray] | None:
     """Find a bright local paper surface for fallback dialogue rendering."""

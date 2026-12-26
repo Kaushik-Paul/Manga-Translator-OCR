@@ -28,16 +28,28 @@ _MODAL_OCR_CLS_NAME = "MangaOCRCPU"
 class OCRReading:
     """OCR text and how sure manga-ocr's decoder was of it.
 
-    `confidence` is the mean and `min_confidence` the lowest probability of
-    the generated tokens; both are None when the service gave no scores.
-    `error` holds the message when the Modal call itself failed, so callers
-    can tell a broken service from a crop with no text.
+    `confidence` is the mean probability of the generated tokens (None when
+    the service gave no scores). `error` holds the message when the OCR call
+    itself failed, so callers can tell a broken service from empty crops.
     """
 
     text: str
     confidence: float | None = None
-    min_confidence: float | None = None
     error: str | None = None
+
+
+_COMMON_JP_PATTERNS = (
+    "です",
+    "ます",
+    "ない",
+    "する",
+    "して",
+    "それ",
+    "これ",
+    "お",
+    "あ",
+    "ん",
+)
 
 
 class ModalOCREngine:
@@ -53,18 +65,6 @@ class ModalOCREngine:
     _instance: ModalOCREngine | None = None
     _modal_ocr = None
     _modal_lock = Lock()
-    _COMMON_JP_PATTERNS = (
-        "です",
-        "ます",
-        "ない",
-        "する",
-        "して",
-        "それ",
-        "これ",
-        "お",
-        "あ",
-        "ん",
-    )
 
     def __new__(cls) -> ModalOCREngine:
         if cls._instance is None:
@@ -110,10 +110,6 @@ class ModalOCREngine:
         pil_image.save(buf, format="PNG")
         return buf.getvalue()
 
-    def extract_text(self, image: NDArray, region_mask: NDArray | None = None) -> str:
-        """Extract text (see extract_reading)."""
-        return self.extract_reading(image, region_mask).text
-
     def extract_reading(
         self, image: NDArray, region_mask: NDArray | None = None
     ) -> OCRReading:
@@ -125,15 +121,15 @@ class ModalOCREngine:
         instead of 4 sequential round-trips.
         """
         self._ensure_modal()
-        crop = self._crop_with_mask(image, region_mask)
+        crop = crop_with_mask(image, region_mask)
         base = self._run_manga_ocr(crop)
         area = crop.shape[0] * crop.shape[1]
-        should_refine = not base.text or area >= 50000 or self._is_noisy_text(base.text)
+        should_refine = not base.text or area >= 50000 or is_noisy_ocr_text(base.text)
         if not should_refine:
             return base
 
         # Batch all variants into a single .map() call for parallel inference
-        variants = self._build_preprocess_variants(crop)
+        variants = build_ocr_preprocess_variants(crop)
         variant_bytes = [self._encode_png(v) for v in variants]
 
         try:
@@ -148,96 +144,99 @@ class ModalOCREngine:
         candidates = [r for r in [base, *results] if r.text]
         if not candidates:
             return OCRReading("")
-        return max(candidates, key=lambda r: self._score_candidate(r.text))
+        return max(candidates, key=lambda r: score_ocr_candidate(r.text))
 
-    def _crop_with_mask(self, image: NDArray, region_mask: NDArray | None) -> NDArray:
-        """Tighten the OCR crop using the detector mask when available."""
-        if region_mask is None or region_mask.shape[:2] != image.shape[:2]:
-            return image
 
-        if region_mask.max() > 1:
-            _, binary = cv2.threshold(region_mask, 127, 255, cv2.THRESH_BINARY)
-        else:
-            binary = (region_mask > 0).astype(np.uint8) * 255
+def crop_with_mask(image: NDArray, region_mask: NDArray | None) -> NDArray:
+    """Tighten the OCR crop using the detector mask when available."""
+    if region_mask is None or region_mask.shape[:2] != image.shape[:2]:
+        return image
 
-        non_zero = cv2.countNonZero(binary)
-        if non_zero < 20:
-            return image
+    if region_mask.max() > 1:
+        _, binary = cv2.threshold(region_mask, 127, 255, cv2.THRESH_BINARY)
+    else:
+        binary = (region_mask > 0).astype(np.uint8) * 255
 
-        x, y, w, h = cv2.boundingRect(binary)
-        pad_x = max(8, int(w * 0.35))
-        pad_y = max(8, int(h * 0.45))
-        x1 = max(0, x - pad_x)
-        y1 = max(0, y - pad_y)
-        x2 = min(image.shape[1], x + w + pad_x)
-        y2 = min(image.shape[0], y + h + pad_y)
-        return image[y1:y2, x1:x2].copy()
+    if cv2.countNonZero(binary) < 20:
+        return image
 
-    def _is_noisy_text(self, text: str) -> bool:
-        """Heuristic for OCR text that likely needs multi-pass refinement."""
-        t = text.strip()
-        if not t:
-            return True
+    x, y, w, h = cv2.boundingRect(binary)
+    pad_x = max(8, int(w * 0.35))
+    pad_y = max(8, int(h * 0.45))
+    x1 = max(0, x - pad_x)
+    y1 = max(0, y - pad_y)
+    x2 = min(image.shape[1], x + w + pad_x)
+    y2 = min(image.shape[0], y + h + pad_y)
+    return image[y1:y2, x1:x2].copy()
 
-        invalid = sum(1 for c in t if not _is_common_ocr_char(c))
-        punctuation = sum(1 for c in t if c in "…．．。、・,.:;!?！？♡♥❤～〜")
-        kana = sum(1 for c in t if _is_kana(c))
-        kanji = sum(1 for c in t if _is_kanji(c))
 
-        if invalid > max(2, len(t) // 8):
-            return True
-        if len(t) >= 24 and kanji == 0 and kana > 12 and punctuation > 6:
-            return True
-        if len(t) >= 18 and punctuation > len(t) * 0.35:
-            return True
-        return False
+def is_noisy_ocr_text(text: str) -> bool:
+    """Heuristic for OCR text that likely needs multi-pass refinement."""
+    t = text.strip()
+    if not t:
+        return True
 
-    def _score_candidate(self, text: str) -> float:
-        """Score OCR candidate quality using lightweight Japanese-text heuristics."""
-        t = text.strip()
-        if not t:
-            return -1e9
+    invalid = sum(1 for c in t if not _is_common_ocr_char(c))
+    punctuation = sum(1 for c in t if c in "…．．。、・,.:;!?！？♡♥❤～〜")
+    kana = sum(1 for c in t if _is_kana(c))
+    kanji = sum(1 for c in t if _is_kanji(c))
 
-        score = 0.0
-        kanji = sum(1 for c in t if _is_kanji(c))
-        kana = sum(1 for c in t if _is_kana(c))
-        punctuation = sum(1 for c in t if c in "…．．。、・,.:;!?！？♡♥❤～〜")
-        invalid = sum(1 for c in t if not _is_common_ocr_char(c))
+    if invalid > max(2, len(t) // 8):
+        return True
+    if len(t) >= 24 and kanji == 0 and kana > 12 and punctuation > 6:
+        return True
+    if len(t) >= 18 and punctuation > len(t) * 0.35:
+        return True
+    return False
 
-        score += kanji * 2.0 + kana * 1.2
-        score -= punctuation * 0.35
-        score -= invalid * 3.0
 
-        for token in self._COMMON_JP_PATTERNS:
-            score += t.count(token) * 1.7
+def score_ocr_candidate(text: str) -> float:
+    """Score OCR candidate quality using lightweight Japanese-text heuristics."""
+    t = text.strip()
+    if not t:
+        return -1e9
 
-        repeated = len(re.findall(r"(.)\1{4,}", t))
-        score -= repeated * 2.5
+    score = 0.0
+    kanji = sum(1 for c in t if _is_kanji(c))
+    kana = sum(1 for c in t if _is_kana(c))
+    punctuation = sum(1 for c in t if c in "…．．。、・,.:;!?！？♡♥❤～〜")
+    invalid = sum(1 for c in t if not _is_common_ocr_char(c))
 
-        if "。" in t or "、" in t:
-            score += 1.0
-        if len(t) < 2:
-            score -= 2.0
-        return score
+    score += kanji * 2.0 + kana * 1.2
+    score -= punctuation * 0.35
+    score -= invalid * 3.0
 
-    def _build_preprocess_variants(self, image: NDArray) -> list[NDArray]:
-        """Generate a small set of OCR-friendly image variants."""
-        variants: list[NDArray] = []
+    for token in _COMMON_JP_PATTERNS:
+        score += t.count(token) * 1.7
 
-        variants.append(cv2.resize(image, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC))
+    repeated = len(re.findall(r"(.)\1{4,}", t))
+    score -= repeated * 2.5
 
-        gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-        clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(gray)
-        variants.append(cv2.cvtColor(clahe, cv2.COLOR_GRAY2BGR))
+    if "。" in t or "、" in t:
+        score += 1.0
+    if len(t) < 2:
+        score -= 2.0
+    return score
 
-        _, otsu = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-        variants.append(cv2.cvtColor(otsu, cv2.COLOR_GRAY2BGR))
 
-        kernel = np.array([[0, -1, 0], [-1, 5, -1], [0, -1, 0]], dtype=np.float32)
-        sharp = cv2.filter2D(image, -1, kernel)
-        variants.append(sharp)
+def build_ocr_preprocess_variants(image: NDArray) -> list[NDArray]:
+    """Generate a small set of OCR-friendly image variants."""
+    variants: list[NDArray] = []
 
-        return variants
+    variants.append(cv2.resize(image, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC))
+
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(gray)
+    variants.append(cv2.cvtColor(clahe, cv2.COLOR_GRAY2BGR))
+
+    _, otsu = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    variants.append(cv2.cvtColor(otsu, cv2.COLOR_GRAY2BGR))
+
+    kernel = np.array([[0, -1, 0], [-1, 5, -1], [0, -1, 0]], dtype=np.float32)
+    sharp = cv2.filter2D(image, -1, kernel)
+    variants.append(sharp)
+
+    return variants
 
 
 def get_ocr_engine(lang: str = "ja"):
@@ -260,13 +259,12 @@ def get_ocr_engine(lang: str = "ja"):
 
 
 def _reading_from_service(result: object) -> OCRReading:
-    """Turn an `ocr_scored` reply ({"text", "confidence", "min_confidence"})
-    into an OCRReading, tolerating a plain string."""
+    """Turn an `ocr_scored` reply ({"text", "confidence"}) into an OCRReading,
+    tolerating extra keys or a plain string."""
     if isinstance(result, dict):
         return OCRReading(
             text=str(result.get("text") or "").strip(),
             confidence=result.get("confidence"),
-            min_confidence=result.get("min_confidence"),
         )
     return OCRReading(str(result or "").strip())
 

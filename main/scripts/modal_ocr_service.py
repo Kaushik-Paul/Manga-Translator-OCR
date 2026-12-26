@@ -22,7 +22,6 @@ manga_ocr_image = (
     .pip_install(
         "manga-ocr>=0.1.12",
         "Pillow>=10.0",
-        "opencv-python-headless>=4.9",
         "safetensors>=0.4",
     )
 )
@@ -57,39 +56,15 @@ class MangaOCRCPU:
         )
 
     @modal.method()
-    def ocr(self, image_bytes: bytes) -> str:
-        """
-        Run manga-ocr on a PNG/JPEG image.
-
-        Args:
-            image_bytes: Raw image bytes (PNG or JPEG encoded).
-
-        Returns:
-            Extracted text string.
-        """
-        import io
-
-        from PIL import Image
-
-        pil_image = Image.open(io.BytesIO(image_bytes)).convert("RGB")
-
-        try:
-            text = self.model(pil_image)
-            return text.strip()
-        except Exception as e:
-            print(f"manga-ocr inference failed: {e}")
-            return ""
-
-    @modal.method()
     def ocr_scored(self, image_bytes: bytes) -> dict:
         """
         Run manga-ocr and also say how sure the decoder was.
 
-        Returns {"text": str, "confidence": float | None, "min_confidence":
-        float | None}: the mean and the lowest probability of the generated
-        tokens. Stylised lettering that the model cannot read comes out as
-        plausible kana with low token probabilities. The confidences are None
-        when scoring fails; the text is then the plain `ocr` result.
+        Returns {"text": str, "confidence": float | None}: the mean
+        probability of the generated tokens. Stylised lettering that the model
+        cannot read comes out as plausible kana with low token probabilities.
+        The confidence is None when scoring fails; the text is then the plain
+        model result.
         """
         import io
         import math
@@ -130,11 +105,10 @@ class MangaOCRCPU:
                 if math.isfinite(score):
                     probs.append(math.exp(float(score)))
             if not probs:
-                return {"text": text.strip(), "confidence": None, "min_confidence": None}
+                return {"text": text.strip(), "confidence": None}
             return {
                 "text": text.strip(),
                 "confidence": sum(probs) / len(probs),
-                "min_confidence": min(probs),
             }
         except Exception as e:
             print(f"manga-ocr scored inference failed, using plain OCR: {e}")
@@ -143,4 +117,4 @@ class MangaOCRCPU:
             except Exception as inner:
                 print(f"manga-ocr inference failed: {inner}")
                 text = ""
-            return {"text": text, "confidence": None, "min_confidence": None}
+            return {"text": text, "confidence": None}

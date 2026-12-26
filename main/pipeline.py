@@ -20,7 +20,12 @@ import numpy as np
 from PIL import Image as PILImage
 
 from .config import Settings, settings
-from .detector import TextRegion, detect_text_layout, extract_regions_from_mask
+from .detector import (
+    TextRegion,
+    _merge_nearby_boxes,
+    detect_text_layout,
+    extract_regions_from_mask,
+)
 from .inpainter import get_inpainter
 from .layout import BubbleMask, TextGroup, group_text_by_bubbles
 from .ocr import OCRReading, get_ocr_engine
@@ -37,6 +42,8 @@ from .renderer import (
 )
 from .translator import (
     TranslationConstraint,
+    _contains_cjk,
+    _looks_like_refusal_text,
     build_chapter_glossary,
     shorten_for_narrow_balloons,
     translate_texts,
@@ -154,7 +161,7 @@ def prepare_page(
     groups, residual_mask = group_text_by_bubbles(
         image, text_mask, detection.blocks, detection.bubbles
     )
-    group_regions = [_region_from_group(image, text_mask, g) for g in groups]
+    group_regions = [_region_from_group(image, g) for g in groups]
     legacy_regions: list[TextRegion] = []
     if cv2.countNonZero(residual_mask) > 0:
         legacy_regions = extract_regions_from_mask(image, residual_mask)
@@ -341,7 +348,7 @@ def prepare_page(
                     image, text_mask, unit_region, group.bubble, text
                 )
             else:
-                style_hint = _infer_unit_style(text, unit_region.w, unit_region.h)
+                style_hint = _infer_unit_style(text)
                 if group.bubble is not None:
                     unit_region = _with_stray_marks(
                         image, text_mask, unit_region, group.bubble, text
@@ -375,7 +382,7 @@ def prepare_page(
                 )
             )
         else:
-            style_hint = _infer_unit_style(text, ocr_region.w, ocr_region.h)
+            style_hint = _infer_unit_style(text)
             if style_hint == "dialogue" and (
                 _is_short_colored_lettering(
                     text,
@@ -2580,46 +2587,30 @@ def _build_translation_constraint(unit: RenderTextUnit) -> TranslationConstraint
     aspect = rh / float(max(1, rw))
 
     if unit.style_hint == "sfx":
-        max_chars = 12 if area < 12000 else 16
-        if rw >= 160 or rh >= 220:
-            max_chars = min(18, max_chars + 2)
-        return TranslationConstraint(
-            style="sfx",
-            max_words=3,
-            max_chars=max_chars,
-        )
+        return TranslationConstraint(style="sfx", max_words=3)
 
     # Very narrow regions (w < 60px) can only fit ~3-4 chars per line at min
     # readable font size (12px). Cap aggressively to avoid tiny unreadable text.
     if rw < 60:
-        return TranslationConstraint(style="dialogue", max_words=5, max_chars=22)
+        return TranslationConstraint(style="dialogue", max_words=5)
     if rw < 80:
-        return TranslationConstraint(style="dialogue", max_words=7, max_chars=28)
+        return TranslationConstraint(style="dialogue", max_words=7)
     if rw < 100:
-        return TranslationConstraint(style="dialogue", max_words=8, max_chars=34)
+        return TranslationConstraint(style="dialogue", max_words=8)
 
     # For normal-sized bubbles, use generous budgets — the renderer will handle
     # fitting. Only constrain tightly for very tall/narrow or very small regions.
     max_words = 14
-    max_chars = 60
     if aspect >= 1.75:
         max_words = 8 if rw < 120 or area < 24000 else 10
-        max_chars = 32 if rw < 120 else 44
     elif aspect >= 1.35:
         max_words = 9 if area < 26000 else 12
-        max_chars = 38 if area < 26000 else 50
     elif area < 18000:
         max_words = 10
-        max_chars = 44
     elif area < 32000:
         max_words = 12
-        max_chars = 52
 
-    return TranslationConstraint(
-        style="dialogue",
-        max_words=max_words,
-        max_chars=max_chars,
-    )
+    return TranslationConstraint(style="dialogue", max_words=max_words)
 
 
 def _split_region_for_ocr(region: TextRegion) -> list[TextRegion]:
@@ -4100,54 +4091,7 @@ def _sort_local_manga_order(
     return sorted(boxes, key=sort_key)
 
 
-def _boxes_are_near(
-    a: tuple[int, int, int, int],
-    b: tuple[int, int, int, int],
-    gap: int,
-) -> bool:
-    ax1, ay1, ax2, ay2 = a
-    bx1, by1, bx2, by2 = b
-    x_gap = max(0, max(ax1, bx1) - min(ax2, bx2))
-    y_gap = max(0, max(ay1, by1) - min(ay2, by2))
-    return x_gap <= gap and y_gap <= gap
-
-
-def _merge_nearby_boxes(
-    boxes: list[tuple[int, int, int, int]],
-    gap: int,
-) -> list[tuple[int, int, int, int]]:
-    """Merge overlapping/nearby boxes until stable."""
-    if not boxes:
-        return []
-
-    merged = boxes.copy()
-    changed = True
-    while changed:
-        changed = False
-        used = [False] * len(merged)
-        next_boxes: list[tuple[int, int, int, int]] = []
-        for i, box in enumerate(merged):
-            if used[i]:
-                continue
-            x1, y1, x2, y2 = box
-            used[i] = True
-            for j in range(i + 1, len(merged)):
-                if used[j]:
-                    continue
-                if _boxes_are_near((x1, y1, x2, y2), merged[j], gap=gap):
-                    ox1, oy1, ox2, oy2 = merged[j]
-                    x1 = min(x1, ox1)
-                    y1 = min(y1, oy1)
-                    x2 = max(x2, ox2)
-                    y2 = max(y2, oy2)
-                    used[j] = True
-                    changed = True
-            next_boxes.append((x1, y1, x2, y2))
-        merged = next_boxes
-    return merged
-
-
-def _infer_unit_style(source_text: str, w: int, h: int) -> str:
+def _infer_unit_style(source_text: str) -> str:
     """Coarse style hint: SFX for short sounds, dialogue for everything else."""
     clean = "".join(source_text.split())
     if not clean:
@@ -4424,34 +4368,6 @@ def _is_renderable_translation(text: str) -> bool:
     return True
 
 
-def _looks_like_refusal_text(text: str) -> bool:
-    lower = text.lower()
-    markers = (
-        "i can't provide",
-        "i cannot provide",
-        "i can't assist",
-        "i cannot assist",
-        "i'm unable to",
-        "i am unable to",
-        "sorry, i can't",
-        "sorry, i cannot",
-    )
-    return any(marker in lower for marker in markers)
-
-
-def _contains_cjk(text: str) -> bool:
-    for ch in text:
-        code = ord(ch)
-        if (
-            0x3040 <= code <= 0x30FF
-            or 0x3400 <= code <= 0x4DBF
-            or 0x4E00 <= code <= 0x9FFF
-            or 0xF900 <= code <= 0xFAFF
-        ):
-            return True
-    return False
-
-
 def _script_profile(text: str) -> tuple[int, int, int, int]:
     """Return (script_total, kana_count, kanji_count, punct_count)."""
     kana_count = 0
@@ -4669,7 +4585,6 @@ def _merge_same_surface_detected_regions(
     if num_labels <= 1:
         return regions
 
-    page_area = max(1, image.shape[0] * image.shape[1])
     by_label: dict[int, list[int]] = {}
     for idx, region in enumerate(regions):
         cx = int(np.clip(region.x + region.w * 0.5, 0, image.shape[1] - 1))
@@ -4680,7 +4595,6 @@ def _merge_same_surface_detected_regions(
                 labels=labels,
                 region=region,
                 stats=stats,
-                page_area=page_area,
             )
         if label <= 0:
             continue
@@ -4745,7 +4659,6 @@ def _dominant_paper_label_for_region(
     labels: np.ndarray,
     region: TextRegion,
     stats: np.ndarray,
-    page_area: int,
 ) -> int:
     x1 = max(0, region.x)
     y1 = max(0, region.y)
@@ -4885,7 +4798,7 @@ def _detected_region_cluster_should_merge(
 # ---------------------------------------------------------------------------
 
 
-def _region_from_group(image: np.ndarray, text_mask: np.ndarray, group: TextGroup) -> TextRegion:
+def _region_from_group(image: np.ndarray, group: TextGroup) -> TextRegion:
     """TextRegion around a layout group, masked to the group's own glyphs."""
     img_h, img_w = image.shape[:2]
     pad = int(np.clip(round(min(group.w, group.h) * 0.2), 6, 24))
@@ -5834,7 +5747,7 @@ def _bubble_translation_constraint(bubble: BubbleMask, page_h: int) -> Translati
     usable = bubble.area * 0.6
     max_chars = int(np.clip(usable / (char_w * line_pitch), 10, 120))
     max_words = max(3, int(max_chars / 5.5) + 1)
-    return TranslationConstraint(style="dialogue", max_words=max_words, max_chars=max_chars)
+    return TranslationConstraint(style="dialogue", max_words=max_words)
 
 
 @dataclass
@@ -6207,7 +6120,7 @@ def _merge_lettering_fragments(
                 regions.append(union)
                 parent_index = len(regions) - 1
                 inpaint_region_indices.add(parent_index)
-                inferred_style = _infer_unit_style(text, union.w, union.h)
+                inferred_style = _infer_unit_style(text)
                 merged_style = (
                     "sfx"
                     if (
