@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import logging
 from pathlib import Path
 import re
@@ -103,6 +103,10 @@ class PreparedPage:
     unsure_ocr_units: int = 0
     # The detector's page text mask, for marks no unit's region took in.
     text_mask: np.ndarray | None = None
+    # Regions intentionally left untouched in Japanese (unsure OCR, dropped
+    # fragments, partial/sparse SFX) so _lettering_trailing_marks never erases
+    # them as orphan marks of a neighbouring SFX.
+    preserved_regions: list[TextRegion] = field(default_factory=list)
 
     def source_texts_in_reading_order(self) -> list[str]:
         return [self.units[i].source_text for i in _manga_reading_order(self.units)]
@@ -420,6 +424,11 @@ def prepare_page(
             text[:80],
         )
 
+    all_ocr_pairs = [(task[0], task[2]) for task in all_ocr_tasks]
+    preserved_regions: list[TextRegion] = [
+        sib for sibs in unsure_sibling_regions.values() for sib in sibs
+    ]
+    pre_merge = list(units)
     units, left_fragments = _merge_lettering_fragments(
         units,
         regions,
@@ -429,7 +438,11 @@ def prepare_page(
         unsure_sibling_regions,
     )
     unsure_ocr_units += left_fragments
-    all_ocr_pairs = [(task[0], task[2]) for task in all_ocr_tasks]
+    surviving_ids = {id(u) for u in units}
+    for u in pre_merge:
+        if id(u) not in surviving_ids and _reading_core(u.source_text):
+            preserved_regions.append(u.region)
+    pre_partial = list(units)
     units, left_partial = _drop_partial_colored_lettering(
         units,
         image,
@@ -437,10 +450,19 @@ def prepare_page(
         unsure_sibling_regions,
     )
     unsure_ocr_units += left_partial
+    surviving_ids = {id(u) for u in units}
+    for u in pre_partial:
+        if id(u) not in surviving_ids and _reading_core(u.source_text):
+            preserved_regions.append(u.region)
+    pre_unmasked = list(units)
     units, left_unmasked = _drop_unmasked_sfx_lettering(
         units, ocr_engine, image, all_ocr_pairs
     )
     unsure_ocr_units += left_unmasked
+    surviving_ids = {id(u) for u in units}
+    for u in pre_unmasked:
+        if id(u) not in surviving_ids and _reading_core(u.source_text):
+            preserved_regions.append(u.region)
 
     if empty_ocr_units:
         logger.warning(
@@ -468,6 +490,7 @@ def prepare_page(
         empty_ocr_units=empty_ocr_units,
         unsure_ocr_units=unsure_ocr_units,
         text_mask=text_mask,
+        preserved_regions=preserved_regions,
     )
 
 
@@ -568,7 +591,9 @@ def finish_page(
     # Lettering on the art (no balloon) is also rebuilt with LaMa below.
     lettering_mask = np.zeros(result.shape[:2], dtype=np.uint8)
     lettering_windows: dict[int, list[tuple[int, int, np.ndarray]]] = {}
-    orphan_text = _orphan_text_mask(prepared.text_mask, units)
+    orphan_text = _orphan_text_mask(
+        prepared.text_mask, units, prepared.preserved_regions
+    )
     # Units of punctuation only (the dots after an SFX detected on their own)
     # never render; small ones can be taken as trailing marks.
     dot_units = [u for u in units if u.region.mask is not None and not _reading_core(u.source_text)]
@@ -2698,9 +2723,11 @@ def _drop_unmasked_sfx_lettering(
 
 
 def _orphan_text_mask(
-    text_mask: np.ndarray | None, units: list[RenderTextUnit]
+    text_mask: np.ndarray | None,
+    units: list[RenderTextUnit],
+    preserved_regions: list[TextRegion] = (),
 ) -> np.ndarray | None:
-    """Detector text pixels that no unit's region mask took in."""
+    """Detector text pixels that neither a surviving unit nor a preserved region took."""
     if text_mask is None:
         return None
     orphan = text_mask > 0
@@ -2715,6 +2742,15 @@ def _orphan_text_mask(
             continue
         claimed = r.mask[y1 - r.y : y2 - r.y, x1 - r.x : x2 - r.x] > 0
         orphan[y1:y2, x1:x2] &= ~claimed
+    # Exclude the full padded bounding box of intentionally preserved Japanese
+    # regions so a neighbouring SFX's _lettering_trailing_marks never eats
+    # nearby strokes of a dropped region (e.g. basaki/59's フーッ oval).
+    pad = 12
+    for r in preserved_regions:
+        x1, y1 = max(0, r.x - pad), max(0, r.y - pad)
+        x2, y2 = min(page_w, r.x + r.w + pad), min(page_h, r.y + r.h + pad)
+        if x2 > x1 and y2 > y1:
+            orphan[y1:y2, x1:x2] = False
     return orphan
 
 
