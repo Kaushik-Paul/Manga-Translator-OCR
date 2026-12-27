@@ -569,8 +569,9 @@ def finish_page(
             continue
         region = unit.region
         clip = _bubble_clip_for_region(unit.bubble, region, image)
+        balloon_telea_windows: list[tuple[int, int, np.ndarray]] = []
         for part_clip in _clip_per_balloon_part(unit.bubble, region, clip):
-            result = inpaint_text_region(
+            result, part_telea = inpaint_text_region(
                 result,
                 region.x,
                 region.y,
@@ -578,7 +579,10 @@ def finish_page(
                 region.h,
                 region.mask,
                 clip_mask=part_clip,
+                return_telea_mask=True,
             )
+            if unit.bubble is not None and part_telea is not None:
+                balloon_telea_windows.append((region.x, region.y, part_telea))
         if unit.bubble is None:
             window = _lettering_erase_window(image, unit)
             if window is not None:
@@ -591,6 +595,14 @@ def finish_page(
                 lettering_windows[unit_idx] = windows
                 for part in windows:
                     _paint_window(lettering_mask, part, 255)
+        elif balloon_telea_windows:
+            # A balloon erase that fell back to Telea (false-positive balloon
+            # over white-outlined SFX/art, thick brush text filling a balloon,
+            # or a translucent balloon over non-paper art) smears with radial
+            # Telea streaks; rebuild those pixels cleanly with LaMa instead.
+            lettering_windows[unit_idx] = balloon_telea_windows
+            for part in balloon_telea_windows:
+                _paint_window(lettering_mask, part, 255)
     # The renderers read the erased pixels to place text (flat surfaces,
     # balloon outlines), and LaMa's rebuilt art changes those decisions.  So
     # text is laid out on the OpenCV erase as before, and the LaMa pixels
@@ -625,6 +637,7 @@ def finish_page(
                     if avoid is None
                     else np.maximum(avoid, prev_dilated)
                 )
+            uses_lama_bg = unit_idx in lettering_windows and lettering_clean is not None
             rendered_result, did_render = render_text_in_bubble(
                 result,
                 translated,
@@ -635,6 +648,8 @@ def finish_page(
                 text_color=unit.text_color,
                 avoid_mask=avoid,
                 text_center=_region_glyph_center(unit.region),
+                min_stroke=2 if uses_lama_bg else 1,
+                bg_image=lettering_clean if uses_lama_bg else None,
             )
             if did_render and not _render_collides_with_previous(
                 rendered_result=rendered_result,
@@ -674,7 +689,11 @@ def finish_page(
                 else unit.style_hint
             )
             keep_all = unit.bubble is not None or effective_style == "dialogue"
-            art_bg = lettering_clean if unit.bubble is None else None
+            art_bg = (
+                lettering_clean
+                if (unit.bubble is None or unit_idx in lettering_windows)
+                else None
+            )
             rendered_result, did_render = render_text_on_image(
                 result,
                 translated,
