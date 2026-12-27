@@ -13,7 +13,7 @@ Decided against: sending the page image to the model (a vision model). It would 
 
 ## High
 
-- **Half-erased hollow (white-filled, black-outlined) brush SFX.** `chotto/31` (bottom-left: hollow white-filled, black-outlined `ぶおっ♡` SFX gets partially erased and overwritten with `BA-`, while solid black / white-outlined brush SFX on `tabisaki/19`, `tabisaki/25`, `tabisaki/37`, `basaki/49`, `almarosso/31`, `takemama/17`, and `hige/38` are now cleanly handled by PR #290). Likely fix: extend partial-mask coverage checks in `_colored_lettering_ink_coverage` to also trace hollow white-filled strokes bounded by thin closed dark outlines so partial masks either cover the full hollow word or leave it cleanly untouched.
+None currently open (PR #296 resolved hollow white-filled, black-outlined brush SFX and low-score fake balloons over them on `chotto/31` and `chotto/22`).
 
 ## Medium
 
