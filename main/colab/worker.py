@@ -46,6 +46,10 @@ _LEASE_REFRESH_SECONDS = 30
 _LEGACY_ENV_FILE = Path("/content/worker.env")
 
 
+class ColabJobFailedError(RuntimeError):
+    """Raised when a translation job fails so the worker halts queue draining."""
+
+
 def _atomic_write_json(path: Path, data: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
@@ -425,11 +429,18 @@ def main() -> None:
             status = reply.get("status")
             if status == "ran":
                 processed += 1
+                folder = reply.get("folder")
+                result = reply.get("result")
                 print(
-                    f"[worker] Completed turn #{processed}: "
-                    f"{reply.get('folder')} -> {reply.get('result')}",
+                    f"[worker] Completed turn #{processed}: {folder} -> {result}",
                     flush=True,
                 )
+                if result == "failed":
+                    msg = (
+                        f"Job '{folder}' failed; halting queue drain for manual inspection."
+                    )
+                    print(f"[worker] {msg}", flush=True)
+                    raise ColabJobFailedError(msg)
                 # Handoff check: if another Space (e.g. colorizer) has a live lease,
                 # kill our subprocess to free 100% T4 VRAM and release gpu.lock.
                 other_leases = _prune_and_list_other_leases()
