@@ -200,7 +200,9 @@ class ManagedVM:
 
     def close(self) -> None:
         try:
-            self.runtime.stop(shutdown_kernel=False)
+            # Each pool ColabRuntime starts an ephemeral kernel (kernel_id=None);
+            # shut down only that kernel on close so idle kernels don't accumulate.
+            self.runtime.stop(shutdown_kernel=True)
         except Exception as e:
             logger.debug("Ignoring runtime.stop error: %s", e)
 
@@ -326,12 +328,12 @@ def _attach_existing_vm(existing) -> ManagedVM:
             time.sleep(10)
             info = _inspect_vm_pool_state(rt)
         if not info.get("managed"):
-            rt.stop(shutdown_kernel=False)
+            rt.stop(shutdown_kernel=True)
             raise ManualVMInUseError(
                 f"Active Colab GPU VM {existing.endpoint} is unmanaged (manual notebook)."
             )
         if info.get("stopping"):
-            rt.stop(shutdown_kernel=False)
+            rt.stop(shutdown_kernel=True)
             raise RuntimeError(
                 f"Managed Colab GPU VM {existing.endpoint} is shutting down."
             )
@@ -340,7 +342,7 @@ def _attach_existing_vm(existing) -> ManagedVM:
     except ManualVMInUseError:
         raise
     except Exception:
-        rt.stop(shutdown_kernel=False)
+        rt.stop(shutdown_kernel=True)
         raise
 
 
@@ -428,7 +430,7 @@ def discover_or_provision_vm(
     try:
         _write_managed_marker(rt)
     except Exception:
-        rt.stop(shutdown_kernel=False)
+        rt.stop(shutdown_kernel=True)
         raise
     logger.info("Provisioned shared managed Colab %s VM %s.", accel.value, assigned.endpoint)
     return ManagedVM(endpoint=assigned.endpoint, runtime=rt, created=True)
@@ -524,7 +526,7 @@ else:
     try:
         res = exec_json(rt, check_code, timeout=30.0)
     finally:
-        rt.stop(shutdown_kernel=False)
+        rt.stop(shutdown_kernel=True)
 
     status = str(res.get("status", "busy"))
     retry_after = float(res.get("retry_after", 60.0))
