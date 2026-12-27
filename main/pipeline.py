@@ -1920,6 +1920,174 @@ _INK_STROKE_REACH = 0.3
 _INK_STROKE_MAX_DIFF = 30.0
 
 
+def _hollow_white_lettering_chain(
+    image: np.ndarray,
+    unit: RenderTextUnit,
+    foreign_mask: np.ndarray,
+    win_box: tuple[int, int, int, int],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+    """Detect hollow white-filled, black-outlined brush lettering and return ``(chained, own, dark)``.
+
+    Hollow SFX (bright white stroke interiors wrapped in a thin closed black
+    outline over coloured or shaded art, e.g. ``chotto/31``) are the topological
+    dual of white-outlined dark SFX: each white stroke interior is bounded on
+    almost its whole perimeter by dark ink, while the art outside the outline
+    is shaded/coloured rather than plain white B&W paper.
+    """
+    region = unit.region
+    if region.mask is None or region.mask.shape[:2] != (region.h, region.w):
+        return None
+    ink = _lettering_ink_lab(image, unit)
+    if ink is not None and (
+        float(np.hypot(ink[1] - 128.0, ink[2] - 128.0)) >= _LETTERING_MIN_CHROMA
+    ):
+        return None
+
+    x1, y1, x2, y2 = win_box
+    if x2 <= x1 or y2 <= y1:
+        return None
+    win = image[y1:y2, x1:x2]
+    gray = cv2.cvtColor(win, cv2.COLOR_BGR2GRAY)
+    sat = cv2.cvtColor(win, cv2.COLOR_BGR2HSV)[:, :, 1]
+    lab = cv2.cvtColor(win, cv2.COLOR_BGR2Lab).astype(np.float32)
+    chroma = np.hypot(lab[:, :, 1] - 128.0, lab[:, :, 2] - 128.0)
+
+    own = np.zeros((y2 - y1, x2 - x1), dtype=bool)
+    rx1, ry1 = max(region.x, x1), max(region.y, y1)
+    rx2, ry2 = min(region.x + region.w, x2), min(region.y + region.h, y2)
+    if rx2 <= rx1 or ry2 <= ry1:
+        return None
+    own[ry1 - y1 : ry2 - y1, rx1 - x1 : rx2 - x1] = (
+        region.mask[ry1 - region.y : ry2 - region.y, rx1 - region.x : rx2 - region.x] > 0
+    )
+    own_cnt = int(np.count_nonzero(own))
+    if own_cnt == 0:
+        return None
+
+    white = (gray >= 200) & (sat <= 45)
+    dark = (gray <= 95) & (chroma <= 25.0)
+    own_w_cnt = int(np.count_nonzero(white & own))
+    own_d_cnt = int(np.count_nonzero(dark & own))
+    if own_w_cnt < 40 or own_d_cnt < 40:
+        return None
+    if own_w_cnt / own_cnt < 0.18 or own_d_cnt / own_cnt < 0.18:
+        return None
+
+    # Plain black text on a white B&W page has white everywhere outside the
+    # letters too; require coloured/shaded art outside the dark outlines.
+    own_u8 = own.astype(np.uint8)
+    outer_bg = (
+        (cv2.dilate(own_u8, _ellipse(33)) > 0)
+        & ~(cv2.dilate(own_u8, _ellipse(15)) > 0)
+        & ~dark
+    )
+    if int(np.count_nonzero(outer_bg)) < 60 or float(np.mean(~white[outer_bg])) < 0.30:
+        return None
+
+    sh, sw = white.shape
+    raw_gutter = _panel_gutter_barrier(win)
+    gutter = (raw_gutter > 0) if raw_gutter is not None else np.zeros((sh, sw), dtype=bool)
+    gutter &= ~(cv2.dilate(own_u8, np.ones((5, 5), np.uint8)) > 0)
+
+    dark_near = cv2.erode(gray, _ellipse(5)) <= 105
+    dist = cv2.distanceTransform(white.astype(np.uint8), cv2.DIST_L2, 5)
+    dark_dist = cv2.distanceTransform(dark.astype(np.uint8), cv2.DIST_L2, 5)
+    dw_p90 = float(np.percentile(dist[white & own], 90))
+    dd_p90 = float(np.percentile(dark_dist[dark & own], 90))
+    # True hollow lettering has thick white stroke interiors bounded by a thin
+    # black outline (dw_p90 >= 2.5 and >= 0.70 * dd_p90). Solid black brush
+    # lettering with a thin white outer halo has thick dark cores and 1-2 px
+    # white rims (dw_p90 <= 2.0, << dd_p90).
+    if dw_p90 < 2.5 or dw_p90 < 0.70 * dd_p90:
+        return None
+
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(
+        white.astype(np.uint8), connectivity=8
+    )
+    box_area = max(1, region.w * region.h)
+
+    # Confirm the masked white pixels actually sit inside closed dark-bounded
+    # strokes (not an outer white halo whose outer rim touches coloured art)
+    # and measure stroke half-width.
+    own_comp_dists: list[float] = []
+    own_bounded_px = 0
+    for c in range(1, n):
+        cx, cy, cw, ch, area = (int(v) for v in stats[c])
+        if area < 15:
+            continue
+        piece = labels == c
+        oh = int(np.count_nonzero(piece & own))
+        if oh == 0:
+            continue
+        touches_border = cx == 0 or cy == 0 or cx + cw == sw or cy + ch == sh
+        p95 = float(np.percentile(dist[piece], 95))
+        if touches_border and p95 > 18.0:
+            continue
+        rim = (cv2.dilate(piece.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0) & ~piece
+        if int(np.count_nonzero(rim)) < 10:
+            continue
+        if float(np.mean(dark_near[rim])) >= 0.82:
+            own_bounded_px += oh
+            own_comp_dists.append(p95)
+    if (
+        not own_comp_dists
+        or own_bounded_px < 0.55 * own_w_cnt
+        or own_bounded_px < 0.45 * own_d_cnt
+        or own_bounded_px < 0.18 * own_cnt
+    ):
+        return None
+
+    p75_r = float(np.percentile(own_comp_dists, 75))
+    max_stroke_r = max(15.0, min(24.0, 2.1 * p75_r))
+
+    kept = np.zeros_like(white, dtype=np.uint8)
+    for c in range(1, n):
+        cx, cy, cw, ch, area = (int(v) for v in stats[c])
+        if area < 15:
+            continue
+        piece = labels == c
+        if np.any(piece & gutter):
+            continue
+        oh = int(np.count_nonzero(piece & own))
+        if int(np.count_nonzero(piece & foreign_mask)) > oh:
+            continue
+        p95 = float(np.percentile(dist[piece], 95))
+        if p95 > max_stroke_r:
+            continue
+        touches_border = cx == 0 or cy == 0 or cx + cw == sw or cy + ch == sh
+        if oh == 0:
+            if cw >= int(0.80 * sw) or ch >= int(0.80 * sh):
+                continue
+            if max(cw, ch) > int(0.85 * max(region.w, region.h)):
+                continue
+            if touches_border and area > 0.25 * box_area:
+                continue
+            if area > int(0.85 * box_area):
+                continue
+        rim = (cv2.dilate(piece.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0) & ~piece
+        if int(np.count_nonzero(rim)) < 10:
+            continue
+        if float(np.mean(dark_near[rim])) < (0.55 if oh > 0 else 0.72):
+            continue
+        kept[piece] = 1
+
+    if not np.any(kept):
+        return None
+
+    gap = int(np.clip(round(0.28 * min(region.w, region.h)), 14, 34))
+    bridged = cv2.dilate(kept, _ellipse(2 * gap + 1))
+    bridged[gutter] = 0
+    _, lb = cv2.connectedComponents(bridged, connectivity=8)
+    seed = cv2.dilate(own_u8, np.ones((5, 5), np.uint8)) > 0
+    seed_ids = [int(i) for i in np.unique(lb[seed]) if i > 0]
+    if not seed_ids:
+        return None
+    chained = np.isin(lb, seed_ids) & (kept > 0)
+    if int(np.count_nonzero(chained)) < _MIN_COLORED_LETTERING_INK_PIXELS:
+        return None
+    return chained, own, dark
+
+
 def _white_outlined_dark_chain(
     image: np.ndarray,
     unit: RenderTextUnit,
@@ -2112,6 +2280,19 @@ def _lettering_ink_strokes(
         # the mask edge.
         return x1, y1, cv2.dilate(strokes, _ellipse(9))
 
+    hollow = _hollow_white_lettering_chain(image, unit, foreign, (x1, y1, x2, y2))
+    if hollow is not None:
+        chained, _, dark_outline = hollow
+        extra = chained & near & ~own
+        if not np.any(extra):
+            return None
+        extra_u8 = extra.astype(np.uint8) * 255
+        outline_add = dark_outline & (cv2.dilate(extra_u8, _ellipse(15)) > 0)
+        combined = ((extra | outline_add) & ~foreign).astype(np.uint8) * 255
+        if not np.any(combined):
+            return None
+        return x1, y1, cv2.dilate(combined, _ellipse(7))
+
     chain = _white_outlined_dark_chain(image, unit, foreign, (x1, y1, x2, y2))
     if chain is None:
         return None
@@ -2219,24 +2400,25 @@ def _colored_lettering_ink_coverage(
     unsure_sibling_ids: set[int] | None = None,
     active_regions: list[TextRegion] | None = None,
     active_bubbles: list[BubbleMask] | None = None,
-) -> tuple[float, float] | None:
-    """Share of a coloured lettering unit's connected ink covered by its mask.
+) -> tuple[float, float, int, bool] | None:
+    """Share of a lettering unit's connected ink covered by its mask.
 
-    Returns ``(mask_coverage, reach_coverage)`` where ``mask_coverage`` is the
-    share inside ``unit.region.mask`` and ``reach_coverage`` includes pixels
-    within ``_INK_STROKE_REACH`` (what ``_lettering_ink_strokes`` can erase).
-    Returns ``None`` for non-chromatic units or when no reliable ink cluster
-    is found.
+    Returns ``(mask_coverage, reach_coverage, beyond_reach_px, is_hollow)``
+    where ``mask_coverage`` is the share inside ``unit.region.mask``,
+    ``reach_coverage`` includes pixels within ``_INK_STROKE_REACH`` (what
+    ``_lettering_ink_strokes`` can erase), ``beyond_reach_px`` is the count
+    of chained ink pixels lying outside that erase reach, and ``is_hollow`` is
+    True for hollow white-filled, black-outlined SFX.  Returns ``None`` when no
+    reliable ink cluster is found.
     """
     region = unit.region
     if region.mask is None or region.mask.shape[:2] != (region.h, region.w):
         return None
     ink = _lettering_ink_lab(image, unit)
-    if ink is None:
-        return None
-    is_chromatic = float(np.hypot(ink[1] - 128.0, ink[2] - 128.0)) >= _LETTERING_MIN_CHROMA
-    if not is_chromatic and float(ink[0]) > 95.0:
-        return None
+    is_chromatic = (
+        ink is not None
+        and float(np.hypot(ink[1] - 128.0, ink[2] - 128.0)) >= _LETTERING_MIN_CHROMA
+    )
 
     img_h, img_w = image.shape[:2]
     max_pad = 120 if is_chromatic else 260
@@ -2346,7 +2528,10 @@ def _colored_lettering_ink_coverage(
             wl_foreign &= ~own
         else:
             wl_foreign = foreign
-        chain = _white_outlined_dark_chain(image, unit, wl_foreign, (x1, y1, x2, y2))
+        chain = _hollow_white_lettering_chain(image, unit, wl_foreign, (x1, y1, x2, y2))
+        is_hollow = chain is not None
+        if chain is None:
+            chain = _white_outlined_dark_chain(image, unit, wl_foreign, (x1, y1, x2, y2))
         if chain is None:
             return None
         chained, _, _ = chain
@@ -2355,8 +2540,9 @@ def _colored_lettering_ink_coverage(
         reach = max(12, min(80, int(round(0.55 * min(region.w, region.h)))))
         near_own = cv2.dilate(own.astype(np.uint8), _ellipse(2 * reach + 1)) > 0
         reach_covered = int(np.count_nonzero(chained & near_own))
-        return covered / total, reach_covered / total
+        return covered / total, reach_covered / total, total - reach_covered, is_hollow
 
+    assert ink is not None
     lab = cv2.cvtColor(image[y1:y2, x1:x2], cv2.COLOR_BGR2Lab).astype(np.float32)
     close = (np.linalg.norm(lab - ink, axis=2) < _INK_STROKE_MAX_DIFF).astype(np.uint8)
     close = cv2.morphologyEx(close, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))
@@ -2396,7 +2582,7 @@ def _colored_lettering_ink_coverage(
     reach = max(3, int(round(_INK_STROKE_REACH * min(region.w, region.h))))
     near_own = cv2.dilate(own.astype(np.uint8), _ellipse(2 * reach + 1)) > 0
     reach_covered = int(np.count_nonzero(chained & near_own))
-    return covered / total, reach_covered / total
+    return covered / total, reach_covered / total, total - reach_covered, False
 
 
 def _drop_partial_colored_lettering(
@@ -2485,20 +2671,25 @@ def _drop_partial_colored_lettering(
             active_bubbles=active_bubbles,
         )
         if coverage is not None:
-            mask_cov, reach_cov = coverage
+            mask_cov, reach_cov, beyond_px, is_hollow = coverage
             if (
                 (
                     mask_cov < _MIN_COLORED_LETTERING_MASK_COVERAGE
                     and reach_cov < _MIN_COLORED_LETTERING_REACH_COVERAGE
                 )
-                or (mask_cov < 0.60 and reach_cov < _MIN_COLORED_LETTERING_HARD_REACH_COVERAGE)
+                or (
+                    mask_cov < 0.60
+                    and reach_cov < _MIN_COLORED_LETTERING_HARD_REACH_COVERAGE
+                )
+                or (is_hollow and mask_cov < 0.75 and beyond_px >= 600)
             ):
                 logger.debug(
                     "  Left lettering '%s' alone: mask covers %.0f%% of its ink "
-                    "(%.0f%% within stroke reach).",
+                    "(%.0f%% within stroke reach, %d px beyond).",
                     unit.source_text[:40],
                     mask_cov * 100.0,
                     reach_cov * 100.0,
+                    beyond_px,
                 )
                 dropped += 1
                 continue
@@ -2596,12 +2787,14 @@ def _drop_unmasked_sfx_lettering(
                 cx1, cy1 = max(0, region.x - pad_c), max(0, region.y - pad_c)
                 cx2 = min(img_w, region.x + region.w + pad_c)
                 cy2 = min(img_h, region.y + region.h + pad_c)
+                empty_foreign = np.zeros((cy2 - cy1, cx2 - cx1), dtype=bool)
                 if (
-                    _white_outlined_dark_chain(
-                        image,
-                        unit,
-                        np.zeros((cy2 - cy1, cx2 - cx1), dtype=bool),
-                        (cx1, cy1, cx2, cy2),
+                    _hollow_white_lettering_chain(
+                        image, unit, empty_foreign, (cx1, cy1, cx2, cy2)
+                    )
+                    is not None
+                    or _white_outlined_dark_chain(
+                        image, unit, empty_foreign, (cx1, cy1, cx2, cy2)
                     )
                     is not None
                 ):
