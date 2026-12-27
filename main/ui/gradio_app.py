@@ -104,6 +104,38 @@ def _get_colab_refusal_state(fresh: bool = False) -> dict | None:
     return record
 
 
+def _get_colab_pause_state() -> dict[str, str] | None:
+    """Return pause metadata if the Colab dispatcher paused after a job failure."""
+    if settings.translation_backend != "colab":
+        return None
+    getter = getattr(translation_queue, "dispatcher_pause_info", None)
+    if not callable(getter):
+        return None
+    info = getter()
+    if isinstance(info, dict) and info.get("kind") == "job_failure":
+        return info
+    return None
+
+
+def _colab_paused_banner_html(pause_info: dict | None) -> str:
+    """Render HTML for the Colab job-failure pause banner, or empty string if absent."""
+    if not pause_info:
+        return ""
+    detail = html.escape(
+        str(pause_info.get("detail") or "A Colab translation job failed.")
+    )
+    return (
+        '<div class="mt-colab-alert" role="alert">'
+        '<div class="mt-colab-alert-title">⏸️ Colab Queue Paused After Job Failure</div>'
+        f'<div class="mt-colab-alert-reason">{detail}</div>'
+        '<div class="mt-colab-alert-hint">'
+        "Remaining queued jobs are held for manual inspection. "
+        "Inspect the failed job's log, then click <b>Resume Colab Queue</b> when ready."
+        "</div>"
+        "</div>"
+    )
+
+
 def _colab_refused_banner_html(record: dict | None) -> str:
     """Render HTML for the Colab refusal warning banner, or empty string if absent."""
     if not record:
@@ -301,7 +333,9 @@ def _card_header(step: str, title: str, subtitle: str) -> str:
 
 
 def _workspace_header(
-    jobs: list[QueueJob] | None = None, colab_locked: bool = False
+    jobs: list[QueueJob] | None = None,
+    colab_locked: bool = False,
+    colab_paused: bool = False,
 ) -> str:
     """HTML for the toolbar's title, description and queue status badge."""
     jobs = jobs or []
@@ -309,6 +343,9 @@ def _workspace_header(
     if colab_locked:
         modifier = "failed"
         label = f"Colab paused · {waiting} waiting" if waiting else "Colab paused (refused)"
+    elif colab_paused:
+        modifier = "failed"
+        label = f"Queue paused · {waiting} waiting" if waiting else "Queue paused (job failed)"
     elif any(job.status == RUNNING for job in jobs):
         modifier, label = "running", "Translating…"
         if waiting:
@@ -350,11 +387,18 @@ def _duration(seconds: float) -> str:
     return f"{seconds // 3600} h {seconds % 3600 // 60} min"
 
 
-def _job_status_text(job: QueueJob, position: int, colab_locked: bool = False) -> str:
+def _job_status_text(
+    job: QueueJob,
+    position: int,
+    colab_locked: bool = False,
+    colab_paused: bool = False,
+) -> str:
     """Short status for the queue table. `position` counts waiting jobs from 1."""
     if job.status == QUEUED:
         if colab_locked:
             return "⏸️ Colab paused after refusal — check Colab in browser"
+        if colab_paused:
+            return "⏸️ Queue paused after job failure — resume when ready"
         return f"⏳ Queued · #{position}"
     if job.status == RUNNING:
         return f"🔄 Translating {job.done_pages}/{job.total}"
@@ -365,7 +409,9 @@ def _job_status_text(job: QueueJob, position: int, colab_locked: bool = False) -
     return "⏹ Stopped"
 
 
-def _queue_frame(jobs: list[QueueJob], colab_locked: bool = False) -> pd.DataFrame:
+def _queue_frame(
+    jobs: list[QueueJob], colab_locked: bool = False, colab_paused: bool = False
+) -> pd.DataFrame:
     rows = []
     position = 0
     for job in jobs:
@@ -375,7 +421,9 @@ def _queue_frame(jobs: list[QueueJob], colab_locked: bool = False) -> pd.DataFra
             [
                 job.folder_name,
                 job.total,
-                _job_status_text(job, position, colab_locked=colab_locked),
+                _job_status_text(
+                    job, position, colab_locked=colab_locked, colab_paused=colab_paused
+                ),
                 _relative_time(job.added_at),
             ]
         )
@@ -396,15 +444,21 @@ def _shown_job(jobs: list[QueueJob], viewed_id: str) -> QueueJob | None:
     return jobs[0] if jobs else None
 
 
-def _job_header(job: QueueJob, colab_locked: bool = False) -> str:
+def _job_header(
+    job: QueueJob, colab_locked: bool = False, colab_paused: bool = False
+) -> str:
     """HTML for the picked job: name, facts and status badge."""
     if colab_locked and job.status == QUEUED:
         modifier, label = "failed", "Paused — Colab refused"
+    elif colab_paused and job.status == QUEUED:
+        modifier, label = "failed", "Paused — job failed"
     else:
         modifier, label = _JOB_BADGES.get(job.status, _STOPPED_BADGE)
     facts = [f"{job.total} pages"]
     if colab_locked and job.status == QUEUED:
         facts.append("Colab paused after refusal — check Colab in browser")
+    elif colab_paused and job.status == QUEUED:
+        facts.append("Queue paused after job failure — resume when ready")
     elif job.status == RUNNING and job.started_at:
         elapsed = (datetime.now(timezone.utc) - job.started_at).total_seconds()
         facts.append(f"{job.done_pages}/{job.total} finished · {_duration(elapsed)}")
@@ -971,26 +1025,45 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
             last_keys = last_keys or {}
             refusal = _get_colab_refusal_state(fresh=fresh)
             colab_locked = refusal is not None
-            banner_html = _colab_refused_banner_html(refusal)
+            pause_info = None if colab_locked else _get_colab_pause_state()
+            colab_paused = pause_info is not None
+            show_banner = colab_locked or colab_paused
+            banner_html = (
+                _colab_refused_banner_html(refusal)
+                if colab_locked
+                else _colab_paused_banner_html(pause_info)
+            )
+            banner_btn_label = (
+                "🔓 Reset Colab Lock" if colab_locked else "▶️ Resume Colab Queue"
+            )
             jobs = translation_queue.snapshot()
             shown = _shown_job(jobs, viewed_id)
             active = any(job.status in ACTIVE for job in jobs)
-            frame = _queue_frame(jobs, colab_locked=colab_locked)
-            header = _workspace_header(jobs, colab_locked=colab_locked)
+            frame = _queue_frame(jobs, colab_locked=colab_locked, colab_paused=colab_paused)
+            header = _workspace_header(
+                jobs, colab_locked=colab_locked, colab_paused=colab_paused
+            )
 
             has_jobs = bool(jobs)
             results = gr.skip() if has_jobs == last_keys.get("results") else gr.update(visible=has_jobs)
             banner_vis = (
                 gr.skip()
-                if colab_locked == last_keys.get("colab_banner")
-                else gr.update(visible=colab_locked)
+                if show_banner == last_keys.get("colab_banner")
+                else gr.update(visible=show_banner)
             )
             banner_body = (
                 gr.skip()
                 if banner_html == last_keys.get("colab_banner_html") and not fresh
                 else banner_html
             )
-            overview_key = repr((frame.values.tolist(), active, header, colab_locked))
+            banner_btn = (
+                gr.skip()
+                if banner_btn_label == last_keys.get("colab_banner_btn") and not fresh
+                else gr.update(value=banner_btn_label)
+            )
+            overview_key = repr(
+                (frame.values.tolist(), active, header, colab_locked, colab_paused)
+            )
             if overview_key == last_keys.get("overview") and not fresh:
                 overview = (results, *(gr.skip() for _ in range(5)))
             else:
@@ -1011,6 +1084,7 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
                     len(shown.log_lines),
                     shown.has_archive,
                     colab_locked,
+                    colab_paused,
                 )
                 if shown
                 else None
@@ -1030,7 +1104,7 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
             else:
                 failed = "\n".join(shown.failed_images)
                 detail = (
-                    _job_header(shown, colab_locked=colab_locked),
+                    _job_header(shown, colab_locked=colab_locked, colab_paused=colab_paused),
                     shown.log_text,
                     gr.update(visible=bool(failed), value=failed),
                     gr.update(visible=shown.has_archive),
@@ -1042,17 +1116,19 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
                 "results": has_jobs,
                 "overview": overview_key,
                 "job": job_key,
-                "colab_banner": colab_locked,
+                "colab_banner": show_banner,
                 "colab_banner_html": banner_html,
+                "colab_banner_btn": banner_btn_label,
             }
-            return (*overview, *detail, banner_vis, banner_body, keys)
+            return (*overview, *detail, banner_vis, banner_body, banner_btn, keys)
 
         def reset_colab_lock() -> None:
-            """Clear `colab-pool/refused.json` and resume Colab dispatching."""
+            """Clear `colab-pool/refused.json` (if set) and resume Colab dispatching."""
             if settings.translation_backend != "colab":
                 return
             from ..colab.pool import clear_colab_refusal
 
+            was_job_paused = _get_colab_pause_state() is not None
             try:
                 cleared = clear_colab_refusal()
             except Exception as e:
@@ -1064,6 +1140,8 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
                 resume()
             if cleared:
                 gr.Info("Colab lock cleared. Dispatching resumed.")
+            elif was_job_paused:
+                gr.Info("Colab queue resumed.")
             else:
                 gr.Info("Colab lock was already absent. Dispatching resumed.")
 
@@ -1734,6 +1812,7 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
             shown_job,
             colab_refused_banner,
             colab_refused_html,
+            colab_reset_lock_btn,
             queue_render_keys,
         ]
         refresh_queue = dict(

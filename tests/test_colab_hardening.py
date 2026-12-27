@@ -699,5 +699,172 @@ class TestWorkerOrphanAndKernelCleanup(unittest.TestCase):
         idle_rt.stop.assert_called_once_with(shutdown_kernel=True)
 
 
+class TestStopQueueOnJobFailure(unittest.TestCase):
+    def setUp(self) -> None:
+        self.bucket = _FakeBucket()
+
+    def test_worker_halts_immediately_on_failed_job_without_claiming_next(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_dir = root / "pool"
+            leases_dir = pool_dir / "leases"
+            project_dir = root / "translator"
+            lock_path = pool_dir / "gpu.lock"
+            state_path = pool_dir / "state.json"
+            pid_path = project_dir / "worker.pid"
+            lease_path = leases_dir / "translator.json"
+
+            fake_proc = MagicMock()
+            fake_proc.poll.return_value = None
+            fake_proc.stdin = MagicMock()
+            fake_proc.stdout = MagicMock()
+            # Two jobs would be available, but the first fails -> must not claim the second.
+            fake_proc.stdout.readline.side_effect = [
+                json.dumps(
+                    {
+                        "status": "ran",
+                        "job_id": "j1",
+                        "folder": "chapter-01",
+                        "result": "failed",
+                    }
+                )
+                + "\n",
+                json.dumps(
+                    {
+                        "status": "ran",
+                        "job_id": "j2",
+                        "folder": "chapter-02",
+                        "result": "done",
+                    }
+                )
+                + "\n",
+            ]
+
+            with (
+                patch.object(worker, "_POOL_DIR", pool_dir),
+                patch.object(worker, "_LEASES_DIR", leases_dir),
+                patch.object(worker, "_PROJECT_DIR", project_dir),
+                patch.object(worker, "_LOCK_PATH", lock_path),
+                patch.object(worker, "_STATE_PATH", state_path),
+                patch.object(worker, "_WORKER_PID_PATH", pid_path),
+                patch.object(worker, "_LEASE_PATH", lease_path),
+                patch.object(worker, "_load_runtime_env", return_value={"SPACE_ID": "test"}),
+                patch.object(worker, "_sync_code_bundle"),
+                patch.object(worker, "_ensure_venv", return_value=Path("/usr/bin/python3")),
+                patch.object(worker, "_start_gpu_subprocess", return_value=fake_proc),
+                patch.object(worker, "_stop_gpu_subprocess") as mock_stop,
+            ):
+                with self.assertRaises(worker.ColabJobFailedError) as ctx:
+                    worker.main()
+
+            self.assertIn("chapter-01", str(ctx.exception))
+            self.assertEqual(fake_proc.stdin.write.call_count, 1)
+            mock_stop.assert_called_once_with(fake_proc)
+            self.assertFalse(lease_path.exists())
+
+    def test_space_dispatcher_pauses_on_job_failure_until_explicit_resume(self) -> None:
+        pending_flag = {"pending": True}
+        queue = MagicMock()
+        queue.requeue_stale_jobs.return_value = 0
+        queue.has_pending.side_effect = lambda: pending_flag["pending"]
+
+        dispatcher = space_dispatcher.SpaceColabDispatcher(queue)
+        first_failed = threading.Event()
+        resumed_ok = threading.Event()
+
+        client = MagicMock()
+        client.list_assignments.return_value = [_make_gpu_assignment("m-s-shared")]
+
+        exec_calls = {"n": 0}
+        fake_runtime = MagicMock()
+
+        def _exec_worker(*args, **kwargs):
+            exec_calls["n"] += 1
+            if exec_calls["n"] == 1:
+                first_failed.set()
+                return [
+                    {
+                        "output_type": "error",
+                        "ename": "ColabJobFailedError",
+                        "evalue": "Job 'chapter-01' failed; halting queue drain for manual inspection.",
+                    }
+                ]
+            pending_flag["pending"] = False
+            resumed_ok.set()
+            return []
+
+        fake_runtime.execute_code.side_effect = _exec_worker
+
+        with (
+            patch.object(pool, "get_bucket", return_value=self.bucket),
+            patch.object(space_dispatcher, "get_bucket", return_value=self.bucket),
+            patch.object(space_dispatcher, "has_colab_oauth_token", return_value=True),
+            patch.object(space_dispatcher, "build_colab_client", return_value=client),
+            patch.object(
+                space_dispatcher,
+                "_upload_code_bundle",
+                return_value="colab-queue/runtime/test.tar.gz",
+            ),
+            patch.object(space_dispatcher, "_ERROR_BACKOFF_SECONDS", 0.01),
+            patch.object(space_dispatcher, "_IDLE_POLL_SECONDS", 0.02),
+            patch("colab_cli.runtime.ColabRuntime", return_value=fake_runtime),
+            patch.object(
+                pool,
+                "_inspect_vm_pool_state",
+                return_value={"managed": True, "stopping": False},
+            ),
+        ):
+            dispatcher.ensure_started()
+            try:
+                self.assertTrue(first_failed.wait(timeout=2.0))
+                time.sleep(0.1)
+                self.assertTrue(dispatcher.is_paused)
+                info = dispatcher.pause_info
+                self.assertIsNotNone(info)
+                assert info is not None
+                self.assertEqual(info["kind"], "job_failure")
+                self.assertIn("chapter-01", info["detail"])
+                # Must NOT trip the shared Colab refusal lock.
+                self.assertNotIn(pool.REFUSED_BLOB_PATH, self.bucket.store)
+                # Notifying (e.g. enqueueing another job) must NOT auto-resume.
+                dispatcher.notify()
+                time.sleep(0.08)
+                self.assertEqual(exec_calls["n"], 1)
+                self.assertTrue(dispatcher.is_paused)
+
+                # Explicit resume unpauses and runs the next queued job.
+                dispatcher.resume()
+                self.assertTrue(resumed_ok.wait(timeout=2.0))
+                self.assertFalse(dispatcher.is_paused)
+                self.assertIsNone(dispatcher.pause_info)
+                self.assertEqual(exec_calls["n"], 2)
+            finally:
+                dispatcher.stop()
+                if dispatcher._thread is not None:
+                    dispatcher._thread.join(timeout=2.0)
+
+    def test_ui_job_failure_pause_banner_and_status(self) -> None:
+        from main.ui import gradio_app
+        from main.ui.translation_queue import QUEUED
+
+        banner = gradio_app._colab_paused_banner_html(
+            {"kind": "job_failure", "detail": "Job 'chapter-01' failed"}
+        )
+        self.assertIn("Paused After Job Failure", banner)
+        self.assertIn("chapter-01", banner)
+        self.assertIn("Resume Colab Queue", banner)
+
+        job = QueueJob(
+            id="j2",
+            folder_name="chapter-02",
+            pages=["01.png"],
+            added_at=datetime.now(timezone.utc),
+            status=QUEUED,
+        )
+        self.assertIn("Queue paused after job failure", gradio_app._job_status_text(job, 1, colab_paused=True))
+        self.assertIn("Queue paused", gradio_app._workspace_header([job], colab_paused=True))
+        self.assertIn("Paused — job failed", gradio_app._job_header(job, colab_paused=True))
+
+
 if __name__ == "__main__":
     unittest.main()
