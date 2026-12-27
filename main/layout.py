@@ -1400,9 +1400,17 @@ def _box_has_balloon_surface(
     roi = image[y1:y2, x1:x2]
     gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)[surface]
     sat = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)[:, :, 1][surface]
-    med_g = float(np.median(gray))
+    p25, med_g, p75 = (float(v) for v in np.percentile(gray, (25, 50, 75)))
     med_s = float(np.median(sat))
-    return (med_g >= 145.0 or med_g <= 55.0) and med_s <= 45.0
+    # Require a cohesive paper surface (low interquartile spread): real solid,
+    # jagged, and translucent balloons stay under ~55 IQR, whereas low-score
+    # false positives over hollow white SFX + black outlines + art (chotto/31)
+    # span dark outlines, midtone art, and bright strokes (IQR > 100).
+    return (
+        (med_g >= 145.0 or med_g <= 55.0)
+        and med_s <= 45.0
+        and (p75 - p25) <= 75.0
+    )
 
 
 def _clip_fill_to_box(
