@@ -309,7 +309,24 @@ def _pump_stderr(stream) -> None:
         pass
 
 
+def _cleanup_stale_own_worker() -> None:
+    """Reap any stale live `translator` GPU subprocess left in `worker.pid`."""
+    if not _WORKER_PID_PATH.exists():
+        return
+    try:
+        pid = int(_WORKER_PID_PATH.read_text(encoding="utf-8").strip())
+    except Exception:
+        pid = 0
+    if pid and pid != os.getpid() and _pid_alive(pid):
+        _kill_pid(pid, f"stale {_PROJECT_NAME} worker")
+    try:
+        _WORKER_PID_PATH.unlink()
+    except OSError:
+        pass
+
+
 def _start_gpu_subprocess(venv_python: Path, env: dict[str, str]) -> subprocess.Popen:
+    _cleanup_stale_own_worker()
     child_env = dict(env)
     child_env["PYTHONPATH"] = str(_PROJECT_DIR)
     proc = subprocess.Popen(
@@ -324,14 +341,19 @@ def _start_gpu_subprocess(venv_python: Path, env: dict[str, str]) -> subprocess.
     )
     if proc.stderr is not None:
         threading.Thread(target=_pump_stderr, args=(proc.stderr,), daemon=True).start()
+    _WORKER_PID_PATH.parent.mkdir(parents=True, exist_ok=True)
     _WORKER_PID_PATH.write_text(str(proc.pid), encoding="utf-8")
-    ready_line = proc.stdout.readline() if proc.stdout else ""
-    if not ready_line:
-        rc = proc.wait(timeout=5)
-        raise RuntimeError(f"GPU subprocess exited during startup (code {rc}).")
-    ready = json.loads(ready_line)
-    if ready.get("status") != "ready":
-        raise RuntimeError(f"Unexpected GPU subprocess startup reply: {ready}")
+    try:
+        ready_line = proc.stdout.readline() if proc.stdout else ""
+        if not ready_line:
+            rc = proc.wait(timeout=5)
+            raise RuntimeError(f"GPU subprocess exited during startup (code {rc}).")
+        ready = json.loads(ready_line)
+        if ready.get("status") != "ready":
+            raise RuntimeError(f"Unexpected GPU subprocess startup reply: {ready}")
+    except Exception:
+        _stop_gpu_subprocess(proc)
+        raise
     return proc
 
 

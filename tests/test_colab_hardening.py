@@ -21,7 +21,7 @@ from colab_cli.client import (
 )
 from google.api_core.exceptions import NotFound
 
-from main.colab import gpu_turn, pool, runner, space_dispatcher
+from main.colab import gpu_turn, pool, runner, space_dispatcher, worker
 from main.colab.queue import DONE, FAILED, STOPPED, QueueJob
 from main.config import Settings
 
@@ -643,6 +643,60 @@ class TestGpuTurnFailureHandling(unittest.TestCase):
         mock_upload.assert_called_once()
         mock_url.assert_called_once()
         self.assertTrue(queue.finish_job.call_args.kwargs["has_archive"])
+
+
+class TestWorkerOrphanAndKernelCleanup(unittest.TestCase):
+    def test_start_gpu_subprocess_reaps_stale_own_worker_pid_before_spawn(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pid_path = Path(tmp) / "worker.pid"
+            pid_path.write_text("424242", encoding="utf-8")
+
+            events: list[str] = []
+
+            def _fake_kill(pid: int, label: str) -> None:
+                events.append(f"kill:{pid}")
+
+            fake_proc = MagicMock()
+            fake_proc.pid = 515151
+            fake_proc.stderr = None
+            fake_proc.stdout.readline.return_value = '{"status": "ready"}\n'
+
+            def _fake_popen(*args, **kwargs):
+                events.append("popen")
+                self.assertFalse(pid_path.exists())
+                return fake_proc
+
+            with (
+                patch.object(worker, "_WORKER_PID_PATH", pid_path),
+                patch.object(worker, "_PROJECT_DIR", Path(tmp)),
+                patch.object(worker, "_pid_alive", return_value=True),
+                patch.object(worker, "_kill_pid", side_effect=_fake_kill),
+                patch.object(worker.subprocess, "Popen", side_effect=_fake_popen),
+            ):
+                proc = worker._start_gpu_subprocess(Path("/usr/bin/python3"), {})
+
+            self.assertIs(proc, fake_proc)
+            self.assertEqual(events, ["kill:424242", "popen"])
+            self.assertEqual(pid_path.read_text(encoding="utf-8"), "515151")
+
+    def test_managed_vm_close_and_idle_check_shutdown_ephemeral_kernels(self) -> None:
+        rt = MagicMock()
+        vm = pool.ManagedVM(endpoint="m-s-test", runtime=rt, created=False)
+        vm.close()
+        rt.stop.assert_called_once_with(shutdown_kernel=True)
+
+        client = MagicMock()
+        client.list_assignments.return_value = [_make_gpu_assignment("m-s-idle")]
+        idle_rt = MagicMock()
+        with (
+            patch("colab_cli.runtime.ColabRuntime", return_value=idle_rt),
+            patch.object(pool, "exec_json", return_value={"status": "cooling_down", "retry_after": 45}),
+        ):
+            status, retry_after = pool.try_idle_shutdown(client, idle_stop_seconds=300)
+
+        self.assertEqual(status, "cooling_down")
+        self.assertEqual(retry_after, 45.0)
+        idle_rt.stop.assert_called_once_with(shutdown_kernel=True)
 
 
 if __name__ == "__main__":
