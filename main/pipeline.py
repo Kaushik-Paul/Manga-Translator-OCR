@@ -662,7 +662,18 @@ def finish_page(
                 unit_region=unit.region,
                 context_region=region,
             )
-            keep_all = unit.bubble is not None or unit.style_hint == "dialogue"
+            # Re-evaluate style using the English translation: _infer_unit_style
+            # guesses "sfx" on short kana/elongated phrases before translation,
+            # which can misclassify dialogue inside missed spiky balloons (e.g.
+            # takemama/25's イっくうううう -> "I'M CUMMIIIIING").  Upgrading
+            # spoken dialogue keeps all words intact and prevents 90° rotation.
+            effective_style = (
+                "dialogue"
+                if unit.style_hint == "sfx"
+                and _is_spoken_dialogue_translation(translated)
+                else unit.style_hint
+            )
+            keep_all = unit.bubble is not None or effective_style == "dialogue"
             art_bg = lettering_clean if unit.bubble is None else None
             rendered_result, did_render = render_text_on_image(
                 result,
@@ -672,7 +683,7 @@ def finish_page(
                 region.w,
                 region.h,
                 region_mask=render_mask,
-                style_hint=unit.style_hint,
+                style_hint=effective_style,
                 text_color=unit.text_color,
                 allow_bubble_expansion=True,
                 return_status=True,
@@ -716,7 +727,7 @@ def finish_page(
                     unit.region.w,
                     unit.region.h,
                     region_mask=unit.region.mask,
-                    style_hint=unit.style_hint,
+                    style_hint=effective_style,
                     text_color=unit.text_color,
                     allow_bubble_expansion=False,
                     return_status=True,
@@ -746,7 +757,7 @@ def finish_page(
             if (
                 not did_render
                 and unit.bubble is None
-                and unit.style_hint == "dialogue"
+                and effective_style == "dialogue"
             ):
                 # Free-floating vertical dialogue/narration on art often sits in
                 # a narrow 1-column strip (~25-50 px) or over busy backgrounds
@@ -791,7 +802,7 @@ def finish_page(
                     rendered_result, did_render = rescue_result, True
             if (
                 not did_render
-                and unit.style_hint != "sfx"
+                and effective_style != "sfx"
                 and _is_compact_sfx_render(translated)
             ):
                 # Short free text whose dialogue render found no paper surface
@@ -818,10 +829,14 @@ def finish_page(
                     rendered_pixel_mask=rendered_pixel_mask,
                 ):
                     rendered_result, did_render = sfx_result, True
+            allow_vertical_sfx = (
+                unit.bubble is None
+                and effective_style == "sfx"
+                and not _is_vocalization_translation(translated)
+            )
             if (
                 not did_render
-                and unit.bubble is None
-                and unit.style_hint == "sfx"
+                and allow_vertical_sfx
                 and _is_compact_sfx_render(translated)
             ):
                 # Vertical lettering in a tall, narrow column: a horizontal
@@ -838,8 +853,7 @@ def finish_page(
                     rendered_result, did_render = vertical_result, True
             elif (
                 did_render
-                and unit.bubble is None
-                and unit.style_hint == "sfx"
+                and allow_vertical_sfx
                 and (
                     _is_compact_sfx_render(translated)
                     or len(re.findall(r"[A-Za-z]+", translated)) <= 3
@@ -1332,7 +1346,11 @@ def _prefer_vertical_sfx(
 
 
 def _drawn_letter_size(drawn: np.ndarray, across: bool) -> int:
-    """Median letter height of drawn text (its width when drawn rotated)."""
+    """Median letter height of drawn text (its width when drawn rotated).
+
+    Filters out small punctuation dots (like ellipses) so ``...`` cannot drag
+    the median down to 4 px and falsely trigger vertical SFX rotation.
+    """
     count, _, stats, _ = cv2.connectedComponentsWithStats(drawn.astype(np.uint8), connectivity=8)
     if count <= 1:
         return 0
@@ -1341,7 +1359,10 @@ def _drawn_letter_size(drawn: np.ndarray, across: bool) -> int:
     if stats.size == 0:
         return 0
     side = cv2.CC_STAT_WIDTH if across else cv2.CC_STAT_HEIGHT
-    return int(np.median(stats[:, side]))
+    sizes = stats[:, side]
+    peak = int(sizes.max())
+    letters = sizes[sizes >= max(6, int(round(peak * 0.45)))]
+    return int(np.median(letters if letters.size else sizes))
 
 
 def _render_obstacle_mask(
@@ -4486,6 +4507,60 @@ def _is_renderable_unit(unit: RenderTextUnit, text: str) -> bool:
     # translating those regions is a core requirement.  Rendering safety is
     # handled by the renderer and failed draws restore the original pixels.
     return True
+
+
+_SPOKEN_DIALOGUE_WORDS = frozenset({
+    "i", "me", "my", "mine", "you", "your", "yours", "we", "us", "our",
+    "he", "him", "his", "she", "her", "they", "them", "this", "that",
+    "what", "why", "who", "where", "when", "how", "am", "is", "are",
+    "was", "were", "have", "has", "do", "does", "did", "not", "no", "yes",
+    "mom", "dad", "please", "sorry", "thank", "thanks", "wait", "stop",
+    "cum", "cumming", "coming", "gonna", "wanna", "more", "deeper",
+    "harder", "faster", "again", "inside", "help", "okay", "fine",
+    "really", "amazing", "feels", "good", "bad", "love", "hate",
+})
+
+_VOCALIZATION_COLLAPSED = frozenset({
+    "a", "ah", "ha", "hah", "mh", "m", "mhm", "mph", "ngh", "nh", "n",
+    "o", "oh", "u", "uh", "ugh", "hf", "hm", "huh", "ek", "eh", "kh",
+    "gh", "aw", "ow", "hmph", "hmpf", "phew", "whew", "hehe", "heh",
+    "haha", "yah", "yeah", "yea", "hey", "oi",
+})
+
+
+def _is_spoken_dialogue_translation(text: str) -> bool:
+    """True when an English translation is clearly spoken dialogue, not an SFX."""
+    clean = text.strip()
+    if not clean:
+        return False
+    if "?" in clean or "," in clean:
+        return True
+    if re.search(r"[A-Za-z]'[A-Za-z]", clean) is not None:
+        return True
+    tokens = [tok.lower() for tok in re.findall(r"[A-Za-z]+", clean)]
+    if not tokens:
+        return False
+    if any(tok in _SPOKEN_DIALOGUE_WORDS for tok in tokens):
+        return True
+    # Elongated spoken words like "CUMMIIIIING" / "COMIIIIING"
+    for tok in tokens:
+        collapsed = re.sub(r"(.)\1+", r"\1", tok)
+        if collapsed in {"cuming", "coming", "stop", "wait", "more", "please", "no", "yes"}:
+            return True
+    return False
+
+
+def _is_vocalization_translation(text: str) -> bool:
+    """True when an English translation is a human moan/breath/vocalization.
+
+    Vocalizations (AH, HAH, MMH..., NGH, OH, UGH, HMPH) are speech inside
+    missed/jagged balloons or beside a character's face and should stay
+    horizontal upright rather than being rotated 90 degrees as vertical SFX.
+    """
+    tokens = [tok.lower() for tok in re.findall(r"[A-Za-z]+", text)]
+    if not tokens:
+        return False
+    return all(re.sub(r"(.)\1+", r"\1", tok) in _VOCALIZATION_COLLAPSED for tok in tokens)
 
 
 def _is_compact_sfx_render(text: str) -> bool:
