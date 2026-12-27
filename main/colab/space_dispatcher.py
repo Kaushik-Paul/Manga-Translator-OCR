@@ -98,15 +98,26 @@ class SpaceColabDispatcher:
         self._next_idle_check: float | None = None
         self._last_stale_check: float = 0.0
         self._paused: bool = False
+        self._pause_kind: str | None = None
+        self._pause_detail: str = ""
 
     @property
     def is_paused(self) -> bool:
         with self._lock:
             return self._paused
 
+    @property
+    def pause_info(self) -> dict[str, str] | None:
+        with self._lock:
+            if not self._paused or not self._pause_kind:
+                return None
+            return {"kind": self._pause_kind, "detail": self._pause_detail}
+
     def _pause_for_refusal(self, detail: str) -> None:
         with self._lock:
             self._paused = True
+            self._pause_kind = "refusal"
+            self._pause_detail = detail
         self._next_idle_check = None
         hint = (
             ""
@@ -114,6 +125,19 @@ class SpaceColabDispatcher:
             else f" Check {COLAB_BROWSER_URL} in your browser before resetting the lock."
         )
         logger.error("Colab dispatching PAUSED: %s%s", detail, hint)
+
+    def _pause_for_job_failure(self, detail: str) -> None:
+        with self._lock:
+            self._paused = True
+            self._pause_kind = "job_failure"
+            self._pause_detail = detail
+        # Keep idle shutdown armed so the shared VM still turns off once idle.
+        self._next_idle_check = time.monotonic() + settings.colab_idle_stop_seconds
+        logger.error(
+            "Colab queue dispatching PAUSED after job failure: %s "
+            "Inspect the failed job log and resume dispatching when ready.",
+            detail,
+        )
 
     def ensure_started(self) -> None:
         if not has_colab_oauth_token():
@@ -137,9 +161,11 @@ class SpaceColabDispatcher:
         self._wakeup.set()
 
     def resume(self) -> None:
-        """Clear paused state after `colab-pool/refused.json` is reset and wake dispatcher."""
+        """Clear paused state (after lock reset or manual failure inspection) and wake dispatcher."""
         with self._lock:
             self._paused = False
+            self._pause_kind = None
+            self._pause_detail = ""
         self.ensure_started()
         self._wakeup.set()
 
@@ -151,21 +177,48 @@ class SpaceColabDispatcher:
     def _loop(self) -> None:
         while not self._stop.is_set():
             try:
-                if self.is_paused:
+                with self._lock:
+                    paused = self._paused
+                    pause_kind = self._pause_kind
+                if paused:
+                    if pause_kind == "job_failure" and self._next_idle_check is not None:
+                        if time.monotonic() >= self._next_idle_check:
+                            self._run_idle_check()
+                        if self._next_idle_check is not None:
+                            wait_for = max(
+                                2.0,
+                                min(
+                                    _IDLE_POLL_SECONDS,
+                                    self._next_idle_check - time.monotonic(),
+                                ),
+                            )
+                            self._wakeup.wait(wait_for)
+                            self._wakeup.clear()
+                            continue
                     self._wakeup.wait()
                     self._wakeup.clear()
                     if self._stop.is_set():
                         return
-                    if get_colab_refusal() is not None:
-                        logger.info(
-                            "Colab lock (colab-pool/refused.json) is still set; remaining paused. "
-                            "Check %s in your browser before resetting.",
-                            COLAB_BROWSER_URL,
-                        )
-                        continue
                     with self._lock:
-                        self._paused = False
-                    logger.info("Colab lock cleared; resuming autonomous Colab dispatcher.")
+                        still_paused = self._paused
+                        pause_kind = self._pause_kind
+                    if not still_paused:
+                        continue
+                    if pause_kind == "refusal":
+                        if get_colab_refusal() is not None:
+                            logger.info(
+                                "Colab lock (colab-pool/refused.json) is still set; "
+                                "remaining paused. Check %s in your browser before resetting.",
+                                COLAB_BROWSER_URL,
+                            )
+                            continue
+                        with self._lock:
+                            self._paused = False
+                            self._pause_kind = None
+                            self._pause_detail = ""
+                        logger.info("Colab lock cleared; resuming autonomous Colab dispatcher.")
+                    else:
+                        continue
 
                 now = time.monotonic()
                 if (now - self._last_stale_check) >= _STALE_CHECK_SECONDS:
@@ -229,6 +282,15 @@ class SpaceColabDispatcher:
             )
             errors = [o for o in outputs if o.get("output_type") == "error"]
             if errors:
+                job_err = next(
+                    (o for o in errors if o.get("ename") == "ColabJobFailedError"),
+                    None,
+                )
+                if job_err is not None:
+                    self._pause_for_job_failure(
+                        str(job_err.get("evalue") or "A Colab translation job failed.")
+                    )
+                    return False
                 err = errors[0]
                 logger.error(
                     "Colab worker failed on %s: %s: %s",
@@ -256,7 +318,9 @@ class SpaceColabDispatcher:
                 pass
 
     def _run_idle_check(self) -> None:
-        if self.is_paused or get_colab_refusal() is not None:
+        with self._lock:
+            paused_for_refusal = self._paused and self._pause_kind == "refusal"
+        if paused_for_refusal or get_colab_refusal() is not None:
             self._next_idle_check = None
             return
         try:

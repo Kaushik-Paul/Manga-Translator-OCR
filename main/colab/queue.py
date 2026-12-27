@@ -295,8 +295,14 @@ class GCSTranslationQueue:
         )
         self._invalidate()
 
+    def dispatcher_pause_info(self) -> dict[str, str] | None:
+        """Return pause metadata if the autonomous Space Colab dispatcher is paused."""
+        if self._dispatcher is None:
+            return None
+        return self._dispatcher.pause_info
+
     def resume_dispatcher(self) -> None:
-        """Unpause and wake the autonomous Space Colab dispatcher after lock reset."""
+        """Unpause and wake the autonomous Space Colab dispatcher."""
         if self._dispatcher is not None:
             self._dispatcher.resume()
 
