@@ -1426,17 +1426,20 @@ def _render_obstacle_mask(
     rendered_pixel_mask: np.ndarray,
     *,
     preserve_own_glyphs: bool = True,
+    balloon_pad: int = 6,
 ) -> np.ndarray:
     """Page-wide obstacle mask of rendered pixels and other balloons/regions."""
     page_h, page_w = page_shape
     obstacles = np.zeros((page_h, page_w), dtype=np.uint8)
+    b_pad = max(1, int(balloon_pad))
+    b_k = 2 * b_pad + 1
     for jdx, (other, ok) in enumerate(zip(units, renderable_unit_mask)):
         if jdx == unit_idx or not ok:
             continue
         if other.bubble is not None:
             ob = other.bubble
-            x1, y1 = max(0, ob.x - 6), max(0, ob.y - 6)
-            x2, y2 = min(page_w, ob.x + ob.w + 6), min(page_h, ob.y + ob.h + 6)
+            x1, y1 = max(0, ob.x - b_pad), max(0, ob.y - b_pad)
+            x2, y2 = min(page_w, ob.x + ob.w + b_pad), min(page_h, ob.y + ob.h + b_pad)
             if x2 > x1 and y2 > y1:
                 sub = obstacles[y1:y2, x1:x2]
                 ox1, oy1 = max(0, ob.x), max(0, ob.y)
@@ -1445,12 +1448,12 @@ def _render_obstacle_mask(
                     om = (
                         ob.mask[oy1 - ob.y : oy2 - ob.y, ox1 - ob.x : ox2 - ob.x] > 0
                     ).astype(np.uint8)
-                    om = cv2.dilate(om, np.ones((13, 13), np.uint8))
+                    om = cv2.dilate(om, np.ones((b_k, b_k), np.uint8))
                     sub[oy1 - y1 : oy2 - y1, ox1 - x1 : ox2 - x1] |= om
         else:
             r = other.region
-            x1, y1 = max(0, r.x - 6), max(0, r.y - 6)
-            x2, y2 = min(page_w, r.x + r.w + 6), min(page_h, r.y + r.h + 6)
+            x1, y1 = max(0, r.x - b_pad), max(0, r.y - b_pad)
+            x2, y2 = min(page_w, r.x + r.w + b_pad), min(page_h, r.y + r.h + b_pad)
             if x2 > x1 and y2 > y1:
                 obstacles[y1:y2, x1:x2] = 1
 
@@ -1473,8 +1476,9 @@ def _render_obstacle_mask(
             obstacles[ry1:ry2, rx1:rx2][own] = 0
 
     if np.any(rendered_pixel_mask):
+        r_k = 2 * max(3, b_pad + 1) + 1
         obstacles |= cv2.dilate(
-            (rendered_pixel_mask > 0).astype(np.uint8), np.ones((15, 15), np.uint8)
+            (rendered_pixel_mask > 0).astype(np.uint8), np.ones((r_k, r_k), np.uint8)
         )
     return obstacles
 
@@ -1494,9 +1498,10 @@ def _render_art_dialogue(
 
     Vertical Japanese narration on art sits in narrow columns (~25-55 px) that
     cannot wrap horizontal English without failing or dropping words.  Widen
-    horizontally step-by-step around the source glyphs, carving out other
-    balloons, text regions and already-rendered lettering, and draw outlined
-    text via ``render_text_in_bubble`` (never dropping words).
+    horizontally (and expand vertically into clear art when sandwiched between
+    adjacent balloons) around the source glyphs, carving out other balloons,
+    text regions and already-rendered lettering, and draw outlined text via
+    ``render_text_in_bubble`` (never dropping words).
     """
     page_h, page_w = result.shape[:2]
     region = unit.region
@@ -1504,15 +1509,6 @@ def _render_art_dialogue(
     if center is None:
         center = (region.x + region.w // 2, region.y + region.h // 2)
     gx, gy = center
-
-    obstacles = _render_obstacle_mask(
-        (page_h, page_w),
-        unit,
-        units,
-        unit_idx,
-        renderable_unit_mask,
-        rendered_pixel_mask,
-    )
 
     margin = 6
     min_font = bubble_min_font_size(page_h)
@@ -1537,91 +1533,134 @@ def _render_art_dialogue(
             widths.append(cw)
 
     base_h = max(region.h + 12, 72)
-    heights = [min(page_h - 2 * margin, base_h)]
-    taller_h = min(page_h - 2 * margin, max(base_h + 44, int(region.h * 1.25)))
-    if taller_h > heights[0] + 12:
-        heights.append(taller_h)
+    raw_heights = [
+        base_h,
+        max(base_h + 44, int(region.h * 1.25)),
+        max(base_h + 96, int(region.h * 1.65)),
+        max(base_h + 150, int(region.h * 2.15)),
+    ]
+    heights: list[int] = []
+    for h in raw_heights:
+        ch = min(page_h - 2 * margin, h)
+        if not heights or ch > heights[-1] + 12:
+            heights.append(ch)
 
-    fallback_fit: tuple[int, int, int, np.ndarray] | None = None
-    for cand_h in heights:
-        by1 = int(np.clip(gy - cand_h // 2, margin, max(margin, page_h - margin - cand_h)))
-        by2 = min(page_h - margin, by1 + cand_h)
-        for cand_w in widths:
-            bx1 = int(np.clip(gx - cand_w // 2, margin, max(margin, page_w - margin - cand_w)))
-            bx2 = min(page_w - margin, bx1 + cand_w)
-            bw, bh = bx2 - bx1, by2 - by1
-            if bw < 48 or bh < 36:
-                continue
-            free = (obstacles[by1:by2, bx1:bx2] == 0).astype(np.uint8)
-            gutter = _panel_gutter_barrier(result[by1:by2, bx1:bx2])
-            if gutter is not None:
-                # Never block the unit's own source glyphs if they sit on a border.
-                if region.mask is not None and region.mask.shape[:2] == (region.h, region.w):
-                    ox1, oy1 = max(bx1, region.x), max(by1, region.y)
-                    ox2, oy2 = min(bx2, region.x + region.w), min(by2, region.y + region.h)
-                    if ox2 > ox1 and oy2 > oy1:
-                        own = (
-                            region.mask[
-                                oy1 - region.y : oy2 - region.y,
-                                ox1 - region.x : ox2 - region.x,
-                            ]
-                            > 0
-                        )
-                        gutter[oy1 - by1 : oy2 - by1, ox1 - bx1 : ox2 - bx1][own] = 0
-                free &= (gutter == 0).astype(np.uint8)
-            lx, ly = int(np.clip(gx - bx1, 0, bw - 1)), int(np.clip(gy - by1, 0, bh - 1))
-            if not free[ly, lx]:
-                ys, xs = np.nonzero(free)
-                if ys.size < 64:
-                    continue
-                k = int(np.argmin((xs - lx) ** 2 + (ys - ly) ** 2))
-                lx, ly = int(xs[k]), int(ys[k])
-            # Keep only the free component connected to our glyphs so text
-            # cannot leap across another balloon or rendered block.
-            _, labels = cv2.connectedComponents(free, connectivity=4)
-            comp = (labels == labels[ly, lx]).astype(np.uint8) * 255
-            if cv2.countNonZero(comp) < 256:
-                continue
-            size = bubble_text_size(
-                text,
-                bx1,
-                by1,
-                comp,
-                page_h,
-                max_font_size=max_font,
-                text_center=center,
-                min_stroke=2,
+    fallback_fit: tuple[int, int, int, np.ndarray, tuple[int, int] | None] | None = None
+    for balloon_pad in (6, 2):
+        obstacles = _render_obstacle_mask(
+            (page_h, page_w),
+            unit,
+            units,
+            unit_idx,
+            renderable_unit_mask,
+            rendered_pixel_mask,
+            balloon_pad=balloon_pad,
+        )
+        for h_idx, cand_h in enumerate(heights):
+            # First stay centred on the source glyphs; when wider/taller
+            # candidates are needed for dialogue sandwiched between balloons
+            # (e.g. basaki/39), let the box shift slightly toward open art below
+            # or above the pinch while still anchored to the source glyphs.
+            y_centers = (
+                [gy]
+                if h_idx < 2
+                else [gy, gy + region.h // 3, gy - region.h // 3]
             )
-            if size >= min_font:
-                drawn, ok = render_text_in_bubble(
-                    result,
-                    text,
-                    bx1,
-                    by1,
-                    comp,
-                    max_font_size=max_font,
-                    text_color=unit.text_color,
-                    text_center=center,
-                    page_height=page_h,
-                    min_stroke=2,
-                    bg_image=bg_image,
+            for cy in y_centers:
+                by1 = int(
+                    np.clip(cy - cand_h // 2, margin, max(margin, page_h - margin - cand_h))
                 )
-                if ok:
-                    logger.debug(
-                        "Art dialogue render: size=%d box=(%d,%d,%d,%d) text='%s'",
-                        size,
+                by2 = min(page_h - margin, by1 + cand_h)
+                anchor = center if cy == gy else None
+                for cand_w in widths:
+                    bx1 = int(
+                        np.clip(
+                            gx - cand_w // 2, margin, max(margin, page_w - margin - cand_w)
+                        )
+                    )
+                    bx2 = min(page_w - margin, bx1 + cand_w)
+                    bw, bh = bx2 - bx1, by2 - by1
+                    if bw < 48 or bh < 36:
+                        continue
+                    free = (obstacles[by1:by2, bx1:bx2] == 0).astype(np.uint8)
+                    gutter = _panel_gutter_barrier(result[by1:by2, bx1:bx2])
+                    if gutter is not None:
+                        # Never block the unit's own source glyphs if they sit on a border.
+                        if region.mask is not None and region.mask.shape[:2] == (
+                            region.h,
+                            region.w,
+                        ):
+                            ox1, oy1 = max(bx1, region.x), max(by1, region.y)
+                            ox2 = min(bx2, region.x + region.w)
+                            oy2 = min(by2, region.y + region.h)
+                            if ox2 > ox1 and oy2 > oy1:
+                                own = (
+                                    region.mask[
+                                        oy1 - region.y : oy2 - region.y,
+                                        ox1 - region.x : ox2 - region.x,
+                                    ]
+                                    > 0
+                                )
+                                gutter[oy1 - by1 : oy2 - by1, ox1 - bx1 : ox2 - bx1][
+                                    own
+                                ] = 0
+                        free &= (gutter == 0).astype(np.uint8)
+                    lx = int(np.clip(gx - bx1, 0, bw - 1))
+                    ly = int(np.clip(gy - by1, 0, bh - 1))
+                    if not free[ly, lx]:
+                        ys, xs = np.nonzero(free)
+                        if ys.size < 64:
+                            continue
+                        k = int(np.argmin((xs - lx) ** 2 + (ys - ly) ** 2))
+                        lx, ly = int(xs[k]), int(ys[k])
+                    # Keep only the free component connected to our glyphs so text
+                    # cannot leap across another balloon or rendered block.
+                    _, labels = cv2.connectedComponents(free, connectivity=4)
+                    comp = (labels == labels[ly, lx]).astype(np.uint8) * 255
+                    if cv2.countNonZero(comp) < 256:
+                        continue
+                    size = bubble_text_size(
+                        text,
                         bx1,
                         by1,
-                        bw,
-                        bh,
-                        " ".join(text.split())[:60],
+                        comp,
+                        page_h,
+                        max_font_size=max_font,
+                        text_center=anchor,
+                        min_stroke=2,
                     )
-                    return drawn, True
-            elif size > 0 and (fallback_fit is None or size > fallback_fit[0]):
-                fallback_fit = (size, bx1, by1, comp)
+                    if size >= min_font:
+                        drawn, ok = render_text_in_bubble(
+                            result,
+                            text,
+                            bx1,
+                            by1,
+                            comp,
+                            max_font_size=max_font,
+                            text_color=unit.text_color,
+                            text_center=anchor,
+                            page_height=page_h,
+                            min_stroke=2,
+                            bg_image=bg_image,
+                        )
+                        if ok:
+                            logger.debug(
+                                "Art dialogue render: size=%d box=(%d,%d,%d,%d) text='%s'",
+                                size,
+                                bx1,
+                                by1,
+                                bw,
+                                bh,
+                                " ".join(text.split())[:60],
+                            )
+                            return drawn, True
+                    elif size > 0 and (fallback_fit is None or size > fallback_fit[0]):
+                        fallback_fit = (size, bx1, by1, comp, anchor)
+        if fallback_fit is not None:
+            break
 
     if fallback_fit is not None:
-        size, bx1, by1, comp = fallback_fit
+        size, bx1, by1, comp, anchor = fallback_fit
         drawn, ok = render_text_in_bubble(
             result,
             text,
@@ -1630,7 +1669,7 @@ def _render_art_dialogue(
             comp,
             max_font_size=max_font,
             text_color=unit.text_color,
-            text_center=center,
+            text_center=anchor,
             page_height=page_h,
             min_stroke=2,
             bg_image=bg_image,
@@ -2179,6 +2218,7 @@ def _colored_lettering_ink_coverage(
     all_ocr_regions: list[tuple[int, TextRegion]],
     unsure_sibling_ids: set[int] | None = None,
     active_regions: list[TextRegion] | None = None,
+    active_bubbles: list[BubbleMask] | None = None,
 ) -> tuple[float, float] | None:
     """Share of a coloured lettering unit's connected ink covered by its mask.
 
@@ -2246,10 +2286,17 @@ def _colored_lettering_ink_coverage(
     foreign &= ~own
 
     if not is_chromatic:
+        # White-outlined dark coverage checks target brush SFX, not full kanji
+        # dialogue/narration on art sitting beside black balloon outlines
+        # (e.g. basaki/39's 仕事で聞きたいことあったのに…).
+        _, _, kanji_count, _ = _script_profile(unit.source_text)
+        core_len = len(_reading_core(unit.source_text))
+        if unit.style_hint != "sfx" and (kanji_count > 0 or core_len > 8):
+            return None
         # For white-outlined dark lettering, only surviving neighbouring units
-        # count as foreign; dropped pieces right below this SFX (e.g.
-        # almarosso/31's ビクッ♡ below ビクビク) stay untouched on the page and
-        # must count as uncovered ink so the SFX is not half-erased.
+        # (and balloons + their dark outlines) count as foreign; dropped pieces
+        # right below this SFX (e.g. almarosso/31's ビクッ♡ below ビクビク)
+        # stay untouched on the page and must count as uncovered ink.
         if active_regions is not None:
             wl_foreign = np.zeros((y2 - y1, x2 - x1), dtype=bool)
             for other in active_regions:
@@ -2279,6 +2326,23 @@ def _colored_lettering_ink_coverage(
                 if ov >= 0.5 * min(oc, own_count):
                     continue
                 wl_foreign[oy1 - y1 : oy2 - y1, ox1 - x1 : ox2 - x1] |= om
+            if active_bubbles:
+                for ob in active_bubbles:
+                    ox1, oy1 = max(x1, ob.x - 4), max(y1, ob.y - 4)
+                    ox2, oy2 = min(x2, ob.x + ob.w + 4), min(y2, ob.y + ob.h + 4)
+                    if ox2 <= ox1 or oy2 <= oy1:
+                        continue
+                    bx1, by1 = max(x1, ob.x), max(y1, ob.y)
+                    bx2, by2 = min(x2, ob.x + ob.w), min(y2, ob.y + ob.h)
+                    if bx2 > bx1 and by2 > by1:
+                        bm = np.zeros((y2 - y1, x2 - x1), dtype=np.uint8)
+                        bm[by1 - y1 : by2 - y1, bx1 - x1 : bx2 - x1] = (
+                            ob.mask[
+                                by1 - ob.y : by2 - ob.y, bx1 - ob.x : bx2 - ob.x
+                            ]
+                            > 0
+                        ).astype(np.uint8)
+                        wl_foreign |= cv2.dilate(bm, np.ones((9, 9), np.uint8)) > 0
             wl_foreign &= ~own
         else:
             wl_foreign = foreign
@@ -2399,6 +2463,7 @@ def _drop_partial_colored_lettering(
         after_siblings.append(unit)
 
     active_regions = [u.region for u in after_siblings]
+    active_bubbles = [u.bubble for u in after_siblings if u.bubble is not None]
     kept: list[RenderTextUnit] = []
     for unit in after_siblings:
         core = _reading_core(unit.source_text)
@@ -2412,7 +2477,12 @@ def _drop_partial_colored_lettering(
         )
         sibling_ids = {id(s) for s in siblings} if siblings else None
         coverage = _colored_lettering_ink_coverage(
-            image, unit, all_ocr_regions, sibling_ids, active_regions=active_regions
+            image,
+            unit,
+            all_ocr_regions,
+            sibling_ids,
+            active_regions=active_regions,
+            active_bubbles=active_bubbles,
         )
         if coverage is not None:
             mask_cov, reach_cov = coverage
