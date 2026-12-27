@@ -1381,6 +1381,34 @@ def _clip_fill_to_box(
     return _Fill(x=fx1, y=fy1, mask=inside.copy(), valid=fill.valid)
 
 
+def _box_wraps_disjoint_lobes(
+    outer_idx: int, lobe_idx: int, boxes: list[DetectedBlock]
+) -> bool:
+    """True when ``outer_idx`` contains ``lobe_idx`` plus another disjoint balloon box."""
+    outer = boxes[outer_idx]
+    lobe = boxes[lobe_idx]
+    lobe_area = max(1, lobe.w * lobe.h)
+    ow = max(0, min(outer.x2, lobe.x2) - max(outer.x1, lobe.x1))
+    oh = max(0, min(outer.y2, lobe.y2) - max(outer.y1, lobe.y1))
+    if ow * oh < 0.80 * lobe_area:
+        return False
+    for j, other in enumerate(boxes):
+        if j == outer_idx or j == lobe_idx:
+            continue
+        other_area = max(1, other.w * other.h)
+        if other_area >= 0.80 * max(1, outer.w * outer.h):
+            continue
+        iw = max(0, min(outer.x2, other.x2) - max(outer.x1, other.x1))
+        ih = max(0, min(outer.y2, other.y2) - max(outer.y1, other.y1))
+        if iw * ih < 0.80 * other_area:
+            continue
+        mw = max(0, min(lobe.x2, other.x2) - max(lobe.x1, other.x1))
+        mh = max(0, min(lobe.y2, other.y2) - max(lobe.y1, other.y1))
+        if mw * mh < 0.20 * min(lobe_area, other_area):
+            return True
+    return False
+
+
 def _boxes_overlap_heavily(a: DetectedBlock, b: DetectedBlock) -> bool:
     """True when one balloon box covers at least _MAX_SPLIT_BOX_OVERLAP of the other."""
     iw = max(0, min(a.x2, b.x2) - max(a.x1, b.x1))
@@ -1503,6 +1531,12 @@ def _apply_bubble_boxes(
                     boxes[i].score <= boxes[best].score
                     or block_share(i, block) < _WHOLE_BLOCK_SHARE
                 ):
+                    continue
+                # Never replace a lobe box with a giant outer box that wraps
+                # two distinct non-overlapping balloon lobes (e.g. basaki/79's
+                # stacked 孕め!! balloons), or both lobes merge into one and
+                # leave the upper balloon blank.
+                if _box_wraps_disjoint_lobes(i, best, boxes):
                     continue
                 iw = max(
                     0,
@@ -1671,12 +1705,18 @@ def _apply_bubble_boxes(
     # such a box across the balloon border (e.g. dotei2/15's detached ッ stroke
     # beside わ、私もよ) must not get a synthetic box_fill that pulls it inside.
     valid_fill_of_box: dict[int, list[int]] = {}
+    valid_blocks_of_box: dict[int, set[int]] = {}
     for f, per_box in by_fill.items():
         if f in split_fills or not all_fills[f].valid:
             continue
         for bi, px in per_box.items():
             if px >= _MIN_SPLIT_SHARE * fill_pixels[f]:
                 valid_fill_of_box.setdefault(bi, []).append(f)
+    for c in comps:
+        f = int(comp_fill[c])
+        b_idx = box_of[c]
+        if b_idx is not None and f in valid_fill_of_box.get(b_idx, ()):
+            valid_blocks_of_box.setdefault(b_idx, set()).add(int(comp_block[c]))
 
     for c in comps:
         box_idx = box_of[c]
@@ -1689,7 +1729,10 @@ def _apply_bubble_boxes(
             existing = valid_fill_of_box.get(box_idx)
             if existing:
                 # Only attach if the glyph touches an existing valid fill of
-                # this balloon (within 2 px); otherwise leave it un-filled.
+                # this balloon (within 2 px), OR belongs to the same text block
+                # and sits well inside the balloon's inset ellipse (e.g.
+                # takemama/41's を。 sitting below a translucent wainscot line
+                # that blocked the upper flood fill).
                 cx1_c = int(stats[c, cv2.CC_STAT_LEFT])
                 cy1_c = int(stats[c, cv2.CC_STAT_TOP])
                 cx2_c = cx1_c + int(stats[c, cv2.CC_STAT_WIDTH])
@@ -1709,6 +1752,14 @@ def _apply_bubble_boxes(
                         break
                 if matched_fill is not None:
                     comp_fill[c] = matched_fill
+                elif int(comp_block[c]) in valid_blocks_of_box.get(box_idx, ()):
+                    b = boxes[box_idx]
+                    ccx = (cx1_c + cx2_c) / 2.0
+                    ccy = (cy1_c + cy2_c) / 2.0
+                    dx = (ccx - (b.x1 + b.x2) / 2.0) / max(1.0, b.w * 0.44)
+                    dy = (ccy - (b.y1 + b.y2) / 2.0) / max(1.0, b.h * 0.44)
+                    if dx * dx + dy * dy <= 1.0:
+                        comp_fill[c] = box_fill(box_idx)
             else:
                 comp_fill[c] = box_fill(box_idx)
     for f in split_fills:
@@ -1933,7 +1984,7 @@ def _merge_split_columns(
                 _merge_group_into(a, b)
                 if bubble_b is not None:
                     a.bubble = (
-                        bubble_b
+                        _include_text_footprint(bubble_b, a.text_mask, a.x1, a.y1)
                         if a.bubble is None
                         else _union_bubble_masks(a.bubble, bubble_b)
                     )
