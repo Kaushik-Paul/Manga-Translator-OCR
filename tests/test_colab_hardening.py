@@ -9,8 +9,10 @@ import threading
 import time
 import unittest
 from datetime import datetime, timezone
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
+import tempfile
 
 from colab_cli.client import (
     AssignmentVariant,
@@ -19,7 +21,9 @@ from colab_cli.client import (
 )
 from google.api_core.exceptions import NotFound
 
-from main.colab import pool, runner, space_dispatcher
+from main.colab import gpu_turn, pool, runner, space_dispatcher
+from main.colab.queue import DONE, FAILED, STOPPED, QueueJob
+from main.config import Settings
 
 
 class _FakeBlob:
@@ -478,6 +482,167 @@ class TestUIRefusalBanner(unittest.TestCase):
         with self.assertRaises(gr.Error):
             guarded(False)
         self.assertEqual(guarded(True), "ok")
+
+
+class TestGpuTurnFailureHandling(unittest.TestCase):
+    def _make_job(self, pages: list[str]) -> QueueJob:
+        return QueueJob(
+            id="job-1",
+            folder_name="chapter-01",
+            pages=pages,
+            added_at=datetime.now(timezone.utc),
+        )
+
+    def _make_queue(self, stop_requested: bool = False) -> MagicMock:
+        queue = MagicMock()
+        queue.is_stop_requested.return_value = stop_requested
+        return queue
+
+    def test_partial_page_failure_marks_failed_without_uploading_archive(self) -> None:
+        job = self._make_job(["01.png", "02.png"])
+        queue = self._make_queue()
+        cfg = Settings(translation_max_concurrent_calls=1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            p1 = out_dir / "raw" / "chapter-01" / "01.png"
+            p2 = out_dir / "raw" / "chapter-01" / "02.png"
+            p1.parent.mkdir(parents=True, exist_ok=True)
+            p1.write_bytes(b"img1")
+            p2.write_bytes(b"img2")
+
+            def _fake_prepare(path: Path, config):
+                return SimpleNamespace(image_path=path)
+
+            def _fake_finish(prep, config, glossary=None):
+                if prep.image_path.name == "02.png":
+                    raise RuntimeError("LLM 500 error")
+                out = config.output_dir / prep.image_path.name
+                out.write_bytes(b"translated")
+                return out
+
+            with (
+                patch.dict(os.environ, {"COLAB_PHASE1_WORKERS": "1", "COLAB_PHASE2_WORKERS": "1"}),
+                patch("main.gcp_storage.download_images", return_value=[p1, p2]),
+                patch("main.gcp_storage.upload_translated_images") as mock_upload,
+                patch("main.gcp_storage.generate_download_url") as mock_url,
+                patch("main.gcp_storage.cleanup_local_files"),
+                patch("main.pipeline.prepare_page", side_effect=_fake_prepare),
+                patch("main.pipeline.build_page_glossary", return_value=None),
+                patch("main.pipeline.finish_page", side_effect=_fake_finish),
+            ):
+                status = gpu_turn._run_job(queue, job, cfg, out_dir)
+
+        self.assertEqual(status, FAILED)
+        mock_upload.assert_not_called()
+        mock_url.assert_not_called()
+        queue.finish_job.assert_called_once()
+        finish_kwargs = queue.finish_job.call_args.kwargs
+        self.assertEqual(finish_kwargs["status"], FAILED)
+        self.assertEqual(finish_kwargs["succeeded"], 1)
+        self.assertEqual(finish_kwargs["failed_images"], ["02.png"])
+        self.assertFalse(finish_kwargs["has_archive"])
+        self.assertIn("Skipping upload", job.log_text)
+        self.assertIn("LLM 500 error", job.log_text)
+
+    def test_consecutive_phase1_failures_abort_fast_without_running_remaining_pages(self) -> None:
+        pages = [f"{i:02d}.png" for i in range(1, 7)]
+        job = self._make_job(pages)
+        queue = self._make_queue()
+        cfg = Settings(translation_max_concurrent_calls=1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            local_paths = []
+            for name in pages:
+                p = out_dir / "raw" / "chapter-01" / name
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(b"img")
+                local_paths.append(p)
+
+            prepare_mock = MagicMock(side_effect=RuntimeError("CUDA OOM"))
+
+            with (
+                patch.dict(os.environ, {"COLAB_PHASE1_WORKERS": "1", "COLAB_PHASE2_WORKERS": "1"}),
+                patch("main.gcp_storage.download_images", return_value=local_paths),
+                patch("main.gcp_storage.upload_translated_images") as mock_upload,
+                patch("main.gcp_storage.generate_download_url") as mock_url,
+                patch("main.gcp_storage.cleanup_local_files"),
+                patch("main.pipeline.prepare_page", prepare_mock),
+                patch("main.pipeline.build_page_glossary") as mock_glossary,
+                patch("main.pipeline.finish_page") as mock_finish,
+            ):
+                status = gpu_turn._run_job(queue, job, cfg, out_dir)
+
+        self.assertEqual(status, FAILED)
+        self.assertEqual(prepare_mock.call_count, gpu_turn._MAX_CONSECUTIVE_FAILURES)
+        mock_glossary.assert_not_called()
+        mock_finish.assert_not_called()
+        mock_upload.assert_not_called()
+        mock_url.assert_not_called()
+        self.assertIn("Aborting job after 3 consecutive Phase 1 failures", job.log_text)
+
+    def test_stop_requested_still_marks_job_stopped_without_upload(self) -> None:
+        job = self._make_job(["01.png", "02.png"])
+        queue = self._make_queue(stop_requested=True)
+        cfg = Settings(translation_max_concurrent_calls=1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            p1 = out_dir / "raw" / "chapter-01" / "01.png"
+            p2 = out_dir / "raw" / "chapter-01" / "02.png"
+            p1.parent.mkdir(parents=True, exist_ok=True)
+            p1.write_bytes(b"img1")
+            p2.write_bytes(b"img2")
+
+            with (
+                patch.dict(os.environ, {"COLAB_PHASE1_WORKERS": "1", "COLAB_PHASE2_WORKERS": "1"}),
+                patch("main.gcp_storage.download_images", return_value=[p1, p2]),
+                patch("main.gcp_storage.upload_translated_images") as mock_upload,
+                patch("main.gcp_storage.generate_download_url") as mock_url,
+                patch("main.gcp_storage.cleanup_local_files"),
+                patch("main.pipeline.prepare_page") as mock_prepare,
+            ):
+                status = gpu_turn._run_job(queue, job, cfg, out_dir)
+
+        self.assertEqual(status, STOPPED)
+        mock_prepare.assert_not_called()
+        mock_upload.assert_not_called()
+        mock_url.assert_not_called()
+        self.assertEqual(queue.finish_job.call_args.kwargs["status"], STOPPED)
+
+    def test_all_pages_succeed_uploads_and_marks_done(self) -> None:
+        job = self._make_job(["01.png"])
+        queue = self._make_queue()
+        cfg = Settings(translation_max_concurrent_calls=1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            p1 = out_dir / "raw" / "chapter-01" / "01.png"
+            p1.parent.mkdir(parents=True, exist_ok=True)
+            p1.write_bytes(b"img1")
+
+            def _fake_finish(prep, config, glossary=None):
+                out = config.output_dir / prep.image_path.name
+                out.write_bytes(b"translated")
+                return out
+
+            with (
+                patch.dict(os.environ, {"COLAB_PHASE1_WORKERS": "1", "COLAB_PHASE2_WORKERS": "1"}),
+                patch("main.gcp_storage.download_images", return_value=[p1]),
+                patch("main.gcp_storage.upload_translated_images") as mock_upload,
+                patch("main.gcp_storage.generate_download_url", return_value="https://dl.example") as mock_url,
+                patch("main.gcp_storage.cleanup_local_files"),
+                patch("main.pipeline.prepare_page", side_effect=lambda p, config: SimpleNamespace(image_path=p)),
+                patch("main.pipeline.build_page_glossary", return_value=None),
+                patch("main.pipeline.finish_page", side_effect=_fake_finish),
+            ):
+                status = gpu_turn._run_job(queue, job, cfg, out_dir)
+
+        self.assertEqual(status, DONE)
+        mock_upload.assert_called_once()
+        mock_url.assert_called_once()
+        self.assertTrue(queue.finish_job.call_args.kwargs["has_archive"])
 
 
 if __name__ == "__main__":
