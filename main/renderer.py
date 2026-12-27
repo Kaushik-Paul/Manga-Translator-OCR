@@ -312,7 +312,8 @@ def inpaint_text_region(
     h: int,
     region_mask: NDArray | None = None,
     clip_mask: NDArray | None = None,
-) -> NDArray:
+    return_telea_mask: bool = False,
+) -> NDArray | tuple[NDArray, NDArray | None]:
     """
     Remove original text from a region using inpainting.
 
@@ -326,9 +327,14 @@ def inpaint_text_region(
         clip_mask: Optional mask (same size as the region) limiting where
             pixels may be erased, e.g. a balloon interior so the halo
             expansion never eats into the balloon outline.
+        return_telea_mask: When True, also return a local uint8 mask of pixels
+            erased via OpenCV Telea (either because no paper surface was found
+            or because ``_surface_background`` rebuilt wide non-paper art), so
+            the pipeline can replace Telea smears with LaMa.
 
     Returns:
-        Modified image with the text region cleaned.
+        Modified image with the text region cleaned (or ``(image, telea_mask)``
+        when ``return_telea_mask`` is True).
     """
     result = image.copy()
     region = result[y : y + h, x : x + w]
@@ -342,6 +348,7 @@ def inpaint_text_region(
 
     inside = None if clip_mask is None or clip_mask.shape[:2] != mask.shape[:2] else clip_mask > 0
     paper_fill = _paper_fill_color(region, mask, inside=inside)
+    telea_mask: NDArray | None = None
     if paper_fill is not None:
         # Speech bubbles and narration boxes are cleaner when the detected text
         # is painted back to the local paper colour before a small inpaint pass.
@@ -367,6 +374,18 @@ def inpaint_text_region(
             )
             hot = (deviation > _SURFACE_DIFF) & (mask > 0)
             cleaned[hot] = surface[hot]
+            hot_px = int(np.count_nonzero(hot))
+            mask_px = max(1, int(cv2.countNonZero(mask)))
+            if hot_px >= 30:
+                if hot_px >= 0.30 * mask_px:
+                    telea_mask = mask.copy()
+                else:
+                    # Dilate slightly so Telea's transition edge blends cleanly
+                    # under LaMa while staying inside the erase mask.
+                    hot_u8 = hot.astype(np.uint8) * 255
+                    telea_mask = cv2.bitwise_and(
+                        cv2.dilate(hot_u8, np.ones((5, 5), np.uint8)), mask
+                    )
         # Only blend a thin ring at the mask edge.  Inpainting the whole mask
         # would discard the paper fill and drag outline/border ink into the
         # hole wherever the mask touches a balloon or caption-box edge.
@@ -378,8 +397,12 @@ def inpaint_text_region(
         # bounded so large decorative text does not smear the surrounding art.
         radius = int(np.clip(round(min(w, h) * 0.025), 3, 8))
         inpainted = cv2.inpaint(region, mask, inpaintRadius=radius, flags=cv2.INPAINT_TELEA)
+        if cv2.countNonZero(mask) > 0:
+            telea_mask = mask.copy()
     result[y : y + h, x : x + w] = inpainted
 
+    if return_telea_mask:
+        return result, telea_mask
     return result
 
 
