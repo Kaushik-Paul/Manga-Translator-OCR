@@ -1261,11 +1261,19 @@ _WHOLE_BLOCK_SHARE = 0.9
 _JOIN_FILL_SHARE_IN_BOX = 0.6
 
 
-def _box_interior(box: DetectedBlock) -> NDArray:
+def _box_interior(
+    box: DetectedBlock,
+    image: NDArray | None = None,
+    text_binary: NDArray | None = None,
+) -> NDArray:
     """Interior of a detected balloon box: an inset ellipse (bool mask).
 
     Balloons are round or rounded, so the inscribed ellipse stays inside the
-    outline; the source glyph footprint is added to it later.
+    outline; the source glyph footprint is added to it later.  When ``image``
+    is provided, solid black panel borders and balloon outlines (outside
+    detected text glyphs) are carved out so a synthetic ellipse over a
+    diagonally cut or edge-clipped balloon (e.g. basaki/79's top-left panel
+    border) never lets text spill outside the balloon outline.
     """
     mask = np.zeros((box.h, box.w), dtype=np.uint8)
     cv2.ellipse(
@@ -1278,7 +1286,67 @@ def _box_interior(box: DetectedBlock) -> NDArray:
         255,
         thickness=cv2.FILLED,
     )
-    return mask > 0
+    ellipse = mask > 0
+    if image is None or box.w < 24 or box.h < 24:
+        return ellipse
+    page_h, page_w = image.shape[:2]
+    x1, y1 = max(0, box.x1), max(0, box.y1)
+    x2, y2 = min(page_w, box.x2), min(page_h, box.y2)
+    if x2 <= x1 or y2 <= y1:
+        return ellipse
+    roi = image[y1:y2, x1:x2]
+    gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+    dark = gray <= 65
+    if text_binary is not None:
+        t_local = cv2.dilate(
+            text_binary[y1:y2, x1:x2], np.ones((7, 7), np.uint8)
+        ) > 0
+        dark &= ~t_local
+    if not np.any(dark):
+        return ellipse
+    # Only carve dark strokes that actually cross the ellipse rim (panel
+    # borders and balloon outlines), never isolated interior art dots.
+    barrier = np.zeros((box.h, box.w), dtype=np.uint8)
+    barrier[y1 - box.y1 : y2 - box.y1, x1 - box.x1 : x2 - box.x1] = (
+        cv2.dilate(dark.astype(np.uint8), np.ones((3, 3), np.uint8)) * 255
+    )
+    ell_u8 = ellipse.astype(np.uint8) * 255
+    rim = (ell_u8 > 0) & ~(cv2.erode(ell_u8, np.ones((5, 5), np.uint8)) > 0)
+    n_b, b_lab = cv2.connectedComponents(barrier, connectivity=8)
+    cut = np.zeros_like(ellipse)
+    for c in range(1, n_b):
+        comp = b_lab == c
+        if np.any(comp & rim):
+            cut |= comp
+    if not np.any(cut):
+        return ellipse
+    trimmed = ellipse & ~cut
+    n_t, t_lab, t_stats, _ = cv2.connectedComponentsWithStats(
+        trimmed.astype(np.uint8), connectivity=8
+    )
+    if n_t <= 1:
+        return ellipse
+    # Keep the component(s) containing detected glyphs (or the largest
+    # component if no text_binary was passed).
+    kept = np.zeros_like(ellipse)
+    if text_binary is not None:
+        t_box = np.zeros((box.h, box.w), dtype=bool)
+        t_box[y1 - box.y1 : y2 - box.y1, x1 - box.x1 : x2 - box.x1] = (
+            text_binary[y1:y2, x1:x2] > 0
+        )
+        t_in = t_box & trimmed
+        if np.any(t_in):
+            for cid in np.unique(t_lab[t_in]):
+                if cid > 0:
+                    kept |= t_lab == cid
+    if not np.any(kept):
+        best_c = 1 + int(np.argmax(t_stats[1:, cv2.CC_STAT_AREA]))
+        kept = t_lab == best_c
+    # Only accept the trim when it preserves a genuine balloon interior
+    # (>= 45% of the ellipse) rather than a dark-art translucent balloon.
+    if int(np.count_nonzero(kept)) >= 0.45 * int(np.count_nonzero(ellipse)):
+        return kept
+    return ellipse
 
 
 def _share_inside_box(fill: _Fill, box_fill: _Fill) -> float:
@@ -1436,14 +1504,51 @@ def _is_narrow_overlapping_split(
     return ix >= 0.15 * min(a.w, b.w) and iy >= 0.40 * min(a.h, b.h)
 
 
-def _split_box_fill(fill: _Fill, box: DetectedBlock) -> _Fill:
+def _is_unpinched_overlapping_split(
+    fill: _Fill, a: DetectedBlock, b: DetectedBlock
+) -> bool:
+    """True when two overlapping balloon boxes sit over one continuous unpinched fill.
+
+    Some large irregular/L-shaped balloons (e.g. basaki/69's bottom-right
+    balloon) get two overlapping RT-DETR boxes (~20-45% overlap) across one
+    wide-open white interior with no outline pinch between them.  Splitting
+    them creates an empty gap in the middle and duplicates phrasing across two
+    halves of one sentence.  Real touching/double-lobe balloons pinch down at
+    the neck or barely overlap.
+    """
+    ix1, iy1 = max(a.x1, b.x1), max(a.y1, b.y1)
+    ix2, iy2 = min(a.x2, b.x2), min(a.y2, b.y2)
+    iw, ih = ix2 - ix1, iy2 - iy1
+    if iw <= 0 or ih <= 0:
+        return False
+    min_area = max(1, min(a.w * a.h, b.w * b.h))
+    if (iw * ih) / min_area < 0.18:
+        return False
+    if min(iw, ih) < 0.30 * min(a.w, b.w, a.h, b.h):
+        return False
+    fx1, fy1 = max(ix1, fill.x), max(iy1, fill.y)
+    fx2 = min(ix2, fill.x + fill.mask.shape[1])
+    fy2 = min(iy2, fill.y + fill.mask.shape[0])
+    if fx2 <= fx1 or fy2 <= fy1:
+        return False
+    sub = fill.mask[fy1 - fill.y : fy2 - fill.y, fx1 - fill.x : fx2 - fill.x]
+    return float(np.count_nonzero(sub)) / max(1, iw * ih) >= 0.70
+
+
+def _split_box_fill(
+    fill: _Fill,
+    box: DetectedBlock,
+    image: NDArray | None = None,
+    text_binary: NDArray | None = None,
+) -> _Fill:
     """Intersect a split flood fill with a detected balloon's interior ellipse.
 
     Keeps the exact flood-filled outline on spiky or angular balloons while
     cutting cleanly at the neck between touching balloons.  Falls back to the
-    inset ellipse when the flood fill barely covers the box.
+    inset ellipse (trimmed against solid black borders) when the flood fill
+    barely covers the box.
     """
-    ellipse = _box_interior(box)
+    ellipse = _box_interior(box, image, text_binary)
     fx1, fy1 = max(fill.x, box.x1), max(fill.y, box.y1)
     fx2 = min(fill.x + fill.mask.shape[1], box.x2)
     fy2 = min(fill.y + fill.mask.shape[0], box.y2)
@@ -1565,14 +1670,18 @@ def _apply_bubble_boxes(
         if box_idx not in box_fill_of:
             b = boxes[box_idx]
             box_fill_of[box_idx] = len(all_fills)
-            all_fills.append(_Fill(x=b.x1, y=b.y1, mask=_box_interior(b), valid=True))
+            all_fills.append(
+                _Fill(x=b.x1, y=b.y1, mask=_box_interior(b, image, text_binary), valid=True)
+            )
         return box_fill_of[box_idx]
 
     def split_box_fill(orig_fill_idx: int, box_idx: int) -> int:
         key = (orig_fill_idx, box_idx)
         if key not in split_fill_of:
             split_fill_of[key] = len(all_fills)
-            split_fill = _split_box_fill(all_fills[orig_fill_idx], boxes[box_idx])
+            split_fill = _split_box_fill(
+                all_fills[orig_fill_idx], boxes[box_idx], image, text_binary
+            )
             split_fill.split_from = orig_fill_idx
             all_fills.append(split_fill)
         return split_fill_of[key]
@@ -1600,6 +1709,7 @@ def _apply_bubble_boxes(
         if len(qualifying) >= 2 and any(
             not _boxes_overlap_heavily(boxes[a], boxes[b])
             and not _is_narrow_overlapping_split(boxes[a], boxes[b], page_h)
+            and not _is_unpinched_overlapping_split(all_fills[f], boxes[a], boxes[b])
             for idx_a, a in enumerate(qualifying)
             for b in qualifying[idx_a + 1 :]
         ):
