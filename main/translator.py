@@ -49,14 +49,14 @@ _WRITING_RULES = """## Writing the English
 - ALL CAPS, as in professional English manga lettering.
 - Trailing off and hesitation use three dots: "I... I CAN'T TAKE IT ANYMORE..."
 - Drop Japanese honorifics (-SAN, -KUN, -CHAN, -SAMA, -SENPAI). "Tanaka-san" becomes "TANAKA" or "MR. TANAKA". 田中さんの奥さん is "MRS. TANAKA" (never "MRS. TANAKA'S WIFE"), 田中さんの娘 is "MR. TANAKA'S DAUGHTER".
-- Translate set phrases by meaning: お疲れ様 is "GOOD WORK", いただきます is "LET'S EAT", やばい is "OH NO", "THIS IS BAD" or "DAMN", オラ is "HEY", "COME ON" or "TAKE THIS" (never "ORA").
-- Never write romaji such as "GABAA", "ZUKI", "KAKU", "ORA", "EHE", "UHYE" or "NHOOO". Every Japanese word, laugh or sound becomes English.
+- Translate set phrases by meaning: お疲れ様 is "GOOD WORK", いただきます is "LET'S EAT", やばい is "OH NO", "THIS IS BAD" or "DAMN", オラ is "HEY", "COME ON" or "TAKE THIS" (never "ORA"). In sexual scenes, 出す / 奥に出す / 出ちゃう means "CUM" / "SHOOT DEEP INSIDE" / "LET IT OUT" (never "PUT IT IN" or "COMING OUT THE BACK"), ゴム is "CONDOM", and breathy panting ふぅ / フゥ / フーッ is "HAAH" or "HFF" (never comic "PHEW").
+- Never write romaji such as "GABAA", "ZUKI", "KAKU", "ORA", "EHE", "UHEH", "UHYE", "NUPH", "NEPH" or "NHOOO". Every Japanese word, laugh or sound becomes English.
 
 ## Sound effects (lines marked sfx, or plain sounds)
-- Lines marked "sfx" are sound effects, NEVER conversational words like "HEY", "CRAP" or "SO".
+- Lines marked "sfx" are sound effects, NEVER conversational words like "HEY", "CRAP", "MASTER" or "SO".
 - One to three punchy English words. Common ones (OCR often blurs small kana, e.g. ちゃっ for ちゅっ, きゃん for きゅん):
-  ドキドキ "BA-DUMP", ドクン "THUMP", ゴクッ "GULP", ビクッ / ビクン "TWITCH", カクッ / ガクン "JOLT", ガタッ "CLATTER", バタン "SLAM", ガバッ "GRAB", ギュッ "SQUEEZE", きゅん / きゃん "SQUEEZE" or "THROB", もみ "GROPE", ペロ / れろ "LICK", ちゅっ / ちゃっ "SMOOCH", じゅる / ずず "SLURP", ぐちゅ / ぬぷ / ちゅぷ "SQUELCH", パンパン "SLAP SLAP", ズキン "THROB", ゾクッ / ブル "SHIVER" or "TREMBLE", ミィ / ミイ / ぐぃ "STRETCH", ニヤ "GRIN", ハァハァ / ハへ / ハヘッ / ゼェ "PANT" or "HAH", けけ / ひひ / えへ "HEH HEH" or "HEHE", うひぇ "WHOA" or "YIKES", シーン "SILENCE".
-- Moans and reactions are real lines, never "...": ん "MMH", あっ "AH", ひっ "EEK", くっ "NGH", んほぉ / んほお "OHHH", 〜…♡ / …♡ "MMH...", イク / イっちゃう "I'M COMING"."""
+  ドキドキ "BA-DUMP", ドクン "THUMP", ゴクッ "GULP", ビクッ / ビクン "TWITCH", カクッ / ガクン "JOLT", ガタッ "CLATTER", バタン "SLAM", ガバッ "GRAB", ギュッ "SQUEEZE", きゅん / きゃん "SQUEEZE" or "THROB", もみ "GROPE", ペロ / れろ "LICK", ちゅっ / ちゃっ "SMOOCH", じゅる / ずず "SLURP", ぐちゅ / ぬぷ / ねぷ / ちゅぷ / ごしゃ "SQUELCH", パンパン "SLAP SLAP", ズキン "THROB", ゾクッ / ブル "SHIVER" or "TREMBLE", ミィ / ミイ / ぐぃ "STRETCH", ニヤ "GRIN", ハァハァ / ハへ / ハヘッ / ゼェ / フゥ / フーッ "PANT" or "HAAH", けけ / ひひ / えへ / うへあ "HEH HEH" or "HEHE", うひぇ "WHOA" or "YIKES", シーン "SILENCE".
+- Moans and reactions are real lines, never "...": ん "MMH", あっ "AH", ひっ "EEK", くっ "NGH", んほぉ / んほお "OHHH", 〜…♡ / …♡ "MMH...", イク / イっちゃう "I'M COMING", だめ / ダメッ "NO" or "STOP"."""
 
 _OUTPUT_RULES = """## Output format
 - Exactly one output line per input line, with the same number: "[N] TRANSLATION". Never merge, split, reorder or skip lines.
@@ -118,12 +118,12 @@ TERMS:
 - Japanese: English (only names of places, groups or recurring objects; skip this section when there are none)
 
 ## Rules
-- Use only what the text shows: pronouns, sentence endings, family words (母, 息子, 妻 ...), names and how people address each other. Give the evidence in a few words.
+- Use only what the text shows: pronouns, sentence endings, honorifics (-君 / -くん normally marks a male character), family words (母, 息子, 妻 ...), names and how people address each other. Give the evidence in a few words.
 - When a gender or relation is unclear, write "unknown". Never guess.
 - A family word can be said by either side: a mother may call herself お母さん, and her child calls her お母さん too. Say which way each character uses it.
 - An adult (such as a mother) may also call a young boy ボク as a vocative ("ボク…大丈夫？"); do not mistake vocative ボク for a first-person pronoun.
 - A character known only by a role (mother, son, boss) gets the role as their name, in English.
-- Give names in English letters as they would appear in an English release, without honorifics.
+- Give names in English letters phonetically as they would appear in an English release, without honorifics (e.g. スイオ君 -> SUIO, never anglicizing into an unrelated opposite-gender name like "Sue").
 - No summary of the plot, no translations of lines, no commentary."""
 
 # The glossary call sees the whole chapter's OCR text; keep it bounded so a
@@ -644,8 +644,9 @@ def _needs_repair_translation(source: str, translated: str) -> bool:
         return True
     if tgt in {"[", "]", "[8", "[9", ".."}:
         return True
-    # "..." is only a failure if the source had real content
-    if tgt == "..." and len(re.sub(_PUNCT_RE, "", src)) >= 3:
+    # "..." is only a failure if the source had real content (2+ kana/kanji,
+    # catching rejections like ダメッ collapsing to bare "...").
+    if tgt == "..." and len(re.sub(_PUNCT_RE, "", src)) >= 2:
         return True
     if _looks_like_refusal_text(tgt):
         return True
@@ -712,14 +713,17 @@ _ROMAJI_SFX_SET = {
     "cha", "chya", "chu", "chyu", "chupu", "nuchu", "kuchu", "guchu",
     "juru", "pero", "rero", "zoku", "niya", "bishi", "pishi",
     "mii", "gui", "gyui", "suri", "kasa", "gasa", "shuru", "sura", "shura", "fuu",
-    "hahe", "keke", "hihi", "heko", "ora", "ehe", "eheh", "uhye", "uwhe", "uwhee", "gehe", "nho",
+    "hahe", "keke", "hihi", "heko", "ora", "ehe", "eheh", "uhye", "uwhe", "uwhee",
+    "uhe", "uheh", "uhea", "aheh", "ahea", "gehe", "nho",
+    "nuph", "neph", "nup", "nep", "nupu", "nepu", "gosha", "gusha", "nupo",
 }
 
 # Unambiguous romaji interjections/laughs that must trigger repair anywhere in
 # a dialogue line (e.g. "KEKE! YOU LOOK GREAT!", "ORA, LET HIM KISS YOU...",
-# "EHE... IT'S FINE...", "UHYE! WOW!", "NHOOO!! I'M COMING!!").
+# "EHE... IT'S FINE...", "UHYE! WOW!", "UHEH... INVESTIGATOR...", "NHOOO!!").
 _ROMAJI_INTERJECTIONS = {
-    "keke", "hahe", "hihi", "ora", "ehe", "eheh", "uhye", "uwhe", "uwhee", "gehe", "nho",
+    "keke", "hahe", "hihi", "ora", "ehe", "eheh", "uhye", "uwhe", "uwhee",
+    "uhe", "uheh", "uhea", "aheh", "ahea", "gehe", "nho",
 }
 
 # Unambiguous single-kana Japanese romaji syllables (not valid English words or
@@ -874,18 +878,30 @@ _VALID_QJV_ENDINGS = {"rev", "gov", "dev", "suv", "raj", "haj", "iq", "faq", "sh
 _SRC_SENTENCE_END_RE = re.compile(r"[！？!?。…．・]+$")
 
 
+_BE_CONTRACTIONS = {"i'm", "he's", "she's", "we're", "you're", "they're"}
+_TRUNCATED_PARTICIPLE_STEMS = {
+    "cum", "com", "go", "do", "tak", "mak", "get", "put", "mov", "feel",
+}
+
+
 def _looks_truncated_translation(source: str, translated: str) -> bool:
-    """True when `translated` cuts off abruptly mid-word without closing punctuation.
+    """True when `translated` cuts off abruptly mid-word (bare or before `...`).
 
     Upstream LLMs occasionally end a numbered line mid-word on explicit or long
-    dialogue (e.g. "AMAZING!! YOUR PUSSY IS CL", "... AHH... MY B"), even with
-    finish_reason="stop".  Intentional manga stutters always end in "-" or "...".
+    dialogue (e.g. "AMAZING!! YOUR PUSSY IS CL", "... AHH... MY B", or
+    "I'M CUM..."), even with finish_reason="stop".  Intentional manga stutters
+    always end in "-".
     """
     tgt = translated.strip()
-    if not tgt or not (tgt[-1].isascii() and tgt[-1].isalpha()):
+    if not tgt:
         return False
 
-    words = tgt.split()
+    has_ellipsis = tgt.endswith("...")
+    check = tgt[:-3].rstrip() if has_ellipsis else tgt
+    if not check or not (check[-1].isascii() and check[-1].isalpha()):
+        return False
+
+    words = check.split()
     if len(words) < 2:
         return False
 
@@ -901,16 +917,20 @@ def _looks_truncated_translation(source: str, translated: str) -> bool:
 
     prev_clean = words[-2].lower().strip(".,;:!?-~'\"()")
 
+    # 0. Truncated present participle before ellipsis ("I'M CUM...", "I'M GO...")
+    if has_ellipsis and prev_clean in _BE_CONTRACTIONS and last in _TRUNCATED_PARTICIPLE_STEMS:
+        return True
+
     # 1. Bare single-letter trailing word ("... MY B", "IT'S A")
-    if len(last) == 1:
+    if not has_ellipsis and len(last) == 1:
         if last == "i":
             return False
         if prev_clean in _LETTER_QUALIFIERS:
             return False
         return True
 
-    # 2. Bare vowelless consonant cluster ("YOUR PUSSY IS CL", "STOP TH")
-    if not any(ch in "aeiouy" for ch in last):
+    # 2. Vowelless consonant cluster ("YOUR PUSSY IS CL", "STOP TH...")
+    if len(last) >= 2 and not any(ch in "aeiouy" for ch in last):
         if last in _VALID_VOWELLESS_EXACT:
             return False
         if len(last) >= 3 and _collapse_repeats(last) in _VALID_VOWELLESS_COLLAPSED:
@@ -927,14 +947,15 @@ def _looks_truncated_translation(source: str, translated: str) -> bool:
     #    ("... MY BA", "GONNA CU", "KEEP PU")
     src_core = re.sub(r"[．。、・…‥\s\.\!\?！？♡♪～〜＊＾「」『』（）ッ♥]", "", source)
     if (
-        len(last) == 2
+        not has_ellipsis
+        and len(last) == 2
         and last not in _VALID_TWO_LETTER_WORDS
         and len(src_core) >= 8
         and _SRC_SENTENCE_END_RE.search(source.strip()) is not None
     ):
         return True
 
-    # 4. Impossible word-final doubled consonants ("THROBB", "STOPP") or q/j/v
+    # 4. Impossible word-final doubled consonants ("THROBB", "STOPP...") or q/j/v
     if len(last) >= 3:
         if last.endswith(_BAD_FINAL_DOUBLES) and last not in _VALID_FINAL_DOUBLES:
             return True
