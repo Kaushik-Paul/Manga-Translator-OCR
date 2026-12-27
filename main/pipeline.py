@@ -421,17 +421,25 @@ def prepare_page(
         )
 
     units, left_fragments = _merge_lettering_fragments(
-        units, regions, image, ocr_engine, inpaint_region_indices
+        units,
+        regions,
+        image,
+        ocr_engine,
+        inpaint_region_indices,
+        unsure_sibling_regions,
     )
     unsure_ocr_units += left_fragments
+    all_ocr_pairs = [(task[0], task[2]) for task in all_ocr_tasks]
     units, left_partial = _drop_partial_colored_lettering(
         units,
         image,
-        [(task[0], task[2]) for task in all_ocr_tasks],
+        all_ocr_pairs,
         unsure_sibling_regions,
     )
     unsure_ocr_units += left_partial
-    units, left_unmasked = _drop_unmasked_sfx_lettering(units, ocr_engine)
+    units, left_unmasked = _drop_unmasked_sfx_lettering(
+        units, ocr_engine, image, all_ocr_pairs
+    )
     unsure_ocr_units += left_unmasked
 
     if empty_ocr_units:
@@ -589,7 +597,7 @@ def finish_page(
                 # Marks the unit's region missed (the dots after an SFX)
                 # are rebuilt by LaMa with it; the layout never sees them.
                 windows = [window] + _lettering_trailing_marks(orphan_text, unit, dot_units)
-                strokes = _lettering_ink_strokes(image, unit, prepared.text_mask)
+                strokes = _lettering_ink_strokes(image, unit, units)
                 if strokes is not None:
                     windows.append(strokes)
                 lettering_windows[unit_idx] = windows
@@ -1848,26 +1856,155 @@ _INK_STROKE_REACH = 0.3
 _INK_STROKE_MAX_DIFF = 30.0
 
 
-def _lettering_ink_strokes(
-    image: np.ndarray, unit: RenderTextUnit, text_mask: np.ndarray | None
-) -> tuple[int, int, np.ndarray] | None:
-    """LaMa window for coloured lettering strokes next to a unit's mask.
+def _white_outlined_dark_chain(
+    image: np.ndarray,
+    unit: RenderTextUnit,
+    foreign_mask: np.ndarray,
+    win_box: tuple[int, int, int, int],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+    """Detect white-outlined dark brush lettering and return ``(chained, own, white_halo)``.
 
-    The detector mask can miss thin strokes (kaki/15: the lower stroke of
-    each ニ in a red ニヤ ニヤ ニヤ row), which were left beside the English.
-    Only chromatic ink: black ink would take in the art's lines. A stroke
-    lying more on other lettering's detector mask than on this unit's is
-    that lettering (dosei/30: a pink SFX left alone beside "NGH" was half
-    erased).
+    White-outlined dark SFX (thick black brush strokes wrapped in a bright
+    white sticker halo over coloured or shaded art) are visually distinct from
+    ordinary black art lines and from plain black text on a white B&W page.
+    Returns ``None`` when the unit is chromatic, not dark, lacks a bright white
+    halo around its strokes, or sits on a plain white background.
     """
     region = unit.region
     if region.mask is None or region.mask.shape[:2] != (region.h, region.w):
         return None
     ink = _lettering_ink_lab(image, unit)
-    if ink is None or float(np.hypot(ink[1] - 128.0, ink[2] - 128.0)) < _LETTERING_MIN_CHROMA:
+    if ink is None:
+        return None
+    if float(np.hypot(ink[1] - 128.0, ink[2] - 128.0)) >= _LETTERING_MIN_CHROMA:
+        return None
+    if float(ink[0]) > 95.0:
+        return None
+
+    x1, y1, x2, y2 = win_box
+    if x2 <= x1 or y2 <= y1:
+        return None
+    win = image[y1:y2, x1:x2]
+    gray = cv2.cvtColor(win, cv2.COLOR_BGR2GRAY)
+    sat = cv2.cvtColor(win, cv2.COLOR_BGR2HSV)[:, :, 1]
+    lab = cv2.cvtColor(win, cv2.COLOR_BGR2Lab).astype(np.float32)
+    chroma = np.hypot(lab[:, :, 1] - 128.0, lab[:, :, 2] - 128.0)
+
+    own = np.zeros((y2 - y1, x2 - x1), dtype=bool)
+    rx1, ry1 = max(region.x, x1), max(region.y, y1)
+    rx2, ry2 = min(region.x + region.w, x2), min(region.y + region.h, y2)
+    if rx2 <= rx1 or ry2 <= ry1:
+        return None
+    own[ry1 - y1 : ry2 - y1, rx1 - x1 : rx2 - x1] = (
+        region.mask[ry1 - region.y : ry2 - region.y, rx1 - region.x : rx2 - region.x] > 0
+    )
+    if int(np.count_nonzero(own)) == 0:
+        return None
+
+    # Use Lab chroma (not HSV saturation): near-black WebP pixels like
+    # BGR=(0,0,2) have HSV S=255 despite being pure black (Lab chroma ~0.5).
+    dark = (gray <= 95) & (chroma <= 25.0)
+    white_halo = (gray >= 205) & (sat <= 45)
+    max_g = cv2.dilate(gray, _ellipse(7))
+    min_s = cv2.erode(sat, _ellipse(7))
+    has_white_halo = (max_g >= 205) & (min_s <= 45)
+    own_core = dark & (cv2.dilate(own.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0)
+    if int(np.count_nonzero(own_core)) < 40:
+        return None
+
+    core_u8 = own_core.astype(np.uint8)
+    own_rim = (cv2.dilate(core_u8, np.ones((3, 3), np.uint8)) > 0) & ~own_core
+    if int(np.count_nonzero(own_rim)) < 30:
+        return None
+    if float(np.mean(has_white_halo[own_rim])) < 0.50:
+        return None
+
+    # Plain black text on a white B&W page has white everywhere outside the
+    # halo too; require coloured/shaded art outside the white outline.
+    outer_bg = (
+        (cv2.dilate(core_u8, _ellipse(33)) > 0)
+        & ~(cv2.dilate(core_u8, _ellipse(15)) > 0)
+        & ~dark
+    )
+    if int(np.count_nonzero(outer_bg)) < 60:
+        return None
+    if float(np.mean(~white_halo[outer_bg])) < 0.30:
+        return None
+
+    dark_clean = cv2.morphologyEx(
+        dark.astype(np.uint8), cv2.MORPH_OPEN, np.ones((2, 2), np.uint8)
+    )
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(dark_clean, connectivity=8)
+    kept = np.zeros_like(dark_clean)
+    box_area = max(1, region.w * region.h)
+    sh, sw = dark_clean.shape
+    for c in range(1, n):
+        cx, cy, cw, ch, area = (int(v) for v in stats[c])
+        if area < 12:
+            continue
+        piece = labels == c
+        touches_border = cx == 0 or cy == 0 or cx + cw == sw or cy + ch == sh
+        if touches_border and area > 2 * box_area:
+            continue
+        own_hits = int(np.count_nonzero(piece & own))
+        if int(np.count_nonzero(piece & foreign_mask)) > own_hits:
+            continue
+        if own_hits == 0:
+            if max(cw, ch) >= int(0.85 * max(sh, sw)) or area > int(1.2 * box_area):
+                continue
+            if max(cw, ch) > int(0.85 * max(region.w, region.h)):
+                continue
+            piece_u8 = piece.astype(np.uint8)
+            rim_c = (cv2.dilate(piece_u8, np.ones((3, 3), np.uint8)) > 0) & ~piece
+            if int(np.count_nonzero(rim_c)) < 10:
+                continue
+            if float(np.mean(has_white_halo[rim_c])) < 0.58:
+                continue
+        kept[piece] = 1
+
+    if not np.any(kept):
+        return None
+
+    gap = int(np.clip(round(0.35 * min(region.w, region.h)), 12, 40))
+    bridged = cv2.dilate(kept, _ellipse(2 * gap + 1))
+    _, lb = cv2.connectedComponents(bridged, connectivity=8)
+    seed = cv2.dilate(own.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+    seed_ids = [int(i) for i in np.unique(lb[seed]) if i > 0]
+    if not seed_ids:
+        return None
+    chained = np.isin(lb, seed_ids) & (kept > 0)
+    if int(np.count_nonzero(chained)) < _MIN_COLORED_LETTERING_INK_PIXELS:
+        return None
+    return chained, own, white_halo
+
+
+def _lettering_ink_strokes(
+    image: np.ndarray,
+    unit: RenderTextUnit,
+    all_units: list[RenderTextUnit] | None,
+) -> tuple[int, int, np.ndarray] | None:
+    """LaMa window for missed strokes of coloured or white-outlined dark lettering.
+
+    The detector mask can miss thin strokes or dakuten (kaki/15: lower stroke
+    of red ニ; tabisaki/19: white-outlined black dakuten of ぐいっ).  Only
+    chromatic ink or white-outlined dark brush lettering is completed so plain
+    black art lines are never grabbed.  A stroke lying more on another unit's
+    mask than on this unit's is left alone.
+    """
+    region = unit.region
+    if region.mask is None or region.mask.shape[:2] != (region.h, region.w):
         return None
     img_h, img_w = image.shape[:2]
-    reach = max(3, int(round(_INK_STROKE_REACH * min(region.w, region.h))))
+    ink = _lettering_ink_lab(image, unit)
+    is_chromatic = (
+        ink is not None
+        and float(np.hypot(ink[1] - 128.0, ink[2] - 128.0)) >= _LETTERING_MIN_CHROMA
+    )
+    reach = (
+        max(6, int(round(_INK_STROKE_REACH * min(region.w, region.h))))
+        if is_chromatic
+        else max(12, min(80, int(round(0.55 * min(region.w, region.h)))))
+    )
     x1, y1 = max(0, region.x - reach), max(0, region.y - reach)
     x2 = min(img_w, region.x + region.w + reach)
     y2 = min(img_h, region.y + region.h + reach)
@@ -1877,23 +2014,55 @@ def _lettering_ink_strokes(
     local[ry1 - y1 : ry2 - y1, rx1 - x1 : rx2 - x1] = region.mask[
         ry1 - region.y : ry2 - region.y, rx1 - region.x : rx2 - region.x
     ]
+    own = local > 0
+    foreign = np.zeros((y2 - y1, x2 - x1), dtype=bool)
+    if all_units:
+        for other in all_units:
+            if other is unit or other.region.mask is None:
+                continue
+            or_ = other.region
+            if or_.mask.shape[:2] != (or_.h, or_.w):
+                continue
+            ox1, oy1 = max(x1, or_.x), max(y1, or_.y)
+            ox2, oy2 = min(x2, or_.x + or_.w), min(y2, or_.y + or_.h)
+            if ox2 > ox1 and oy2 > oy1:
+                foreign[oy1 - y1 : oy2 - y1, ox1 - x1 : ox2 - x1] |= (
+                    or_.mask[oy1 - or_.y : oy2 - or_.y, ox1 - or_.x : ox2 - or_.x] > 0
+                )
+    foreign &= ~own
     near = cv2.dilate((local > 0).astype(np.uint8), _ellipse(2 * reach + 1)) > 0
-    lab = cv2.cvtColor(image[y1:y2, x1:x2], cv2.COLOR_BGR2Lab).astype(np.float32)
-    close = np.linalg.norm(lab - ink, axis=2) < _INK_STROKE_MAX_DIFF
-    strokes = (near & close).astype(np.uint8) * 255
-    if text_mask is not None and text_mask.shape[:2] == (img_h, img_w):
-        own = local > 0
-        foreign = (text_mask[y1:y2, x1:x2] > 0) & ~own
-        n, labels = cv2.connectedComponents(strokes, connectivity=8)
-        for c in range(1, n):
-            piece = labels == c
-            if np.count_nonzero(piece & foreign) > np.count_nonzero(piece & own):
-                strokes[piece] = 0
-    if not np.any(strokes):
+
+    if is_chromatic and ink is not None:
+        lab = cv2.cvtColor(image[y1:y2, x1:x2], cv2.COLOR_BGR2Lab).astype(np.float32)
+        close = np.linalg.norm(lab - ink, axis=2) < _INK_STROKE_MAX_DIFF
+        strokes = (near & close).astype(np.uint8) * 255
+        if np.any(foreign):
+            n, labels = cv2.connectedComponents(strokes, connectivity=8)
+            for c in range(1, n):
+                piece = labels == c
+                if np.count_nonzero(piece & foreign) > np.count_nonzero(piece & own):
+                    strokes[piece] = 0
+        if not np.any(strokes):
+            return None
+        # Their anti-aliased edges and glow too: LaMa continues any ink left at
+        # the mask edge.
+        return x1, y1, cv2.dilate(strokes, _ellipse(9))
+
+    chain = _white_outlined_dark_chain(image, unit, foreign, (x1, y1, x2, y2))
+    if chain is None:
         return None
-    # Their anti-aliased edges and glow too: LaMa continues any ink left at
-    # the mask edge.
-    return x1, y1, cv2.dilate(strokes, _ellipse(9))
+    chained, _, white_halo = chain
+    extra = chained & near & ~own
+    if not np.any(extra):
+        return None
+    extra_u8 = extra.astype(np.uint8) * 255
+    halo_k = max(9, int(round(0.16 * min(region.w, region.h)))) | 1
+    halo_k = min(21, halo_k)
+    halo_add = white_halo & (cv2.dilate(extra_u8, _ellipse(halo_k)) > 0)
+    combined = ((extra | halo_add) & ~foreign).astype(np.uint8) * 255
+    if not np.any(combined):
+        return None
+    return x1, y1, cv2.dilate(combined, _ellipse(7))
 
 
 # Coloured lettering outside balloons whose detector mask covers under half of
@@ -1984,6 +2153,7 @@ def _colored_lettering_ink_coverage(
     unit: RenderTextUnit,
     all_ocr_regions: list[tuple[int, TextRegion]],
     unsure_sibling_ids: set[int] | None = None,
+    active_regions: list[TextRegion] | None = None,
 ) -> tuple[float, float] | None:
     """Share of a coloured lettering unit's connected ink covered by its mask.
 
@@ -1997,11 +2167,15 @@ def _colored_lettering_ink_coverage(
     if region.mask is None or region.mask.shape[:2] != (region.h, region.w):
         return None
     ink = _lettering_ink_lab(image, unit)
-    if ink is None or float(np.hypot(ink[1] - 128.0, ink[2] - 128.0)) < _LETTERING_MIN_CHROMA:
+    if ink is None:
+        return None
+    is_chromatic = float(np.hypot(ink[1] - 128.0, ink[2] - 128.0)) >= _LETTERING_MIN_CHROMA
+    if not is_chromatic and float(ink[0]) > 95.0:
         return None
 
     img_h, img_w = image.shape[:2]
-    pad = int(np.clip(round(0.8 * max(region.w, region.h)), 40, 120))
+    max_pad = 120 if is_chromatic else 260
+    pad = int(np.clip(round(0.8 * max(region.w, region.h)), 40, max_pad))
     x1, y1 = max(0, region.x - pad), max(0, region.y - pad)
     x2, y2 = min(img_w, region.x + region.w + pad), min(img_h, region.y + region.h + pad)
     if x2 <= x1 or y2 <= y1:
@@ -2045,6 +2219,54 @@ def _colored_lettering_ink_coverage(
             continue
         foreign[oy1 - y1 : oy2 - y1, ox1 - x1 : ox2 - x1] |= om
     foreign &= ~own
+
+    if not is_chromatic:
+        # For white-outlined dark lettering, only surviving neighbouring units
+        # count as foreign; dropped pieces right below this SFX (e.g.
+        # almarosso/31's ビクッ♡ below ビクビク) stay untouched on the page and
+        # must count as uncovered ink so the SFX is not half-erased.
+        if active_regions is not None:
+            wl_foreign = np.zeros((y2 - y1, x2 - x1), dtype=bool)
+            for other in active_regions:
+                if other is region or other.mask is None or other.mask.shape[:2] != (
+                    other.h,
+                    other.w,
+                ):
+                    continue
+                ox1, oy1 = max(x1, other.x), max(y1, other.y)
+                ox2, oy2 = min(x2, other.x + other.w), min(y2, other.y + other.h)
+                if ox2 <= ox1 or oy2 <= oy1:
+                    continue
+                om = (
+                    other.mask[
+                        oy1 - other.y : oy2 - other.y, ox1 - other.x : ox2 - other.x
+                    ]
+                    > 0
+                )
+                oc = int(np.count_nonzero(om))
+                if oc == 0:
+                    continue
+                ov = int(
+                    np.count_nonzero(
+                        om & own[oy1 - y1 : oy2 - y1, ox1 - x1 : ox2 - x1]
+                    )
+                )
+                if ov >= 0.5 * min(oc, own_count):
+                    continue
+                wl_foreign[oy1 - y1 : oy2 - y1, ox1 - x1 : ox2 - x1] |= om
+            wl_foreign &= ~own
+        else:
+            wl_foreign = foreign
+        chain = _white_outlined_dark_chain(image, unit, wl_foreign, (x1, y1, x2, y2))
+        if chain is None:
+            return None
+        chained, _, _ = chain
+        total = int(np.count_nonzero(chained))
+        covered = int(np.count_nonzero(chained & own))
+        reach = max(12, min(80, int(round(0.55 * min(region.w, region.h)))))
+        near_own = cv2.dilate(own.astype(np.uint8), _ellipse(2 * reach + 1)) > 0
+        reach_covered = int(np.count_nonzero(chained & near_own))
+        return covered / total, reach_covered / total
 
     lab = cv2.cvtColor(image[y1:y2, x1:x2], cv2.COLOR_BGR2Lab).astype(np.float32)
     close = (np.linalg.norm(lab - ink, axis=2) < _INK_STROKE_MAX_DIFF).astype(np.uint8)
@@ -2108,12 +2330,15 @@ def _drop_partial_colored_lettering(
     Runs after ``_merge_lettering_fragments`` so mergeable fragments and
     distant SFX partners are handled first.
     """
-    kept: list[RenderTextUnit] = []
+    # Pass 1: drop page-edge clipped lettering and units with adjacent unsure
+    # siblings first so Pass 2's coverage check knows which neighbours actually
+    # survive (e.g. almarosso/31's dropped ビクッ♡ right below ビクビク).
+    after_siblings: list[RenderTextUnit] = []
     dropped = 0
     for unit in units:
         core = _reading_core(unit.source_text)
         if unit.bubble is not None or not core:
-            kept.append(unit)
+            after_siblings.append(unit)
             continue
         if _is_page_edge_clipped_short_lettering(image, unit):
             logger.debug(
@@ -2146,9 +2371,23 @@ def _drop_partial_colored_lettering(
                 )
                 dropped += 1
                 continue
+        after_siblings.append(unit)
+
+    active_regions = [u.region for u in after_siblings]
+    kept: list[RenderTextUnit] = []
+    for unit in after_siblings:
+        core = _reading_core(unit.source_text)
+        if unit.bubble is not None or not core:
+            kept.append(unit)
+            continue
+        siblings = (
+            unsure_sibling_regions.get(unit.parent_region_index, ())
+            if unsure_sibling_regions
+            else ()
+        )
         sibling_ids = {id(s) for s in siblings} if siblings else None
         coverage = _colored_lettering_ink_coverage(
-            image, unit, all_ocr_regions, sibling_ids
+            image, unit, all_ocr_regions, sibling_ids, active_regions=active_regions
         )
         if coverage is not None:
             mask_cov, reach_cov = coverage
@@ -2157,7 +2396,7 @@ def _drop_partial_colored_lettering(
                     mask_cov < _MIN_COLORED_LETTERING_MASK_COVERAGE
                     and reach_cov < _MIN_COLORED_LETTERING_REACH_COVERAGE
                 )
-                or reach_cov < _MIN_COLORED_LETTERING_HARD_REACH_COVERAGE
+                or (mask_cov < 0.60 and reach_cov < _MIN_COLORED_LETTERING_HARD_REACH_COVERAGE)
             ):
                 logger.debug(
                     "  Left lettering '%s' alone: mask covers %.0f%% of its ink "
@@ -2187,9 +2426,17 @@ def _to_hiragana(text: str) -> str:
     return "".join(out)
 
 
+_DAKUTEN_BASE_HIRA = str.maketrans(
+    "がぎぐげござじずぜぞだぢづでどばびぶべぼぱぴぷぺぽゔ",
+    "かきくけこさしすせそたちつてとはひふへほはひふへほう",
+)
+
+
 def _drop_unmasked_sfx_lettering(
     units: list[RenderTextUnit],
     ocr_engine,
+    image: np.ndarray | None = None,
+    all_ocr_regions: list[tuple[int, TextRegion]] | None = None,
 ) -> tuple[list[RenderTextUnit], int]:
     """Leave short non-balloon kana SFX alone when the detector mask misses part of it.
 
@@ -2199,15 +2446,20 @@ def _drop_unmasked_sfx_lettering(
     ``karamitsuku/164`` reading ``フッ…`` from a slice of ``イラッ…``). Erasing
     only ``region.mask`` then leaves the unmasked characters behind.
 
-    Drops two cases:
-    1. Tiny sparse masks (``fill < 0.12`` and ``mask_px < 1000``, e.g.
-       ``karamitsuku/164``'s ``ギッ`` of ``ギッシ`` and ``hige/8``'s ``むにゅ``).
-    2. Short kana lettering whose masked-only OCR (everything outside a small
+    Drops three cases:
+    1. Tiny sparse masks (``fill < 0.12`` and ``mask_px < 1000``).
+    2. Short kana lettering whose masked-only OCR (everything outside a tight
        dilation of ``region.mask`` whited out) loses characters, drops below
-       ``_MIN_SFX_OCR_CONFIDENCE``, or shares no kana with the base reading.
+       ``_MIN_SFX_OCR_CONFIDENCE``, shares no kana with the base reading, or
+       loses dakuten/handakuten on non-completable (plain B&W) lettering.
+    3. Short kana lettering whose axis-expanded crop (with neighbouring
+       detected regions and balloons whited out) reads strictly more kana (or
+       recovers a missing dakuten/handakuten on plain B&W lettering), e.g.
+       ``takemama/17``'s ``モ`` above ``ミモミ`` or ``hige/38``'s ``○`` beside ``ハンッ``.
     """
-    candidates: list[tuple[int, RenderTextUnit, np.ndarray]] = []
+    candidates: list[tuple[int, RenderTextUnit, np.ndarray, np.ndarray | None, bool]] = []
     drop_indices: set[int] = set()
+    img_h, img_w = image.shape[:2] if image is not None else (0, 0)
     for idx, unit in enumerate(units):
         if unit.bubble is not None:
             continue
@@ -2235,37 +2487,153 @@ def _drop_unmasked_sfx_lettering(
             )
             drop_indices.add(idx)
             continue
-        k = max(7, int(round(0.20 * min(gw, gh)))) | 1
+        # Check whether _lettering_ink_strokes can complete nearby dakuten/strokes
+        # (chromatic or white-outlined dark lettering).
+        completable = False
+        if image is not None:
+            ink = _lettering_ink_lab(image, unit)
+            if ink is not None and (
+                float(np.hypot(ink[1] - 128.0, ink[2] - 128.0)) >= _LETTERING_MIN_CHROMA
+            ):
+                completable = True
+            else:
+                pad_c = max(12, int(round(0.35 * min(gw, gh))))
+                cx1, cy1 = max(0, region.x - pad_c), max(0, region.y - pad_c)
+                cx2 = min(img_w, region.x + region.w + pad_c)
+                cy2 = min(img_h, region.y + region.h + pad_c)
+                if (
+                    _white_outlined_dark_chain(
+                        image,
+                        unit,
+                        np.zeros((cy2 - cy1, cx2 - cx1), dtype=bool),
+                        (cx1, cy1, cx2, cy2),
+                    )
+                    is not None
+                ):
+                    completable = True
+
+        k = max(5, int(round(0.10 * min(gw, gh)))) | 1
         keep = cv2.dilate(
             (region.mask > 0).astype(np.uint8),
             cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)),
         )
         masked_crop = region.cropped.copy()
         masked_crop[keep == 0] = 255
-        candidates.append((idx, unit, masked_crop))
+
+        expanded_crop: np.ndarray | None = None
+        if image is not None and not completable:
+            gx1, gy1 = region.x + int(xs.min()), region.y + int(ys.min())
+            gx2, gy2 = region.x + int(xs.max()) + 1, region.y + int(ys.max()) + 1
+            glyph = ((gw * gh) / max(1, len(core))) ** 0.5
+            major = int(np.clip(round(0.70 * glyph), 24, 72))
+            minor = int(np.clip(round(0.40 * glyph), 14, 48))
+            if gh >= gw:
+                ex1, ex2 = max(0, gx1 - minor), min(img_w, gx2 + minor)
+                ey1, ey2 = max(0, gy1 - major), min(img_h, gy2 + major)
+            else:
+                ex1, ex2 = max(0, gx1 - major), min(img_w, gx2 + major)
+                ey1, ey2 = max(0, gy1 - minor), min(img_h, gy2 + minor)
+            if ex2 > ex1 + gw or ey2 > ey1 + gh:
+                exp = image[ey1:ey2, ex1:ex2].copy()
+                # White out neighbouring balloons and other detected regions so
+                # only unmasked strokes continuing this SFX remain visible.
+                own_exp = np.zeros((ey2 - ey1, ex2 - ex1), dtype=bool)
+                rx1, ry1 = max(ex1, region.x), max(ey1, region.y)
+                rx2, ry2 = min(ex2, region.x + region.w), min(ey2, region.y + region.h)
+                if rx2 > rx1 and ry2 > ry1:
+                    own_exp[ry1 - ey1 : ry2 - ey1, rx1 - ex1 : rx2 - ex1] = (
+                        region.mask[
+                            ry1 - region.y : ry2 - region.y,
+                            rx1 - region.x : rx2 - region.x,
+                        ]
+                        > 0
+                    )
+                own_cnt = max(1, int(np.count_nonzero(own_exp)))
+                foreign_exp = np.zeros((ey2 - ey1, ex2 - ex1), dtype=bool)
+                for other_u in units:
+                    if other_u is unit or other_u.bubble is None:
+                        continue
+                    ob = other_u.bubble
+                    ox1, oy1 = max(ex1, ob.x), max(ey1, ob.y)
+                    ox2, oy2 = min(ex2, ob.x + ob.w), min(ey2, ob.y + ob.h)
+                    if ox2 > ox1 and oy2 > oy1:
+                        foreign_exp[oy1 - ey1 : oy2 - ey1, ox1 - ex1 : ox2 - ex1] |= (
+                            ob.mask[oy1 - ob.y : oy2 - ob.y, ox1 - ob.x : ox2 - ob.x] > 0
+                        )
+                if all_ocr_regions:
+                    for _, other_r in all_ocr_regions:
+                        if other_r.mask is None or other_r.mask.shape[:2] != (
+                            other_r.h,
+                            other_r.w,
+                        ):
+                            continue
+                        ox1, oy1 = max(ex1, other_r.x), max(ey1, other_r.y)
+                        ox2 = min(ex2, other_r.x + other_r.w)
+                        oy2 = min(ey2, other_r.y + other_r.h)
+                        if ox2 <= ox1 or oy2 <= oy1:
+                            continue
+                        om = (
+                            other_r.mask[
+                                oy1 - other_r.y : oy2 - other_r.y,
+                                ox1 - other_r.x : ox2 - other_r.x,
+                            ]
+                            > 0
+                        )
+                        oc = int(np.count_nonzero(om))
+                        if oc == 0:
+                            continue
+                        ov = int(
+                            np.count_nonzero(
+                                om & own_exp[oy1 - ey1 : oy2 - ey1, ox1 - ex1 : ox2 - ex1]
+                            )
+                        )
+                        if ov >= 0.5 * min(oc, own_cnt):
+                            continue
+                        foreign_exp[oy1 - ey1 : oy2 - ey1, ox1 - ex1 : ox2 - ex1] |= om
+                foreign_exp &= ~own_exp
+                if np.any(foreign_exp):
+                    exp[cv2.dilate(foreign_exp.astype(np.uint8), np.ones((7, 7), np.uint8)) > 0] = 255
+                # Only spend an OCR call when the expanded strip outside own_exp
+                # actually contains dark ink strokes.
+                exp_gray = cv2.cvtColor(exp, cv2.COLOR_BGR2GRAY)
+                strip = ~(
+                    cv2.dilate(own_exp.astype(np.uint8), np.ones((11, 11), np.uint8)) > 0
+                )
+                if int(np.count_nonzero(strip & (exp_gray < 100))) >= 25:
+                    expanded_crop = exp
+
+        candidates.append((idx, unit, masked_crop, expanded_crop, completable))
 
     if candidates:
+        ocr_items: list[tuple[np.ndarray, np.ndarray | None]] = []
+        masked_pos: list[int] = []
+        expanded_pos: list[int | None] = []
+        for _, unit, masked_crop, expanded_crop, _ in candidates:
+            masked_pos.append(len(ocr_items))
+            ocr_items.append((masked_crop, unit.region.mask))
+            if expanded_crop is not None:
+                expanded_pos.append(len(ocr_items))
+                ocr_items.append((expanded_crop, None))
+            else:
+                expanded_pos.append(None)
+
         if hasattr(ocr_engine, "extract_readings_batch"):
-            readings = ocr_engine.extract_readings_batch(
-                [(crop, unit.region.mask) for _, unit, crop in candidates]
-            )
+            readings = ocr_engine.extract_readings_batch(ocr_items)
         else:
-            workers = min(3, len(candidates))
+            workers = min(3, len(ocr_items))
             if workers > 1:
                 with ThreadPoolExecutor(max_workers=workers) as pool:
                     readings = list(
                         pool.map(
-                            lambda item: ocr_engine.extract_reading(
-                                item[2], item[1].region.mask
-                            ),
-                            candidates,
+                            lambda item: ocr_engine.extract_reading(item[0], item[1]),
+                            ocr_items,
                         )
                     )
             else:
-                _, u0, c0 = candidates[0]
-                readings = [ocr_engine.extract_reading(c0, u0.region.mask)]
+                readings = [ocr_engine.extract_reading(ocr_items[0][0], ocr_items[0][1])]
 
-        for (idx, unit, _crop), masked in zip(candidates, readings):
+        for ci, (idx, unit, _crop, _exp_crop, completable) in enumerate(candidates):
+            masked = readings[masked_pos[ci]]
             if masked.error:
                 continue
             base_hira = _to_hiragana(_reading_core(unit.source_text))
@@ -2281,7 +2649,13 @@ def _drop_unmasked_sfx_lettering(
             )
             lost_chars = len(masked_hira) < len(base_hira)
             no_shared_kana = not (set(base_hira) & set(masked_hira))
-            if lost_chars or low_conf or no_shared_kana:
+            lost_dakuten = (
+                not completable
+                and masked_hira != base_hira
+                and masked_hira.translate(_DAKUTEN_BASE_HIRA)
+                == base_hira.translate(_DAKUTEN_BASE_HIRA)
+            )
+            if lost_chars or low_conf or no_shared_kana or lost_dakuten:
                 logger.debug(
                     "  Left lettering '%s' alone: masked-only OCR read '%s' (conf=%s).",
                     unit.source_text[:40],
@@ -2289,6 +2663,33 @@ def _drop_unmasked_sfx_lettering(
                     "?" if masked.confidence is None else f"{masked.confidence:.2f}",
                 )
                 drop_indices.add(idx)
+                continue
+
+            epos = expanded_pos[ci]
+            if epos is not None:
+                expanded = readings[epos]
+                if (
+                    not expanded.error
+                    and expanded.confidence is not None
+                    and expanded.confidence >= _MIN_SFX_OCR_CONFIDENCE
+                ):
+                    exp_hira = _to_hiragana(_reading_core(expanded.text))
+                    shared = bool(set(masked_hira) & set(exp_hira))
+                    grew = shared and len(exp_hira) > len(masked_hira)
+                    gained_dakuten = (
+                        exp_hira != masked_hira
+                        and exp_hira.translate(_DAKUTEN_BASE_HIRA)
+                        == masked_hira.translate(_DAKUTEN_BASE_HIRA)
+                    )
+                    if grew or gained_dakuten:
+                        logger.debug(
+                            "  Left lettering '%s' alone: expanded crop read '%s' (conf=%.2f) vs masked '%s'.",
+                            unit.source_text[:40],
+                            expanded.text[:40],
+                            expanded.confidence,
+                            masked.text[:40],
+                        )
+                        drop_indices.add(idx)
 
     if not drop_indices:
         return units, 0
@@ -6332,6 +6733,7 @@ def _merge_lettering_fragments(
     image: np.ndarray,
     ocr_engine,
     inpaint_region_indices: set[int],
+    unsure_sibling_regions: dict[int, list[TextRegion]] | None = None,
 ) -> tuple[list[RenderTextUnit], int]:
     """Join one-character lettering readings to the lettering next to them.
 
@@ -6422,8 +6824,12 @@ def _merge_lettering_fragments(
                 and _merge_reading_holds(ocr_engine, union, core, reading.confidence)
             ):
                 regions.append(union)
-                parent_index = len(regions) - 1
-                inpaint_region_indices.add(parent_index)
+                parent_index = (
+                    fragment.parent_region_index
+                    if fragment.parent_region_index == neighbour.parent_region_index
+                    else len(regions) - 1
+                )
+                inpaint_region_indices.add(len(regions) - 1)
                 inferred_style = _infer_unit_style(text)
                 merged_style = (
                     "sfx"
@@ -6481,6 +6887,10 @@ def _merge_lettering_fragments(
                 fragment.source_text,
             )
             settled.add(id(fragment))
+            if unsure_sibling_regions is not None:
+                unsure_sibling_regions.setdefault(
+                    neighbour.parent_region_index, []
+                ).append(neighbour.region)
             result.remove(neighbour)
             left_alone += 1
             continue
@@ -6493,6 +6903,10 @@ def _merge_lettering_fragments(
             "  Left lettering fragment '%s' alone (no confident merge).",
             fragment.source_text,
         )
+        if unsure_sibling_regions is not None:
+            unsure_sibling_regions.setdefault(
+                fragment.parent_region_index, []
+            ).append(fragment.region)
         result.remove(fragment)
         left_alone += 1
         partner = _distant_sfx_partner(fragment, result, image)
@@ -6505,6 +6919,10 @@ def _merge_lettering_fragments(
                 partner.source_text,
                 fragment.source_text,
             )
+            if unsure_sibling_regions is not None:
+                unsure_sibling_regions.setdefault(
+                    partner.parent_region_index, []
+                ).append(partner.region)
             result.remove(partner)
             left_alone += 1
 
