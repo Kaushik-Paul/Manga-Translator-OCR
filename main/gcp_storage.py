@@ -229,20 +229,28 @@ def zip_folder_name(filename: str) -> str:
     Turn a ZIP filename into its raw-manga/ folder name.
 
     The name is kept exactly as the user wrote it (brackets, spaces, unicode
-    and so on are all valid in GCS object names). Only characters that would
-    change the folder layout or make the name unusable are rejected.
+    and so on are all valid in GCS object names). Unsafe path components and
+    control characters are rejected; percent-sequences (e.g. `%20`) and
+    stripped encodings (e.g. `5B`) are never decoded or guessed.
     """
-    name = Path(filename.strip()).name
+    if not isinstance(filename, str):
+        raise ValueError("ZIP filename must be a string.")
+    if any(ord(char) < 32 or ord(char) == 127 for char in filename):
+        raise ValueError("ZIP filename must not contain control characters.")
+
+    raw = filename.strip()
+    if "/" in raw or "\\" in raw:
+        raise ValueError("ZIP filename must not contain '/' or '\\'.")
+    if raw in {".", ".."}:
+        raise ValueError("ZIP filename must not be empty.")
+
+    name = raw
     if name.lower().endswith(".zip"):
         name = name[: -len(".zip")]
     name = name.strip()
 
     if not name or name in {".", ".."}:
         raise ValueError("ZIP filename must not be empty.")
-    if "/" in name or "\\" in name:
-        raise ValueError("ZIP filename must not contain '/' or '\\'.")
-    if any(ord(char) < 32 or ord(char) == 127 for char in name):
-        raise ValueError("ZIP filename must not contain control characters.")
     return name
 
 
@@ -277,7 +285,10 @@ def upload_raw_manga_zip(
     if not zipfile.is_zipfile(zip_path):
         raise ValueError("Uploaded file is not a valid ZIP archive.")
 
-    folder_name = zip_folder_name(original_filename or zip_path.name)
+    if original_filename is not None:
+        folder_name = zip_folder_name(original_filename)
+    else:
+        folder_name = zip_folder_name(zip_path.name)
     exists = folder_exists(folder_name)
     if exists and not replace:
         raise FolderExistsError(folder_name)
