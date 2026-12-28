@@ -17,6 +17,7 @@ import inspect
 import logging
 import threading
 import time
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -180,12 +181,41 @@ def _release_upload(folder_name: str) -> None:
         _UPLOADING_FOLDERS.discard(folder_name)
 
 
+class _UploadedFile(str):
+    """A cached filepath string paired with its uploaded original basename.
+
+    Subclasses `str` (matching Gradio's `NamedString` contract via `.name`) so
+    filepaths stay paired 1:1 with `FileData.orig_name` even when multiple
+    uploads share a sanitized cache path.
+    """
+
+    name: str
+    orig_name: str | None
+
+    def __new__(cls, path: str, orig_name: str | None = None) -> _UploadedFile:
+        obj = super().__new__(cls, path)
+        obj.name = str(path)
+        obj.orig_name = orig_name
+        return obj
+
+
+def _extract_orig_name(item: object) -> str | None:
+    """Return `orig_name` from a FileData or dict payload, or None if absent."""
+    if isinstance(item, FileData):
+        return item.orig_name
+    if isinstance(item, dict):
+        value = item.get("orig_name")
+        return value if isinstance(value, str) else None
+    return None
+
+
 def _keep_original_filename(component: gr.File) -> gr.File:
     """Make a `gr.File` hand back the filenames the user picked.
 
     Gradio strips characters such as `[`, `]` and `&` from the temp file it
     stores, but the browser still sends the untouched name as `orig_name`.
-    It is attached to each returned path as `.orig_name`.
+    Each returned filepath is wrapped in `_UploadedFile` with its paired
+    `.orig_name` (or `None` when metadata was omitted).
 
     This wraps the instance's `preprocess` instead of subclassing `gr.File`,
     because every Component subclass makes Gradio write a `.pyi` stub of the
@@ -195,11 +225,30 @@ def _keep_original_filename(component: gr.File) -> gr.File:
 
     def preprocess_with_original_name(payload):
         processed = preprocess(payload)
-        files = payload.root if isinstance(payload, ListFiles) else [payload]
-        paths = processed if isinstance(processed, list) else [processed]
-        for data, path in zip(files, paths):
-            if isinstance(data, FileData) and isinstance(path, str):
-                path.orig_name = data.orig_name  # type: ignore[attr-defined]
+        if processed is None:
+            return None
+        if isinstance(payload, ListFiles):
+            files = list(payload.root)
+        elif isinstance(payload, list):
+            files = payload
+        else:
+            files = [payload]
+
+        if isinstance(processed, list):
+            if len(files) != len(processed):
+                raise gr.Error(
+                    "Uploaded file metadata count did not match processed files."
+                )
+            return [
+                _UploadedFile(str(path), _extract_orig_name(data))
+                if isinstance(path, str)
+                else path
+                for data, path in zip(files, processed)
+            ]
+
+        if isinstance(processed, str):
+            orig_name = _extract_orig_name(files[0]) if files else None
+            return _UploadedFile(str(processed), orig_name)
         return processed
 
     component.preprocess = preprocess_with_original_name  # type: ignore[method-assign]
@@ -752,6 +801,12 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
                                 )
                                 upload_status = gr.HTML(visible=False, elem_classes=["mt-status"])
                                 upload_error = gr.HTML(visible=False, elem_classes=["mt-status"])
+                                # Machine-readable per-file summary for API clients; hidden in UI.
+                                upload_result = gr.JSON(
+                                    value=None,
+                                    visible=False,
+                                    elem_id="mt-upload-result",
+                                )
 
                             # ── Step 2: Pages ──────────────────────────────
                             with gr.Column(elem_classes=["mt-card"], visible=False) as image_section:
@@ -1352,6 +1407,8 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
             reset_files: bool = False,
             workspace: tuple = (),
             pending: dict | None = None,
+            result: dict | None = None,
+            update_result: bool = True,
         ):
             """
             Outputs of an upload, in upload_outputs order. `workspace` loads a
@@ -1364,6 +1421,7 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
                 files = gr.update(value=None, interactive=True)
             else:
                 files = gr.update(interactive=not busy)
+            result_output = result if update_result else gr.skip()
             return (
                 files,  # upload_zip_file
                 gr.update(visible=bool(status), value=status),  # upload_status
@@ -1372,70 +1430,212 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
                 gr.update(interactive=not busy),  # clear_btn
                 *(workspace or (gr.update(),) * 5),  # folder_load_outputs
                 *_replace_popup(pending),  # replace_outputs
+                result_output,  # upload_result
             )
 
-        def _upload_batch(files: list[tuple[str, str]], add_to_queue: bool, replace: bool):
+        def _upload_batch(
+            files: list[tuple[str, str | None]],
+            add_to_queue: bool,
+            replace: bool,
+        ):
             """
-            Upload ZIPs given as (temp path, ZIP name) one by one, then queue or load them.
+            Upload ZIPs given as (temp path, original ZIP name) one by one, then
+            queue or load them.
 
-            Without `replace`, a ZIP whose folder already exists is held back
-            and the replace popup asks about it at the end.
+            Requires validated original filename metadata (`orig_name`) rather
+            than silently falling back to Gradio's sanitized cache basename, and
+            catches intra-batch folder collisions before uploading. Without
+            `replace`, a ZIP whose folder already exists is held back and the
+            replace popup asks about it at the end.
             """
             uploaded: list[tuple[str, int]] = []
             queued: list[str] = []
             problems: list[str] = []
             conflicts: list[list[str]] = []
+            result_accepted: list[dict] = []
+            result_conflicts: list[dict] = []
+            result_failures: list[dict] = []
             verb = "Replacing" if replace else "Uploading"
-            for index, (path, zip_name) in enumerate(files, start=1):
-                shown_name = html.escape(zip_name)
-                yield _upload_view(
-                    status=f"⏳ {verb} {index}/{len(files)}: {shown_name}…",
-                    busy=True,
-                )
+
+            # Pre-validate metadata and detect intra-batch target collisions before uploading.
+            prepared: list[tuple[str, str | None, str, str | None, str | None, str | None]] = []
+            folder_counts: Counter[str] = Counter()
+            for path, orig_name in files:
+                cache_name = Path(path).name
+                if not isinstance(orig_name, str) or not orig_name.strip():
+                    err = (
+                        "Missing original filename metadata (orig_name); refusing to "
+                        f"infer folder name from cached path '{cache_name}'."
+                    )
+                    logger.warning("Rejected ZIP upload without orig_name: %s", cache_name)
+                    prepared.append((path, orig_name, cache_name, None, "missing_orig_name", err))
+                    continue
                 try:
-                    folder_name = zip_folder_name(zip_name)
+                    folder_name = zip_folder_name(orig_name)
                 except ValueError as e:
-                    problems.append(f"{shown_name}: {html.escape(str(e))}")
+                    prepared.append((path, orig_name, cache_name, None, "invalid_filename", str(e)))
+                    continue
+                folder_counts[folder_name] += 1
+                prepared.append((path, orig_name, cache_name, folder_name, None, None))
+
+            def _record_failure(
+                *,
+                label: str,
+                orig_name: str | None,
+                cache_name: str,
+                folder_name: str | None,
+                code: str,
+                error_text: str,
+                html_message: str | None = None,
+            ) -> None:
+                problems.append(
+                    html_message
+                    if html_message is not None
+                    else f"{html.escape(label)}: {html.escape(error_text)}"
+                )
+                result_failures.append(
+                    {
+                        "original_filename": orig_name,
+                        "cache_name": cache_name,
+                        "folder": folder_name,
+                        "code": code,
+                        "error": error_text,
+                    }
+                )
+
+            for index, (path, orig_name, cache_name, folder_name, err_code, err_text) in enumerate(
+                prepared, start=1
+            ):
+                display_name = orig_name if isinstance(orig_name, str) and orig_name.strip() else cache_name
+                shown_name = html.escape(display_name)
+                yield _upload_view(
+                    status=f"⏳ {verb} {index}/{len(prepared)}: {shown_name}…",
+                    busy=True,
+                    update_result=False,
+                )
+                if err_code is not None or folder_name is None:
+                    _record_failure(
+                        label=display_name,
+                        orig_name=orig_name,
+                        cache_name=cache_name,
+                        folder_name=None,
+                        code=err_code or "invalid_filename",
+                        error_text=err_text or "Invalid ZIP filename.",
+                    )
+                    continue
+                if folder_counts[folder_name] > 1:
+                    err = (
+                        f"Conflicts with another file in this batch targeting folder "
+                        f"'{folder_name}'."
+                    )
+                    _record_failure(
+                        label=display_name,
+                        orig_name=orig_name,
+                        cache_name=cache_name,
+                        folder_name=folder_name,
+                        code="duplicate_in_batch",
+                        error_text=err,
+                    )
                     continue
                 if translation_queue.is_folder_active(folder_name):
-                    problems.append(
-                        f"{shown_name}: <b>{html.escape(folder_name)}</b> is queued or being "
-                        "translated. Stop or remove its job before uploading it again."
+                    err = (
+                        f"{folder_name} is queued or being translated. "
+                        "Stop or remove its job before uploading it again."
+                    )
+                    _record_failure(
+                        label=display_name,
+                        orig_name=orig_name,
+                        cache_name=cache_name,
+                        folder_name=folder_name,
+                        code="folder_active",
+                        error_text=err,
+                        html_message=(
+                            f"{shown_name}: <b>{html.escape(folder_name)}</b> is queued or being "
+                            "translated. Stop or remove its job before uploading it again."
+                        ),
                     )
                     continue
                 if not _claim_upload(folder_name):
-                    problems.append(
-                        f"{shown_name}: <b>{html.escape(folder_name)}</b> is being uploaded "
-                        "right now. Try again when that upload finishes."
+                    err = (
+                        f"{folder_name} is being uploaded right now. "
+                        "Try again when that upload finishes."
+                    )
+                    _record_failure(
+                        label=display_name,
+                        orig_name=orig_name,
+                        cache_name=cache_name,
+                        folder_name=folder_name,
+                        code="upload_in_progress",
+                        error_text=err,
+                        html_message=(
+                            f"{shown_name}: <b>{html.escape(folder_name)}</b> is being uploaded "
+                            "right now. Try again when that upload finishes."
+                        ),
                     )
                     continue
+                assert orig_name is not None
                 try:
                     folder_name, uploaded_count = upload_raw_manga_zip(
                         zip_path=Path(path),
                         local_dir=settings.output_dir,
-                        original_filename=zip_name,
+                        original_filename=orig_name,
                         replace=replace,
                     )
                 except FolderExistsError:
-                    conflicts.append([path, zip_name, folder_name])
+                    conflicts.append([path, orig_name, folder_name])
+                    result_conflicts.append(
+                        {
+                            "original_filename": orig_name,
+                            "cache_name": cache_name,
+                            "folder": folder_name,
+                            "name_source": "orig_name",
+                        }
+                    )
                     continue
                 except Exception as e:
-                    logger.error("Error uploading ZIP %s to raw-manga: %s", zip_name, e)
-                    problems.append(f"{shown_name}: {html.escape(str(e))}")
+                    logger.error("Error uploading ZIP %s to raw-manga: %s", orig_name, e)
+                    _record_failure(
+                        label=display_name,
+                        orig_name=orig_name,
+                        cache_name=cache_name,
+                        folder_name=folder_name,
+                        code="upload_failed",
+                        error_text=str(e),
+                    )
                     continue
                 finally:
                     _release_upload(folder_name)
                 uploaded.append((folder_name, uploaded_count))
-                if not add_to_queue:
-                    continue
-                try:
-                    translation_queue.enqueue(folder_name, list_images_in_folder(folder_name))
-                    queued.append(folder_name)
-                except Exception as e:
-                    logger.error("Error queueing %s: %s", folder_name, e)
-                    problems.append(
-                        f"{html.escape(folder_name)}: uploaded, but not queued: {html.escape(str(e))}"
-                    )
+                is_queued = False
+                if add_to_queue:
+                    try:
+                        translation_queue.enqueue(folder_name, list_images_in_folder(folder_name))
+                        queued.append(folder_name)
+                        is_queued = True
+                    except Exception as e:
+                        logger.error("Error queueing %s: %s", folder_name, e)
+                        _record_failure(
+                            label=folder_name,
+                            orig_name=orig_name,
+                            cache_name=cache_name,
+                            folder_name=folder_name,
+                            code="queue_failed",
+                            error_text=f"uploaded, but not queued: {e}",
+                            html_message=(
+                                f"{html.escape(folder_name)}: uploaded, but not queued: "
+                                f"{html.escape(str(e))}"
+                            ),
+                        )
+                result_accepted.append(
+                    {
+                        "original_filename": orig_name,
+                        "folder": folder_name,
+                        "file_count": uploaded_count,
+                        "queued": is_queued,
+                        "replaced": replace,
+                        "name_source": "orig_name",
+                    }
+                )
 
             done = "Replaced raw-manga/<b>{name}</b>/ with {count}" if replace else (
                 "Uploaded {count} file(s) to raw-manga/<b>{name}</b>/"
@@ -1459,18 +1659,25 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
             if uploaded and not add_to_queue:
                 workspace = open_folder(uploaded[-1][0])
             pending = {"files": conflicts, "queue": add_to_queue} if conflicts else None
+            result_payload = {
+                "replace": replace,
+                "accepted": result_accepted,
+                "conflicts": result_conflicts,
+                "failures": result_failures,
+            }
             yield _upload_view(
                 status=status,
                 error=error,
                 reset_files=True,
                 workspace=workspace,
                 pending=pending,
+                result=result_payload,
             )
 
         def upload_zips(zip_file_paths: list[str] | None, add_to_queue: bool):
             """Upload the dropped ZIPs; ask before replacing folders that exist."""
             files = [
-                (str(path), getattr(path, "orig_name", None) or Path(path).name)
+                (str(path), getattr(path, "orig_name", None))
                 for path in zip_file_paths or []
             ]
             if files:
@@ -1718,6 +1925,7 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
                 "",  # download_launch_url
                 *sync_workspace(),
                 "",  # viewed_job
+                None,  # upload_result
             )
 
         # ── Lock screen handlers ───────────────────────
@@ -1765,6 +1973,7 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
                 *_reset_upload(),
                 *_replace_popup(),
                 *_library_delete_modal(),
+                None,  # upload_result
             )
 
         # Syncs also run from page load and timer ticks, so a locked session
@@ -1843,6 +2052,7 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
             download_launch_url,
             *workspace_outputs,
             viewed_job,
+            upload_result,
         ]
         folder_load_outputs = [
             folder_input,
@@ -1860,6 +2070,7 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
             clear_btn,
             *folder_load_outputs,
             *replace_outputs,
+            upload_result,
         ]
 
         app.load(
@@ -1905,6 +2116,7 @@ def create_app() -> tuple[gr.Blocks, gr.themes.Base, str]:
                 *upload_reset_outputs,
                 *replace_outputs,
                 *library_delete_modal_outputs,
+                upload_result,
             ],
             queue=False,
         )
