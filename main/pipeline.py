@@ -3846,6 +3846,10 @@ def _drop_partial_colored_lettering(
                     and reach_cov < _MIN_COLORED_LETTERING_HARD_REACH_COVERAGE
                 )
                 or (is_hollow and mask_cov < 0.75 and beyond_px >= 600)
+                or (
+                    mask_cov < _MIN_COLORED_LETTERING_MASK_COVERAGE
+                    and beyond_px >= 600
+                )
             ):
                 logger.debug(
                     "  Left lettering '%s' alone: mask covers %.0f%% of its ink "
@@ -4789,7 +4793,92 @@ def _build_translation_constraint(unit: RenderTextUnit) -> TranslationConstraint
     return TranslationConstraint(style="dialogue", max_words=max_words)
 
 
-def _split_region_for_ocr(region: TextRegion) -> list[TextRegion]:
+def _split_mixed_hollow_and_solid_region(
+    region: TextRegion,
+    binary: np.ndarray,
+) -> list[TextRegion] | None:
+    """Split a legacy region that mixes giant hollow white-filled SFX with solid lettering.
+
+    Dense SFX panels (e.g. ``basaki/41``) pack solid black SFX (``ガタ``) right
+    beside giant hollow white-filled SFX (``ちゅっぽ`` / ``ちゅぽ``).  When both
+    land in one legacy mask region, bounding-box merging collapses them into a
+    single giant crop where OCR reads only the crisp solid kana and the erase
+    pass smears all the hollow glyphs into blank patches.  Separating hollow
+    and solid components onto their own pixel masks lets each layer split and
+    OCR independently without cross-contaminating masks.
+    """
+    if region.cropped is None or region.cropped.size == 0:
+        return None
+    gray = cv2.cvtColor(region.cropped, cv2.COLOR_BGR2GRAY)
+    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(
+        binary, connectivity=8
+    )
+    if num_labels < 3:
+        return None
+
+    hollow_mask = np.zeros_like(binary)
+    solid_mask = np.zeros_like(binary)
+    hollow_area = 0
+    solid_area = 0
+    for cid in range(1, num_labels):
+        cw = int(stats[cid, cv2.CC_STAT_WIDTH])
+        ch = int(stats[cid, cv2.CC_STAT_HEIGHT])
+        area = int(stats[cid, cv2.CC_STAT_AREA])
+        if area < 15 or cw < 6 or ch < 6:
+            continue
+        comp = labels == cid
+        is_hollow = False
+        if area >= 600:
+            white_px = comp & (gray >= 220)
+            dark_px = comp & (gray <= 90)
+            w_cnt = int(np.count_nonzero(white_px))
+            d_cnt = int(np.count_nonzero(dark_px))
+            if w_cnt >= 0.48 * area and d_cnt >= 0.14 * area:
+                w_dt = cv2.distanceTransform(
+                    white_px.astype(np.uint8), cv2.DIST_L2, 5
+                )
+                d_dt = cv2.distanceTransform(
+                    dark_px.astype(np.uint8), cv2.DIST_L2, 5
+                )
+                wp90 = float(np.percentile(w_dt[white_px], 90))
+                dp90 = float(np.percentile(d_dt[dark_px], 90))
+                if wp90 >= 3.0 and wp90 >= 1.8 * dp90:
+                    is_hollow = True
+        if is_hollow:
+            hollow_mask[comp] = 255
+            hollow_area += area
+        else:
+            solid_mask[comp] = 255
+            solid_area += area
+
+    if hollow_area < 2500 or solid_area < 600:
+        return None
+
+    pad = max(2, int(min(region.w, region.h) * 0.02))
+    out: list[TextRegion] = []
+    for layer_mask in (solid_mask, hollow_mask):
+        ys, xs = np.nonzero(layer_mask)
+        if xs.size < 24:
+            continue
+        lx1 = max(0, int(xs.min()) - pad)
+        ly1 = max(0, int(ys.min()) - pad)
+        lx2 = min(region.w, int(xs.max()) + 1 + pad)
+        ly2 = min(region.h, int(ys.max()) + 1 + pad)
+        layer_region = TextRegion(
+            x=region.x + lx1,
+            y=region.y + ly1,
+            w=lx2 - lx1,
+            h=ly2 - ly1,
+            cropped=region.cropped[ly1:ly2, lx1:lx2].copy(),
+            mask=layer_mask[ly1:ly2, lx1:lx2].copy(),
+        )
+        out.extend(_split_region_for_ocr(layer_region, _allow_style_split=False))
+    return out if len(out) >= 2 else None
+
+
+def _split_region_for_ocr(
+    region: TextRegion, *, _allow_style_split: bool = True
+) -> list[TextRegion]:
     """
     Split a merged region into component-level OCR units.
 
@@ -4813,6 +4902,11 @@ def _split_region_for_ocr(region: TextRegion) -> list[TextRegion]:
         cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)),
         iterations=1,
     )
+
+    if _allow_style_split:
+        style_split = _split_mixed_hollow_and_solid_region(region, binary)
+        if style_split is not None:
+            return style_split
 
     contours, _ = cv2.findContours(binary, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     boxes: list[tuple[int, int, int, int]] = []
