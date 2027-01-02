@@ -2658,11 +2658,14 @@ def _white_outlined_dark_chain(
 
     # Use Lab chroma (not HSV saturation): near-black WebP pixels like
     # BGR=(0,0,2) have HSV S=255 despite being pure black (Lab chroma ~0.5).
+    # Keep white_halo strict (sat <= 18) and reuse it for outer_bg so pale
+    # skin/pastel art (sat ~20-44, e.g. kairoudou/4) counts as coloured art
+    # while flat cream backgrounds without a white halo (urakan/28) never pass.
     dark = (gray <= 95) & (chroma <= 25.0)
-    white_halo = (gray >= 205) & (sat <= 45)
+    white_halo = (gray >= 220) & (sat <= 18)
     max_g = cv2.dilate(gray, _ellipse(7))
     min_s = cv2.erode(sat, _ellipse(7))
-    has_white_halo = (max_g >= 205) & (min_s <= 45)
+    has_white_halo = (max_g >= 220) & (min_s <= 18)
     own_core = dark & (cv2.dilate(own.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0)
     if int(np.count_nonzero(own_core)) < 40:
         return None
@@ -3544,7 +3547,7 @@ def _drop_unmasked_sfx_lettering(
             gx1, gy1 = region.x + int(xs.min()), region.y + int(ys.min())
             gx2, gy2 = region.x + int(xs.max()) + 1, region.y + int(ys.max()) + 1
             glyph = ((gw * gh) / max(1, len(core))) ** 0.5
-            major = int(np.clip(round(0.70 * glyph), 24, 72))
+            major = int(np.clip(round(1.35 * glyph), 32, 110))
             minor = int(np.clip(round(0.40 * glyph), 14, 48))
             if gh >= gw:
                 ex1, ex2 = max(0, gx1 - minor), min(img_w, gx2 + minor)
@@ -3695,12 +3698,15 @@ def _drop_unmasked_sfx_lettering(
                     exp_hira = _to_hiragana(_reading_core(expanded.text))
                     shared = bool(set(masked_hira) & set(exp_hira))
                     grew = shared and len(exp_hira) > len(masked_hira)
+                    gained_choon = shared and (
+                        expanded.text.count("ー") > masked.text.count("ー")
+                    )
                     gained_dakuten = (
                         exp_hira != masked_hira
                         and exp_hira.translate(_DAKUTEN_BASE_HIRA)
                         == masked_hira.translate(_DAKUTEN_BASE_HIRA)
                     )
-                    if grew or gained_dakuten:
+                    if grew or gained_choon or gained_dakuten:
                         logger.debug(
                             "  Left lettering '%s' alone: expanded crop read '%s' (conf=%.2f) vs masked '%s'.",
                             unit.source_text[:40],
