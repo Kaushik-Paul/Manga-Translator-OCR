@@ -2939,10 +2939,194 @@ def _colored_lettering_ink_coverage(
     if total < _MIN_COLORED_LETTERING_INK_PIXELS:
         return None
     covered = int(np.count_nonzero(chained & own))
+    # If the matched colour does not even cover 10% of the unit's own mask,
+    # _lettering_ink_lab picked up coloured skin/art leaking through thin
+    # strokes (e.g. basaki/69's translucent はぁ ovals), not lettering ink.
+    if covered < max(12, int(round(0.10 * own_count))):
+        return None
     reach = max(3, int(round(_INK_STROKE_REACH * min(region.w, region.h))))
     near_own = cv2.dilate(own.astype(np.uint8), _ellipse(2 * reach + 1)) > 0
     reach_covered = int(np.count_nonzero(chained & near_own))
     return covered / total, reach_covered / total, total - reach_covered, False
+
+
+def _translucent_oval_interior(
+    image: np.ndarray | None, unit: RenderTextUnit
+) -> tuple[int, int, np.ndarray] | None:
+    """Return ``(wx1, wy1, interior_mask)`` when a high-confidence short kana
+    unit sits inside a faint closed thin-outline oval balloon.
+
+    Thin-outlined translucent breath/moan balloons (e.g. ``basaki/59``'s ``フーッ``
+    and ``basaki/69``'s ``はぁ``) are often missed by RT-DETR-v2 and have thin
+    strokes that trigger sparse-mask or sibling drop guards despite reading at
+    ``conf >= 0.95``.  Detects a compact closed thin-contrast perimeter around
+    the glyphs (clearing the unit's own mask so the text strokes don't fragment
+    the interior, and rejecting thick brush SFX).
+    """
+    if image is None or unit.bubble is not None:
+        return None
+    if unit.ocr_confidence is None or unit.ocr_confidence < 0.95:
+        return None
+    core = _reading_core(unit.source_text)
+    if not (1 <= len(core) <= 4) or not all(_is_kana_char(ch) for ch in core):
+        return None
+    r = unit.region
+    if r.mask is None or r.mask.shape[:2] != (r.h, r.w):
+        return None
+    ys, xs = np.nonzero(r.mask > 0)
+    if xs.size == 0:
+        return None
+    gx1, gy1 = int(r.x + xs.min()), int(r.y + ys.min())
+    gx2, gy2 = int(r.x + xs.max()) + 1, int(r.y + ys.max()) + 1
+    gw, gh = gx2 - gx1, gy2 - gy1
+    img_h, img_w = image.shape[:2]
+    max_oval = max(240, int(round(img_h * 0.16)))
+    if max(gw, gh) > max_oval:
+        return None
+    pad = max(36, int(round(0.75 * max(gw, gh))))
+    wx1, wy1 = max(0, gx1 - pad), max(0, gy1 - pad)
+    wx2, wy2 = min(img_w, gx2 + pad), min(img_h, gy2 + pad)
+    crop = image[wy1:wy2, wx1:wx2]
+    if crop.shape[0] < 32 or crop.shape[1] < 32:
+        return None
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    loc_med = cv2.medianBlur(gray, 9)
+    diff = np.abs(gray.astype(np.int16) - loc_med.astype(np.int16))
+    thin_edge = (diff >= 11).astype(np.uint8)
+    # Clear the unit's own text strokes so they do not break the oval interior,
+    # and require thin delicate handwriting (rejecting thick brush SFX like
+    # ぱんっ / ギシ that happen to sit inside art lines).
+    rx1, ry1 = max(wx1, r.x), max(wy1, r.y)
+    rx2, ry2 = min(wx2, r.x + r.w), min(wy2, r.y + r.h)
+    if rx2 > rx1 and ry2 > ry1:
+        own = (
+            r.mask[ry1 - r.y : ry2 - r.y, rx1 - r.x : rx2 - r.x] > 0
+        ).astype(np.uint8)
+        sub_gray = gray[ry1 - wy1 : ry2 - wy1, rx1 - wx1 : rx2 - wx1]
+        sub_dark = (sub_gray <= 115).astype(np.uint8)
+        if np.any(sub_dark & (own > 0)):
+            stroke_dist = cv2.distanceTransform(sub_dark, cv2.DIST_L2, 5)
+            vals = stroke_dist[(sub_dark > 0) & (own > 0)]
+            if vals.size >= 8 and (
+                float(np.percentile(vals, 90)) > 2.2 or float(vals.max()) > 2.8
+            ):
+                return None
+        own_dil = cv2.dilate(own, np.ones((3, 3), np.uint8)) > 0
+        thin_edge[ry1 - wy1 : ry2 - wy1, rx1 - wx1 : rx2 - wx1][own_dil] = 0
+
+    ch, cw = gray.shape
+    ring = cv2.dilate(thin_edge, _ellipse(5))
+    ff = (ring == 0).astype(np.uint8)
+    ff_mask = np.zeros((ch + 2, cw + 2), dtype=np.uint8)
+    for x in range(cw):
+        if ff[0, x]:
+            cv2.floodFill(ff, ff_mask, (x, 0), 2)
+        if ff[ch - 1, x]:
+            cv2.floodFill(ff, ff_mask, (x, ch - 1), 2)
+    for y in range(ch):
+        if ff[y, 0]:
+            cv2.floodFill(ff, ff_mask, (0, y), 2)
+        if ff[y, cw - 1]:
+            cv2.floodFill(ff, ff_mask, (cw - 1, y), 2)
+    enclosed = (ff == 1).astype(np.uint8)
+    contours, _ = cv2.findContours(enclosed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    cx = float(np.clip(round(float(xs.mean())) + r.x - wx1, 0, cw - 1))
+    cy = float(np.clip(round(float(ys.mean())) + r.y - wy1, 0, ch - 1))
+    best = None
+    for cnt in contours:
+        if cv2.pointPolygonTest(cnt, (cx, cy), False) >= 0:
+            best = cnt
+            break
+    if best is None:
+        return None
+    bx, by, bw, bh = cv2.boundingRect(best)
+    if (
+        bx <= 1
+        or by <= 1
+        or bx + bw >= cw - 1
+        or by + bh >= ch - 1
+        or max(bw, bh) > max_oval
+        or bw < max(24, int(gw * 0.7))
+        or bh < max(24, int(gh * 0.7))
+    ):
+        return None
+    area = cv2.contourArea(best)
+    hull_area = cv2.contourArea(cv2.convexHull(best))
+    fill_r = area / float(max(1, bw * bh))
+    solidity = area / float(max(1.0, hull_area))
+    if fill_r < 0.30 or solidity < 0.50:
+        return None
+    interior = np.zeros((ch, cw), dtype=np.uint8)
+    cv2.drawContours(interior, [best], -1, 255, thickness=-1)
+    return wx1, wy1, interior
+
+
+def _is_translucent_oval_balloon(
+    image: np.ndarray | None, unit: RenderTextUnit
+) -> bool:
+    """True when a high-confidence short kana unit sits inside a faint closed oval."""
+    return _translucent_oval_interior(image, unit) is not None
+
+
+def _complete_translucent_oval_mask(
+    image: np.ndarray, unit: RenderTextUnit, oval_info: tuple[int, int, np.ndarray]
+) -> None:
+    """Expand a sparse translucent oval unit's mask to cover all strokes inside the oval.
+
+    When ``comic-text-detector`` only masks one stroke of a wispy vertical
+    breath sound (e.g. ``basaki/59``'s ``フーッ`` at ``fill=0.09``), erasing only
+    ``region.mask`` leaves the unmasked ``フ`` / ``ッ`` behind under the English.
+    Filling in all thin dark strokes inside the eroded oval interior erases all
+    characters cleanly while preserving the oval's outline.
+    """
+    wx1, wy1, interior = oval_info
+    ch, cw = interior.shape[:2]
+    eroded = cv2.erode(interior, _ellipse(5)) > 0
+    if int(np.count_nonzero(eroded)) < 64:
+        return
+    gray = cv2.cvtColor(image[wy1 : wy1 + ch, wx1 : wx1 + cw], cv2.COLOR_BGR2GRAY)
+    loc_med = cv2.medianBlur(gray, 11)
+    dark_strokes = (
+        eroded
+        & ((loc_med.astype(np.int16) - gray.astype(np.int16)) >= 18)
+        & (gray <= 165)
+    )
+    if int(np.count_nonzero(dark_strokes)) < 20:
+        return
+    strokes_u8 = cv2.dilate(dark_strokes.astype(np.uint8), _ellipse(5)) * 255
+    # Merge with existing unit.region.mask in a shared bbox covering both.
+    r = unit.region
+    ys_s, xs_s = np.nonzero(strokes_u8 > 0)
+    if xs_s.size == 0:
+        return
+    sx1, sy1 = wx1 + int(xs_s.min()), wy1 + int(ys_s.min())
+    sx2, sy2 = wx1 + int(xs_s.max()) + 1, wy1 + int(ys_s.max()) + 1
+    img_h, img_w = image.shape[:2]
+    nx1 = max(0, min(r.x, sx1 - 4))
+    ny1 = max(0, min(r.y, sy1 - 4))
+    nx2 = min(img_w, max(r.x + r.w, sx2 + 4))
+    ny2 = min(img_h, max(r.y + r.h, sy2 + 4))
+    nw, nh = nx2 - nx1, ny2 - ny1
+    merged = np.zeros((nh, nw), dtype=np.uint8)
+    if r.mask is not None and r.mask.shape[:2] == (r.h, r.w):
+        merged[r.y - ny1 : r.y - ny1 + r.h, r.x - nx1 : r.x - nx1 + r.w] = r.mask
+    ox1, oy1 = max(nx1, wx1), max(ny1, wy1)
+    ox2, oy2 = min(nx2, wx1 + cw), min(ny2, wy1 + ch)
+    if ox2 > ox1 and oy2 > oy1:
+        merged[oy1 - ny1 : oy2 - ny1, ox1 - nx1 : ox2 - nx1] = np.maximum(
+            merged[oy1 - ny1 : oy2 - ny1, ox1 - nx1 : ox2 - nx1],
+            strokes_u8[oy1 - wy1 : oy2 - wy1, ox1 - wx1 : ox2 - wx1],
+        )
+    new_region = TextRegion(
+        x=nx1,
+        y=ny1,
+        w=nw,
+        h=nh,
+        cropped=image[ny1:ny2, nx1:nx2].copy(),
+        mask=merged,
+    )
+    unit.region = new_region
+    unit.context_region = new_region
 
 
 def _drop_partial_colored_lettering(
@@ -2999,13 +3183,21 @@ def _drop_partial_colored_lettering(
                 ),
             )
             if any(_box_gap(unit.region, sib) <= max_gap for sib in siblings):
-                logger.debug(
-                    "  Left lettering '%s' alone: split from a region with an "
-                    "adjacent unsure sibling.",
-                    unit.source_text[:40],
-                )
-                dropped += 1
-                continue
+                if _is_translucent_oval_balloon(image, unit):
+                    logger.debug(
+                        "  Kept translucent oval balloon '%s' (conf=%.2f) despite "
+                        "adjacent unsure sibling.",
+                        unit.source_text[:40],
+                        unit.ocr_confidence or 0.0,
+                    )
+                else:
+                    logger.debug(
+                        "  Left lettering '%s' alone: split from a region with an "
+                        "adjacent unsure sibling.",
+                        unit.source_text[:40],
+                    )
+                    dropped += 1
+                    continue
         after_siblings.append(unit)
 
     active_regions = [u.region for u in after_siblings]
@@ -3013,7 +3205,7 @@ def _drop_partial_colored_lettering(
     kept: list[RenderTextUnit] = []
     for unit in after_siblings:
         core = _reading_core(unit.source_text)
-        if unit.bubble is not None or not core:
+        if unit.bubble is not None or not core or _is_translucent_oval_balloon(image, unit):
             kept.append(unit)
             continue
         siblings = (
@@ -3032,7 +3224,12 @@ def _drop_partial_colored_lettering(
         )
         if coverage is not None:
             mask_cov, reach_cov, beyond_px, is_hollow = coverage
-            if (
+            compact_completable = (
+                mask_cov >= 0.35
+                and reach_cov >= 0.82
+                and beyond_px < 450
+            )
+            if not compact_completable and (
                 (
                     mask_cov < _MIN_COLORED_LETTERING_MASK_COVERAGE
                     and reach_cov < _MIN_COLORED_LETTERING_REACH_COVERAGE
@@ -3125,6 +3322,17 @@ def _drop_unmasked_sfx_lettering(
         mask_px = int(xs.size)
         fill = mask_px / float(max(1, gw * gh))
         if fill < _SPARSE_SFX_MAX_FILL and mask_px < _SPARSE_SFX_MAX_MASK_PIXELS:
+            oval_info = _translucent_oval_interior(image, unit)
+            if oval_info is not None and image is not None:
+                _complete_translucent_oval_mask(image, unit, oval_info)
+                logger.debug(
+                    "  Kept translucent oval balloon '%s' (conf=%.2f, fill=%.2f, px=%d).",
+                    unit.source_text[:40],
+                    unit.ocr_confidence or 0.0,
+                    fill,
+                    mask_px,
+                )
+                continue
             logger.debug(
                 "  Left lettering '%s' alone: sparse mask (fill=%.2f, px=%d).",
                 unit.source_text[:40],
