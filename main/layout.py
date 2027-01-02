@@ -550,6 +550,7 @@ def group_text_by_bubbles(
         (page_h, page_w),
         image,
         binary,
+        candidate_is_model=candidate_is_model,
     )
 
     # --- 2c. demote background fills that swallow a boxed balloon fill ---
@@ -1581,6 +1582,7 @@ def _apply_bubble_boxes(
     page_shape: tuple[int, int],
     image: NDArray | None = None,
     text_binary: NDArray | None = None,
+    candidate_is_model: list[bool] | None = None,
 ) -> tuple[set[int], set[int]]:
     """Use detected balloon boxes where the flood fill fails or merges.
 
@@ -1879,6 +1881,24 @@ def _apply_bubble_boxes(
                     if dx * dx + dy * dy <= 1.0:
                         comp_fill[c] = box_fill(box_idx)
             else:
+                # A residual mask-only glyph (not part of any YOLO text block)
+                # sitting in the empty corner outside a balloon box's ellipse
+                # belongs to adjacent art/SFX (e.g. kairoudou/54's ゅ of
+                # どちゅっ♡ at ell_d2=1.76 outside ううっ 出る！), not the balloon.
+                bi_c = int(comp_block[c])
+                is_residual = (
+                    candidate_is_model is not None
+                    and 0 <= bi_c < len(candidate_is_model)
+                    and not candidate_is_model[bi_c]
+                )
+                if is_residual:
+                    b = boxes[box_idx]
+                    ccx = stats[c, cv2.CC_STAT_LEFT] + stats[c, cv2.CC_STAT_WIDTH] / 2.0
+                    ccy = stats[c, cv2.CC_STAT_TOP] + stats[c, cv2.CC_STAT_HEIGHT] / 2.0
+                    dx = (ccx - (b.x1 + b.x2) / 2.0) / max(1.0, b.w / 2.0)
+                    dy = (ccy - (b.y1 + b.y2) / 2.0) / max(1.0, b.h / 2.0)
+                    if dx * dx + dy * dy > 1.05:
+                        continue
                 comp_fill[c] = box_fill(box_idx)
     for f in split_fills:
         all_fills[f].valid = False
