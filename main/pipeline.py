@@ -600,7 +600,7 @@ def finish_page(
     for unit_idx, (unit, should_inpaint) in enumerate(zip(units, inpaintable_unit_mask)):
         if not should_inpaint:
             continue
-        region = unit.region
+        region = _expand_balloon_erase_region(image, unit, units)
         clip = _bubble_clip_for_region(unit.bubble, region, image)
         balloon_telea_windows: list[tuple[int, int, np.ndarray]] = []
         for part_clip in _clip_per_balloon_part(unit.bubble, region, clip):
@@ -7208,6 +7208,149 @@ def _cuts_a_word_short(original: str, rewrite: str) -> bool:
         ):
             return True
     return False
+
+
+def _expand_balloon_erase_region(
+    image: np.ndarray, unit: RenderTextUnit, units: list[RenderTextUnit]
+) -> TextRegion:
+    """Return an erase-only region including unmasked isolated marks inside a confirmed balloon.
+
+    ``comic-text-detector`` occasionally misses long vertical elongation bars
+    (``basaki/74`` / ``basaki/44`` ``は――っ``) or trailing hearts in a second
+    lobe (``urakan/6`` ``パパーっ♡``).  Because art lines crossing see-through
+    balloons touch the balloon border, only dark ink components strictly inside
+    the eroded balloon interior (never touching its border or another unit) are
+    added to the erase mask.  ``unit.region`` itself is left untouched so font
+    sizing is unaffected.
+    """
+    r = unit.region
+    bubble = unit.bubble
+    if (
+        bubble is None
+        or not bubble.confirmed
+        or r.mask is None
+        or r.mask.shape[:2] != (r.h, r.w)
+        or bubble.mask.shape[:2] != (bubble.h, bubble.w)
+    ):
+        return r
+    eroded = cv2.erode(bubble.mask, _ellipse(9))
+    eroded_area = int(np.count_nonzero(eroded))
+    if eroded_area < 100:
+        return r
+
+    img_h, img_w = image.shape[:2]
+    bx, by, bw, bh = bubble.x, bubble.y, bubble.w, bubble.h
+    if bx < 0 or by < 0 or bx + bw > img_w or by + bh > img_h:
+        return r
+
+    own_in_b = np.zeros((bh, bw), dtype=np.uint8)
+    ox1, oy1 = max(bx, r.x), max(by, r.y)
+    ox2, oy2 = min(bx + bw, r.x + r.w), min(by + bh, r.y + r.h)
+    if ox2 > ox1 and oy2 > oy1:
+        own_in_b[oy1 - by : oy2 - by, ox1 - bx : ox2 - bx] = (
+            r.mask[oy1 - r.y : oy2 - r.y, ox1 - r.x : ox2 - r.x] > 0
+        ).astype(np.uint8) * 255
+    own_ys, own_xs = np.nonzero(own_in_b > 0)
+    if own_xs.size == 0:
+        return r
+    own_x1, own_x2 = int(own_xs.min()), int(own_xs.max())
+
+    other_in_b = np.zeros((bh, bw), dtype=np.uint8)
+    for other in units:
+        if other is unit:
+            continue
+        or_ = other.region
+        ix1, iy1 = max(bx, or_.x), max(by, or_.y)
+        ix2, iy2 = min(bx + bw, or_.x + or_.w), min(by + bh, or_.y + or_.h)
+        if ix2 <= ix1 or iy2 <= iy1:
+            continue
+        if or_.mask is not None and or_.mask.shape[:2] == (or_.h, or_.w):
+            sub = (or_.mask[iy1 - or_.y : iy2 - or_.y, ix1 - or_.x : ix2 - or_.x] > 0).astype(
+                np.uint8
+            )
+            other_in_b[iy1 - by : iy2 - by, ix1 - bx : ix2 - bx] |= sub * 255
+        else:
+            other_in_b[iy1 - by : iy2 - by, ix1 - bx : ix2 - bx] = 255
+    if cv2.countNonZero(other_in_b) > 0:
+        other_in_b = cv2.dilate(other_in_b, _ellipse(9))
+
+    crop = image[by : by + bh, bx : bx + bw]
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    own_dil = cv2.dilate(own_in_b, _ellipse(7)) > 0
+    bg_mask = (eroded > 0) & (~own_dil) & (other_in_b == 0)
+    bg_vals = gray[bg_mask]
+    if bg_vals.size < 40:
+        return r
+    p10, p50, p90 = (float(v) for v in np.percentile(bg_vals, [10, 50, 90]))
+    is_uniform_paper = len(bubble.parts) < 2 and p50 >= 205.0 and (p90 - p10) <= 30.0
+
+    if is_uniform_paper:
+        dark = (eroded > 0) & (gray <= p50 - 30.0)
+    else:
+        loc_med = cv2.medianBlur(gray, 15)
+        dark = (
+            (eroded > 0)
+            & ((loc_med.astype(np.int16) - gray.astype(np.int16)) >= 20)
+            & (gray <= 165)
+        )
+    if not np.any(dark):
+        return r
+
+    eroded_border = (eroded > 0) & (cv2.erode(eroded, np.ones((3, 3), np.uint8)) == 0)
+    stroke_dist = None if is_uniform_paper else cv2.distanceTransform(
+        dark.astype(np.uint8), cv2.DIST_L2, 5
+    )
+    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(
+        dark.astype(np.uint8), connectivity=8
+    )
+    extra = np.zeros((bh, bw), dtype=np.uint8)
+    for cid in range(1, num_labels):
+        area = int(stats[cid, cv2.CC_STAT_AREA])
+        if area < 10 or area > int(0.30 * eroded_area):
+            continue
+        comp = labels == cid
+        if not np.any(comp & ~own_dil):
+            continue
+        if np.any(comp & eroded_border) or np.any(comp & (other_in_b > 0)):
+            continue
+        if not is_uniform_paper:
+            cx1 = int(stats[cid, cv2.CC_STAT_LEFT])
+            cx2 = cx1 + int(stats[cid, cv2.CC_STAT_WIDTH]) - 1
+            if cx2 < own_x1 - 10 or cx1 > own_x2 + 10:
+                continue
+            assert stroke_dist is not None
+            if float(stroke_dist[comp].max()) > 3.5:
+                continue
+        extra[comp] = 255
+
+    if cv2.countNonZero(extra) == 0:
+        return r
+    extra_dil = cv2.dilate(extra, _ellipse(5))
+    ey_s, ex_s = np.nonzero(extra_dil > 0)
+    sx1, sy1 = bx + int(ex_s.min()), by + int(ey_s.min())
+    sx2, sy2 = bx + int(ex_s.max()) + 1, by + int(ey_s.max()) + 1
+    nx1 = max(0, min(r.x, sx1 - 2))
+    ny1 = max(0, min(r.y, sy1 - 2))
+    nx2 = min(img_w, max(r.x + r.w, sx2 + 2))
+    ny2 = min(img_h, max(r.y + r.h, sy2 + 2))
+    nw, nh = nx2 - nx1, ny2 - ny1
+    merged = np.zeros((nh, nw), dtype=np.uint8)
+    merged[r.y - ny1 : r.y - ny1 + r.h, r.x - nx1 : r.x - nx1 + r.w] = r.mask
+    ex_x1, ex_y1 = max(nx1, bx), max(ny1, by)
+    ex_x2, ex_y2 = min(nx2, bx + bw), min(ny2, by + bh)
+    if ex_x2 > ex_x1 and ex_y2 > ex_y1:
+        merged[ex_y1 - ny1 : ex_y2 - ny1, ex_x1 - nx1 : ex_x2 - nx1] = np.maximum(
+            merged[ex_y1 - ny1 : ex_y2 - ny1, ex_x1 - nx1 : ex_x2 - nx1],
+            extra_dil[ex_y1 - by : ex_y2 - by, ex_x1 - bx : ex_x2 - bx],
+        )
+    return TextRegion(
+        x=nx1,
+        y=ny1,
+        w=nw,
+        h=nh,
+        cropped=image[ny1:ny2, nx1:nx2].copy(),
+        mask=merged,
+    )
 
 
 def _bubble_clip_for_region(
