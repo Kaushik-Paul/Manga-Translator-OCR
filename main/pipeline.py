@@ -4046,6 +4046,7 @@ def _drop_unmasked_sfx_lettering(
        ``takemama/17``'s ``モ`` above ``ミモミ`` or ``hige/38``'s ``○`` beside ``ハンッ``.
     """
     candidates: list[tuple[int, RenderTextUnit, np.ndarray, np.ndarray | None, bool]] = []
+    kanji_candidates: list[tuple[int, RenderTextUnit, list[np.ndarray]]] = []
     drop_indices: set[int] = set()
     img_h, img_w = image.shape[:2] if image is not None else (0, 0)
     for idx, unit in enumerate(units):
@@ -4055,6 +4056,113 @@ def _drop_unmasked_sfx_lettering(
         if region.mask is None or region.mask.shape[:2] != (region.h, region.w):
             continue
         core = _reading_core(unit.source_text)
+        if (
+            image is not None
+            and len(core) == 1
+            and "\u4e00" <= core <= "\u9fff"
+        ):
+            ys_k, xs_k = np.nonzero(region.mask)
+            if xs_k.size == 0:
+                continue
+            gx1 = region.x + int(xs_k.min())
+            gy1 = region.y + int(ys_k.min())
+            gx2 = region.x + int(xs_k.max()) + 1
+            gy2 = region.y + int(ys_k.max()) + 1
+            gw_k, gh_k = gx2 - gx1, gy2 - gy1
+            if max(gw_k, gh_k) <= max(96, int(round(img_h * 0.08))):
+                span = max(gw_k, gh_k)
+                major_k = int(np.clip(round(2.5 * span), 80, 160))
+                minor_k = int(np.clip(round(0.55 * span), 16, 48))
+                crops_k: list[np.ndarray] = []
+                for dx_k, dy_k in ((minor_k, major_k), (major_k, minor_k)):
+                    ex1, ex2 = max(0, gx1 - dx_k), min(img_w, gx2 + dx_k)
+                    ey1, ey2 = max(0, gy1 - dy_k), min(img_h, gy2 + dy_k)
+                    if ex2 <= ex1 + gw_k and ey2 <= ey1 + gh_k:
+                        continue
+                    exp_k = image[ey1:ey2, ex1:ex2].copy()
+                    own_k = np.zeros((ey2 - ey1, ex2 - ex1), dtype=bool)
+                    rx1, ry1 = max(ex1, region.x), max(ey1, region.y)
+                    rx2 = min(ex2, region.x + region.w)
+                    ry2 = min(ey2, region.y + region.h)
+                    if rx2 > rx1 and ry2 > ry1:
+                        own_k[ry1 - ey1 : ry2 - ey1, rx1 - ex1 : rx2 - ex1] = (
+                            region.mask[
+                                ry1 - region.y : ry2 - region.y,
+                                rx1 - region.x : rx2 - region.x,
+                            ]
+                            > 0
+                        )
+                    own_cnt_k = max(1, int(np.count_nonzero(own_k)))
+                    foreign_k = np.zeros((ey2 - ey1, ex2 - ex1), dtype=bool)
+                    for other_u in units:
+                        if other_u is unit or other_u.bubble is None:
+                            continue
+                        ob = other_u.bubble
+                        ox1, oy1 = max(ex1, ob.x), max(ey1, ob.y)
+                        ox2, oy2 = min(ex2, ob.x + ob.w), min(ey2, ob.y + ob.h)
+                        if ox2 > ox1 and oy2 > oy1:
+                            foreign_k[oy1 - ey1 : oy2 - ey1, ox1 - ex1 : ox2 - ex1] |= (
+                                ob.mask[
+                                    oy1 - ob.y : oy2 - ob.y, ox1 - ob.x : ox2 - ob.x
+                                ]
+                                > 0
+                            )
+                    if all_ocr_regions:
+                        for _, other_r in all_ocr_regions:
+                            if other_r.mask is None or other_r.mask.shape[:2] != (
+                                other_r.h,
+                                other_r.w,
+                            ):
+                                continue
+                            ox1, oy1 = max(ex1, other_r.x), max(ey1, other_r.y)
+                            ox2 = min(ex2, other_r.x + other_r.w)
+                            oy2 = min(ey2, other_r.y + other_r.h)
+                            if ox2 <= ox1 or oy2 <= oy1:
+                                continue
+                            om = (
+                                other_r.mask[
+                                    oy1 - other_r.y : oy2 - other_r.y,
+                                    ox1 - other_r.x : ox2 - other_r.x,
+                                ]
+                                > 0
+                            )
+                            oc = int(np.count_nonzero(om))
+                            if oc == 0:
+                                continue
+                            ov = int(
+                                np.count_nonzero(
+                                    om
+                                    & own_k[
+                                        oy1 - ey1 : oy2 - ey1, ox1 - ex1 : ox2 - ex1
+                                    ]
+                                )
+                            )
+                            if ov >= 0.5 * min(oc, own_cnt_k):
+                                continue
+                            foreign_k[oy1 - ey1 : oy2 - ey1, ox1 - ex1 : ox2 - ex1] |= om
+                    foreign_k &= ~own_k
+                    if np.any(foreign_k):
+                        fill_bgr = np.median(
+                            exp_k[~foreign_k].reshape(-1, 3), axis=0
+                        ).astype(np.uint8) if np.any(~foreign_k) else np.array([255, 255, 255], dtype=np.uint8)
+                        exp_k[
+                            cv2.dilate(
+                                foreign_k.astype(np.uint8), np.ones((7, 7), np.uint8)
+                            )
+                            > 0
+                        ] = fill_bgr
+                    exp_gray_k = cv2.cvtColor(exp_k, cv2.COLOR_BGR2GRAY)
+                    strip_k = ~(
+                        cv2.dilate(own_k.astype(np.uint8), np.ones((11, 11), np.uint8))
+                        > 0
+                    )
+                    med_g = int(np.median(exp_gray_k))
+                    contrast_k = np.abs(exp_gray_k.astype(np.int16) - med_g) >= 45
+                    if int(np.count_nonzero(strip_k & contrast_k)) >= 25:
+                        crops_k.append(exp_k)
+                if crops_k:
+                    kanji_candidates.append((idx, unit, crops_k))
+            continue
         if not (_MASKED_SFX_MIN_CHARS <= len(core) <= _MASKED_SFX_MAX_CHARS):
             continue
         if not all(_is_kana_char(ch) for ch in core):
@@ -4218,10 +4326,11 @@ def _drop_unmasked_sfx_lettering(
 
         candidates.append((idx, unit, masked_crop, expanded_crop, completable))
 
-    if candidates:
+    if candidates or kanji_candidates:
         ocr_items: list[tuple[np.ndarray, np.ndarray | None]] = []
         masked_pos: list[int] = []
         expanded_pos: list[int | None] = []
+        kanji_pos: list[list[int]] = []
         for _, unit, masked_crop, expanded_crop, _ in candidates:
             masked_pos.append(len(ocr_items))
             ocr_items.append((masked_crop, unit.region.mask))
@@ -4230,6 +4339,12 @@ def _drop_unmasked_sfx_lettering(
                 ocr_items.append((expanded_crop, None))
             else:
                 expanded_pos.append(None)
+        for _, _unit, crops_k in kanji_candidates:
+            positions: list[int] = []
+            for crop_k in crops_k:
+                positions.append(len(ocr_items))
+                ocr_items.append((crop_k, None))
+            kanji_pos.append(positions)
 
         if hasattr(ocr_engine, "extract_readings_batch"):
             readings = ocr_engine.extract_readings_batch(ocr_items)
@@ -4245,6 +4360,27 @@ def _drop_unmasked_sfx_lettering(
                     )
             else:
                 readings = [ocr_engine.extract_reading(ocr_items[0][0], ocr_items[0][1])]
+
+        for ki, (idx, unit, _crops_k) in enumerate(kanji_candidates):
+            base_kanji = _reading_core(unit.source_text)
+            for pos in kanji_pos[ki]:
+                expanded = readings[pos]
+                if (
+                    expanded.error
+                    or expanded.confidence is None
+                    or expanded.confidence < 0.70
+                ):
+                    continue
+                exp_core = _reading_core(expanded.text)
+                if len(exp_core) >= 2 and base_kanji in exp_core:
+                    logger.debug(
+                        "  Left isolated kanji '%s' alone: expanded crop read '%s' (conf=%.2f).",
+                        unit.source_text[:40],
+                        expanded.text[:40],
+                        expanded.confidence,
+                    )
+                    drop_indices.add(idx)
+                    break
 
         for ci, (idx, unit, _crop, _exp_crop, completable) in enumerate(candidates):
             masked = readings[masked_pos[ci]]
