@@ -3063,6 +3063,38 @@ def _white_outlined_dark_chain(
     return chained, own, white_halo
 
 
+def _complete_near_chain_components(
+    chained: np.ndarray,
+    near: np.ndarray,
+    own: np.ndarray,
+    foreign: np.ndarray,
+    max_comp_dim: int,
+) -> np.ndarray:
+    """Keep chained strokes in ``near`` plus whole compact components touching ``near``.
+
+    Prevents the circular ``near`` boundary from slicing a trailing mark (such
+    as a white-outlined ``♡`` right below ``しゅこ`` on ``kairoudou/10``) in
+    half and leaving its lower curve behind.
+    """
+    extra = chained & near & ~own
+    if not np.any(extra):
+        return extra
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(
+        chained.astype(np.uint8), connectivity=8
+    )
+    out = extra.copy()
+    for c in range(1, n):
+        cw = int(stats[c, cv2.CC_STAT_WIDTH])
+        ch = int(stats[c, cv2.CC_STAT_HEIGHT])
+        if max(cw, ch) > max_comp_dim:
+            continue
+        comp = labels == c
+        if not np.any(comp & extra) or np.any(comp & foreign):
+            continue
+        out |= comp & ~own
+    return out
+
+
 def _lettering_ink_strokes(
     image: np.ndarray,
     unit: RenderTextUnit,
@@ -3081,18 +3113,26 @@ def _lettering_ink_strokes(
         return None
     img_h, img_w = image.shape[:2]
     ink = _lettering_ink_lab(image, unit)
-    is_chromatic = (
-        ink is not None
-        and float(np.hypot(ink[1] - 128.0, ink[2] - 128.0)) >= _LETTERING_MIN_CHROMA
+    ink_chroma = (
+        float(np.hypot(ink[1] - 128.0, ink[2] - 128.0)) if ink is not None else 0.0
     )
+    is_chromatic = ink_chroma >= _LETTERING_MIN_CHROMA
+    is_pastel_chromatic = (not is_chromatic) and ink_chroma >= 18.0
     reach = (
         max(6, int(round(_INK_STROKE_REACH * min(region.w, region.h))))
         if is_chromatic
+        else max(8, int(round(0.38 * min(region.w, region.h))))
+        if is_pastel_chromatic
         else max(12, min(80, int(round(0.55 * min(region.w, region.h)))))
     )
-    x1, y1 = max(0, region.x - reach), max(0, region.y - reach)
-    x2 = min(img_w, region.x + region.w + reach)
-    y2 = min(img_h, region.y + region.h + reach)
+    win_pad = (
+        reach
+        if (is_chromatic or is_pastel_chromatic)
+        else max(reach, min(110, int(round(0.75 * max(region.w, region.h)))))
+    )
+    x1, y1 = max(0, region.x - win_pad), max(0, region.y - win_pad)
+    x2 = min(img_w, region.x + region.w + win_pad)
+    y2 = min(img_h, region.y + region.h + win_pad)
     local = np.zeros((y2 - y1, x2 - x1), dtype=np.uint8)
     rx1, ry1 = max(region.x, 0), max(region.y, 0)
     rx2, ry2 = min(region.x + region.w, img_w), min(region.y + region.h, img_h)
@@ -3104,6 +3144,10 @@ def _lettering_ink_strokes(
     if all_units:
         for other in all_units:
             if other is unit or other.region.mask is None:
+                continue
+            # Do not protect standalone symbol-only units (e.g. a trailing ♡
+            # that will be filtered as non-renderable) as foreign obstacles.
+            if not _reading_core(other.source_text):
                 continue
             or_ = other.region
             if or_.mask.shape[:2] != (or_.h, or_.w):
@@ -3117,26 +3161,41 @@ def _lettering_ink_strokes(
     foreign &= ~own
     near = cv2.dilate((local > 0).astype(np.uint8), _ellipse(2 * reach + 1)) > 0
 
-    if is_chromatic and ink is not None:
+    if (is_chromatic or is_pastel_chromatic) and ink is not None:
         lab = cv2.cvtColor(image[y1:y2, x1:x2], cv2.COLOR_BGR2Lab).astype(np.float32)
-        close = np.linalg.norm(lab - ink, axis=2) < _INK_STROKE_MAX_DIFF
-        strokes = (near & close).astype(np.uint8) * 255
-        if np.any(foreign):
-            n, labels = cv2.connectedComponents(strokes, connectivity=8)
-            for c in range(1, n):
-                piece = labels == c
-                if np.count_nonzero(piece & foreign) > np.count_nonzero(piece & own):
-                    strokes[piece] = 0
-        if not np.any(strokes):
-            return None
-        # Their anti-aliased edges and glow too: LaMa continues any ink left at
-        # the mask edge.
-        return x1, y1, cv2.dilate(strokes, _ellipse(9))
+        if is_pastel_chromatic:
+            bg_mask = ~(cv2.dilate(local, _ellipse(9)) > 0)
+            if int(np.count_nonzero(bg_mask)) < 40:
+                is_pastel_chromatic = False
+            else:
+                bg_lab = np.median(lab[bg_mask], axis=0)
+                bg_chroma = float(np.hypot(bg_lab[1] - 128.0, bg_lab[2] - 128.0))
+                bg_dist = float(np.linalg.norm(bg_lab - ink))
+                if bg_chroma > 12.0 or bg_dist < 28.0:
+                    is_pastel_chromatic = False
+        if is_chromatic or is_pastel_chromatic:
+            max_diff = _INK_STROKE_MAX_DIFF if is_chromatic else 22.0
+            close = np.linalg.norm(lab - ink, axis=2) < max_diff
+            strokes = (near & close).astype(np.uint8) * 255
+            if np.any(foreign):
+                n, labels = cv2.connectedComponents(strokes, connectivity=8)
+                for c in range(1, n):
+                    piece = labels == c
+                    if np.count_nonzero(piece & foreign) > np.count_nonzero(piece & own):
+                        strokes[piece] = 0
+            if not np.any(strokes):
+                return None
+            # Their anti-aliased edges and glow too: LaMa continues any ink left at
+            # the mask edge.
+            return x1, y1, cv2.dilate(strokes, _ellipse(9))
 
+    max_comp_dim = max(80, int(round(1.5 * min(region.w, region.h))))
     hollow = _hollow_white_lettering_chain(image, unit, foreign, (x1, y1, x2, y2))
     if hollow is not None:
         chained, _, dark_outline = hollow
-        extra = chained & near & ~own
+        extra = _complete_near_chain_components(
+            chained, near, own, foreign, max_comp_dim
+        )
         if not np.any(extra):
             return None
         extra_u8 = extra.astype(np.uint8) * 255
@@ -3150,7 +3209,9 @@ def _lettering_ink_strokes(
     if chain is None:
         return None
     chained, _, white_halo = chain
-    extra = chained & near & ~own
+    extra = _complete_near_chain_components(
+        chained, near, own, foreign, max_comp_dim
+    )
     if not np.any(extra):
         return None
     extra_u8 = extra.astype(np.uint8) * 255
@@ -3835,8 +3896,12 @@ def _drop_unmasked_sfx_lettering(
             drop_indices.add(idx)
             continue
         # Check whether _lettering_ink_strokes can complete nearby dakuten/strokes
-        # (chromatic or white-outlined dark lettering).
+        # (chromatic or white-outlined dark lettering).  When a white-outlined
+        # unit still leaves substantial ink beyond stroke reach (e.g. urakan/21's
+        # small hollow ビュ with unmasked ーッ below it), still run the expanded
+        # crop check for whole missing kana/choon.
         completable = False
+        check_expanded_for_unreached = False
         if image is not None:
             ink = _lettering_ink_lab(image, unit)
             if ink is not None and (
@@ -3860,6 +3925,15 @@ def _drop_unmasked_sfx_lettering(
                     is not None
                 ):
                     completable = True
+                    cov = _colored_lettering_ink_coverage(
+                        image,
+                        unit,
+                        all_ocr_regions or [],
+                        active_regions=[u.region for u in units],
+                        active_bubbles=[u.bubble for u in units if u.bubble is not None],
+                    )
+                    if cov is not None and (cov[1] < 0.90 or cov[2] >= 120):
+                        check_expanded_for_unreached = True
 
         k = max(5, int(round(0.10 * min(gw, gh)))) | 1
         keep = cv2.dilate(
@@ -3870,7 +3944,7 @@ def _drop_unmasked_sfx_lettering(
         masked_crop[keep == 0] = 255
 
         expanded_crop: np.ndarray | None = None
-        if image is not None and not completable:
+        if image is not None and (not completable or check_expanded_for_unreached):
             gx1, gy1 = region.x + int(xs.min()), region.y + int(ys.min())
             gx2, gy2 = region.x + int(xs.max()) + 1, region.y + int(ys.max()) + 1
             glyph = ((gw * gh) / max(1, len(core))) ** 0.5
@@ -4029,7 +4103,8 @@ def _drop_unmasked_sfx_lettering(
                         expanded.text.count("ー") > masked.text.count("ー")
                     )
                     gained_dakuten = (
-                        exp_hira != masked_hira
+                        not completable
+                        and exp_hira != masked_hira
                         and exp_hira.translate(_DAKUTEN_BASE_HIRA)
                         == masked_hira.translate(_DAKUTEN_BASE_HIRA)
                     )
@@ -4129,8 +4204,45 @@ def _lettering_trailing_marks(
     if sx2 <= sx1 or sy2 <= sy1:
         return []
     marks = orphan_text[sy1:sy2, sx1:sx2].copy()
+    direct_dot_windows: list[tuple[int, int, np.ndarray]] = []
+    grow = max(3, int(round(glyph * _TRAILING_MARK_GROW)))
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * grow + 1, 2 * grow + 1))
+    end = gy2 if vertical else gx2
     for dots in dot_units:
         r = dots.region
+        if r.mask is None or r.mask.shape[:2] != (r.h, r.w):
+            continue
+        dys, dxs = np.nonzero(r.mask)
+        if dxs.size == 0:
+            continue
+        dx1, dy1 = r.x + int(dxs.min()), r.y + int(dys.min())
+        dx2, dy2 = r.x + int(dxs.max()) + 1, r.y + int(dys.max()) + 1
+        dw, dh = dx2 - dx1, dy2 - dy1
+        if max(dw, dh) <= min(60, int(round(glyph * 1.6))):
+            # Standalone symbol-only trailing mark (e.g. a ♡ right below tiny
+            # くちゅ on kairoudou/46): check it sits in the trailing lane and
+            # within reach, then erase it whole instead of rejecting it under
+            # the 0.7*glyph orphan-fragment cap.
+            d_near = dy1 if vertical else dx1
+            d_mid = (dx1 + dx2) * 0.5 if vertical else (dy1 + dy2) * 0.5
+            in_lane = (
+                (sx1 <= d_mid <= sx2)
+                if vertical
+                else (sy1 <= d_mid <= sy2)
+            )
+            if in_lane and -0.3 * glyph <= (d_near - end) <= max(reach, 24.0):
+                dot_grow = max(grow, 5)
+                dot_kernel = cv2.getStructuringElement(
+                    cv2.MORPH_ELLIPSE, (2 * dot_grow + 1, 2 * dot_grow + 1)
+                )
+                wx1, wy1 = max(0, dx1 - dot_grow), max(0, dy1 - dot_grow)
+                wx2, wy2 = min(page_w, dx2 + dot_grow), min(page_h, dy2 + dot_grow)
+                piece = np.zeros((wy2 - wy1, wx2 - wx1), dtype=np.uint8)
+                piece[dy1 - wy1 : dy2 - wy1, dx1 - wx1 : dx2 - wx1] = (
+                    r.mask[dy1 - r.y : dy2 - r.y, dx1 - r.x : dx2 - r.x] > 0
+                ).astype(np.uint8) * 255
+                direct_dot_windows.append((wx1, wy1, cv2.dilate(piece, dot_kernel)))
+                continue
         if max(r.w, r.h) > glyph * _TRAILING_DOT_UNIT_MAX_SHARE:
             continue
         x1, y1 = max(sx1, r.x), max(sy1, r.y)
@@ -4156,10 +4268,7 @@ def _lettering_trailing_marks(
         far = (sy1 + y + h) if vertical else (sx1 + x + w)
         pieces.append((near, far, k, x, y, w, h))
     pieces.sort()
-    end = gy2 if vertical else gx2
-    grow = max(3, int(round(glyph * _TRAILING_MARK_GROW)))
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * grow + 1, 2 * grow + 1))
-    windows: list[tuple[int, int, np.ndarray]] = []
+    windows: list[tuple[int, int, np.ndarray]] = list(direct_dot_windows)
     for near, far, k, x, y, w, h in pieces:
         if near - end > reach:
             break
