@@ -5739,7 +5739,15 @@ def _fit_text_in_bubble(
     )
     max_size = int(max(floor, min(max_font_size, page_h * 0.06)))
 
-    base_margin = float(np.clip(min(bw, bh) * 0.07, 3, 18))
+    # Use the balloon body's inscribed thickness (2 * max distance) so long
+    # speech tails don't inflate the margin; rectangular narration boxes have
+    # straight vertical borders and need a slimmer margin than curved ovals.
+    body_span = min(bw, bh, max(8, int(round(2.0 * float(dist.max())))))
+    fill_ratio = float(np.count_nonzero(inside)) / float(max(1, bw * bh))
+    if fill_ratio >= 0.82:
+        base_margin = float(np.clip(body_span * 0.04, 2.5, 10.0))
+    else:
+        base_margin = float(np.clip(body_span * 0.07, 3.0, 18.0))
     anchor: tuple[int, int] | None = None
     if text_center is not None:
         ax, ay = text_center[0] - bubble_x, text_center[1] - bubble_y
@@ -5782,6 +5790,12 @@ def _fit_text_in_bubble(
                 return font, stroke, layout
         return None
 
+    def _layout_height(fitted_tuple) -> int:
+        lines_f, _, _, lh_f = fitted_tuple[2]
+        sz = int(getattr(fitted_tuple[0], "size", 0))
+        gap_f = max(1, int(round(sz * 0.08)))
+        return len(lines_f) * lh_f + max(0, len(lines_f) - 1) * gap_f
+
     def _search_comfortable(text: str, *, split_hyphens: bool = False):
         narrow_face = _NARROW_DIALOGUE_FONT_PATH
         # The condensed face lacks glyphs the default face has ("~"), so it
@@ -5789,28 +5803,59 @@ def _fit_text_in_bubble(
         narrow_text = (
             " ".join(_sanitize_for_font(text, narrow_face).split()) if narrow_face else text
         )
-        for margin in (base_margin, base_margin * 0.5, 1.0):
+
+        def _fit_at_margin(margin: float):
             found = _attempt(
                 text, margin, range(max_size, floor - 1, -1), split_hyphens=split_hyphens
             )
-            if found is not None:
-                size = int(getattr(found[0], "size", 0))
-                if (
-                    narrow_face
-                    and narrow_face != font_file
-                    and size < floor * _NARROW_FACE_SMALL_FACTOR
-                ):
-                    # A long word bound by a narrow balloon's width: the
-                    # condensed face can be much bigger in the same room.
-                    wider = _attempt(
-                        narrow_text,
-                        margin,
-                        range(max_size, int(size * _NARROW_FACE_GAIN) - 1, -1),
-                        narrow_face,
-                        split_hyphens=split_hyphens,
+            if found is None:
+                return None
+            size = int(getattr(found[0], "size", 0))
+            if narrow_face and narrow_face != font_file:
+                n_lines = len(found[2][0])
+                total_h = _layout_height(found)
+                width_bound_short = (
+                    n_lines <= 3
+                    and total_h < bh * 0.42
+                    and size <= max_size * 0.75
+                    and size < floor * 2.2
+                )
+                if size < floor * _NARROW_FACE_SMALL_FACTOR or width_bound_short:
+                    min_gain = (
+                        max(size + 3, int(round(size * _NARROW_FACE_GAIN)))
+                        if width_bound_short and size >= floor * _NARROW_FACE_SMALL_FACTOR
+                        else int(size * _NARROW_FACE_GAIN)
                     )
-                    if wider is not None:
-                        return wider
+                    if min_gain <= max_size:
+                        wider = _attempt(
+                            narrow_text,
+                            margin,
+                            range(max_size, min_gain - 1, -1),
+                            narrow_face,
+                            split_hyphens=split_hyphens,
+                        )
+                        if wider is not None:
+                            return wider
+            return found
+
+        first = _fit_at_margin(base_margin)
+        if first is not None:
+            size = int(getattr(first[0], "size", 0))
+            cramped = size < max_size and (
+                size < floor * 1.6
+                or (len(first[2][0]) <= 3 and _layout_height(first) < bh * 0.45)
+            )
+            if cramped:
+                tighter = _fit_at_margin(max(2.0, base_margin * 0.5))
+                if tighter is not None:
+                    t_size = int(getattr(tighter[0], "size", 0))
+                    if t_size >= max(size + 2, int(round(size * 1.12))):
+                        return tighter
+            return first
+
+        for margin in (base_margin * 0.5, 1.0):
+            found = _fit_at_margin(margin)
+            if found is not None:
                 return found
         if narrow_face and narrow_face != font_file:
             # Narrow balloons: a condensed lettering face keeps the text at a
