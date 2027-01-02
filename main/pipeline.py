@@ -624,7 +624,9 @@ def finish_page(
                 # Marks the unit's region missed (the dots after an SFX)
                 # are rebuilt by LaMa with it; the layout never sees them.
                 windows = [window] + _lettering_trailing_marks(orphan_text, unit, dot_units)
-                strokes = _lettering_ink_strokes(image, unit, units)
+                strokes = _lettering_ink_strokes(
+                    image, unit, units, prepared.preserved_regions
+                )
                 if strokes is not None:
                     windows.append(strokes)
                 lettering_windows[unit_idx] = windows
@@ -3152,6 +3154,7 @@ def _lettering_ink_strokes(
     image: np.ndarray,
     unit: RenderTextUnit,
     all_units: list[RenderTextUnit] | None,
+    preserved_regions: list[TextRegion] | tuple[TextRegion, ...] = (),
 ) -> tuple[int, int, np.ndarray] | None:
     """LaMa window for missed strokes of coloured or white-outlined dark lettering.
 
@@ -3159,7 +3162,7 @@ def _lettering_ink_strokes(
     of red ニ; tabisaki/19: white-outlined black dakuten of ぐいっ).  Only
     chromatic ink or white-outlined dark brush lettering is completed so plain
     black art lines are never grabbed.  A stroke lying more on another unit's
-    mask than on this unit's is left alone.
+    mask or a preserved Japanese region than on this unit's is left alone.
     """
     region = unit.region
     if region.mask is None or region.mask.shape[:2] != (region.h, region.w):
@@ -3193,6 +3196,7 @@ def _lettering_ink_strokes(
         ry1 - region.y : ry2 - region.y, rx1 - region.x : rx2 - region.x
     ]
     own = local > 0
+    own_cnt = max(1, int(np.count_nonzero(own)))
     foreign = np.zeros((y2 - y1, x2 - x1), dtype=bool)
     if all_units:
         for other in all_units:
@@ -3211,6 +3215,33 @@ def _lettering_ink_strokes(
                 foreign[oy1 - y1 : oy2 - y1, ox1 - x1 : ox2 - x1] |= (
                     or_.mask[oy1 - or_.y : oy2 - or_.y, ox1 - or_.x : ox2 - or_.x] > 0
                 )
+    if preserved_regions:
+        # Protect intentionally preserved Japanese regions (unsure/partial SFX)
+        # so an adjacent unit's stroke completion never half-erases them (e.g.
+        # karamitsuku/75's ガッ…イクッ… beside 全く… or basaki/41's hollow ちゅぽ
+        # beside ガタ).
+        pres = np.zeros((y2 - y1, x2 - x1), dtype=np.uint8)
+        for pr in preserved_regions:
+            if pr.mask is None or pr.mask.shape[:2] != (pr.h, pr.w):
+                continue
+            ox1, oy1 = max(x1, pr.x), max(y1, pr.y)
+            ox2, oy2 = min(x2, pr.x + pr.w), min(y2, pr.y + pr.h)
+            if ox2 <= ox1 or oy2 <= oy1:
+                continue
+            pm = pr.mask[oy1 - pr.y : oy2 - pr.y, ox1 - pr.x : ox2 - pr.x] > 0
+            pcnt = int(np.count_nonzero(pm))
+            if pcnt == 0:
+                continue
+            ov = int(
+                np.count_nonzero(pm & own[oy1 - y1 : oy2 - y1, ox1 - x1 : ox2 - x1])
+            )
+            if ov >= 0.5 * min(pcnt, own_cnt):
+                continue
+            pres[oy1 - y1 : oy2 - y1, ox1 - x1 : ox2 - x1] |= (
+                pm.astype(np.uint8) * 255
+            )
+        if cv2.countNonZero(pres) > 0:
+            foreign |= cv2.dilate(pres, _ellipse(11)) > 0
     foreign &= ~own
     near = cv2.dilate((local > 0).astype(np.uint8), _ellipse(2 * reach + 1)) > 0
 
@@ -3240,7 +3271,22 @@ def _lettering_ink_strokes(
                 return None
             # Their anti-aliased edges and glow too: LaMa continues any ink left at
             # the mask edge.
-            return x1, y1, cv2.dilate(strokes, _ellipse(9))
+            dil = cv2.dilate(strokes, _ellipse(9))
+            dil[foreign] = 0
+            return (x1, y1, dil) if cv2.countNonZero(dil) > 0 else None
+
+    # White-outlined dark chaining targets brush SFX and short muted-chromatic
+    # calls (e.g. karamitsuku/185's 課長っ♡), not long typeset black dialogue
+    # over dark hair/art (e.g. karamitsuku/75's 全く…オンナって連中は…), where
+    # wide reach chains into dark hair and neighbouring art/SFX.
+    _, _, kanji_count, _ = _script_profile(unit.source_text)
+    core_len = len(_reading_core(unit.source_text))
+    if (
+        unit.style_hint != "sfx"
+        and ink_chroma < 15.0
+        and (kanji_count > 0 or core_len > 8)
+    ):
+        return None
 
     max_comp_dim = max(80, int(round(1.5 * min(region.w, region.h))))
     hollow = _hollow_white_lettering_chain(image, unit, foreign, (x1, y1, x2, y2))
@@ -3256,7 +3302,9 @@ def _lettering_ink_strokes(
         combined = ((extra | outline_add) & ~foreign).astype(np.uint8) * 255
         if not np.any(combined):
             return None
-        return x1, y1, cv2.dilate(combined, _ellipse(7))
+        dil = cv2.dilate(combined, _ellipse(7))
+        dil[foreign] = 0
+        return (x1, y1, dil) if cv2.countNonZero(dil) > 0 else None
 
     chain = _white_outlined_dark_chain(image, unit, foreign, (x1, y1, x2, y2))
     if chain is None:
@@ -3274,7 +3322,9 @@ def _lettering_ink_strokes(
     combined = ((extra | halo_add) & ~foreign).astype(np.uint8) * 255
     if not np.any(combined):
         return None
-    return x1, y1, cv2.dilate(combined, _ellipse(7))
+    dil = cv2.dilate(combined, _ellipse(7))
+    dil[foreign] = 0
+    return (x1, y1, dil) if cv2.countNonZero(dil) > 0 else None
 
 
 # Coloured lettering outside balloons whose detector mask covers under half of
