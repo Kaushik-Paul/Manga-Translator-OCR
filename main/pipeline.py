@@ -591,6 +591,8 @@ def finish_page(
     # Lettering on the art (no balloon) is also rebuilt with LaMa below.
     lettering_mask = np.zeros(result.shape[:2], dtype=np.uint8)
     lettering_windows: dict[int, list[tuple[int, int, np.ndarray]]] = {}
+    balloon_render_regions: dict[int, TextRegion] = {}
+    balloon_protruding: dict[int, tuple[int, int, np.ndarray]] = {}
     orphan_text = _orphan_text_mask(
         prepared.text_mask, units, prepared.preserved_regions
     )
@@ -628,14 +630,21 @@ def finish_page(
                 lettering_windows[unit_idx] = windows
                 for part in windows:
                     _paint_window(lettering_mask, part, 255)
-        elif balloon_telea_windows:
-            # A balloon erase that fell back to Telea (false-positive balloon
-            # over white-outlined SFX/art, thick brush text filling a balloon,
-            # or a translucent balloon over non-paper art) smears with radial
-            # Telea streaks; rebuild those pixels cleanly with LaMa instead.
-            lettering_windows[unit_idx] = balloon_telea_windows
-            for part in balloon_telea_windows:
-                _paint_window(lettering_mask, part, 255)
+        elif unit.bubble is not None:
+            protruding = _balloon_protruding_brush_window(image, unit, units)
+            if protruding is not None:
+                balloon_telea_windows.append(protruding)
+                balloon_protruding[unit_idx] = protruding
+                balloon_render_regions[unit_idx] = region
+            if balloon_telea_windows:
+                # A balloon erase that fell back to Telea (false-positive balloon
+                # over white-outlined SFX/art, thick brush text filling a balloon,
+                # or a translucent balloon over non-paper art), or thick brush
+                # lettering protruding out of a white shout balloon, is rebuilt
+                # cleanly with LaMa instead of Telea smears.
+                lettering_windows[unit_idx] = balloon_telea_windows
+                for part in balloon_telea_windows:
+                    _paint_window(lettering_mask, part, 255)
     # The renderers read the erased pixels to place text (flat surfaces,
     # balloon outlines), and LaMa's rebuilt art changes those decisions.  So
     # text is laid out on the OpenCV erase as before, and the LaMa pixels
@@ -674,16 +683,54 @@ def finish_page(
                     else np.maximum(avoid, prev_dilated)
                 )
             uses_lama_bg = unit_idx in lettering_windows and lettering_clean is not None
+            render_mask_b = bubble.mask
+            center_region = balloon_render_regions.get(unit_idx, unit.region)
+            if unit_idx in balloon_protruding and lettering_clean is not None:
+                px, py, pm = balloon_protruding[unit_idx]
+                ix1, iy1 = max(bubble.x, px), max(bubble.y, py)
+                ix2 = min(bubble.x + bubble.w, px + pm.shape[1])
+                iy2 = min(bubble.y + bubble.h, py + pm.shape[0])
+                if ix2 > ix1 and iy2 > iy1:
+                    filled_b = bubble.mask.copy()
+                    sub_p = pm[iy1 - py : iy2 - py, ix1 - px : ix2 - px] > 0
+                    clean_b = cv2.cvtColor(
+                        lettering_clean[
+                            bubble.y : bubble.y + bubble.h,
+                            bubble.x : bubble.x + bubble.w,
+                        ],
+                        cv2.COLOR_BGR2GRAY,
+                    )
+                    sub_white = (
+                        clean_b[
+                            iy1 - bubble.y : iy2 - bubble.y,
+                            ix1 - bubble.x : ix2 - bubble.x,
+                        ]
+                        >= 225
+                    )
+                    filled_b[
+                        iy1 - bubble.y : iy2 - bubble.y,
+                        ix1 - bubble.x : ix2 - bubble.x,
+                    ][sub_p & sub_white] = 255
+                    cnts, _ = cv2.findContours(
+                        filled_b, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+                    )
+                    closed_b = np.zeros_like(filled_b)
+                    cv2.drawContours(closed_b, cnts, -1, 255, cv2.FILLED)
+                    render_mask_b = np.where(
+                        (bubble.mask > 0) | ((closed_b > 0) & (clean_b >= 225)),
+                        255,
+                        0,
+                    ).astype(np.uint8)
             rendered_result, did_render = render_text_in_bubble(
                 result,
                 translated,
                 bubble.x,
                 bubble.y,
-                bubble.mask,
+                render_mask_b,
                 max_font_size=_balloon_font_cap(unit, bubble, image.shape[0]),
                 text_color=unit.text_color,
                 avoid_mask=avoid,
-                text_center=_region_glyph_center(unit.region),
+                text_center=_region_glyph_center(center_region),
                 min_stroke=2 if uses_lama_bg else 1,
                 bg_image=lettering_clean if uses_lama_bg else None,
             )
@@ -2958,7 +3005,8 @@ def _white_outlined_dark_chain(
     ink = _lettering_ink_lab(image, unit)
     if ink is None:
         return None
-    if float(np.hypot(ink[1] - 128.0, ink[2] - 128.0)) >= _LETTERING_MIN_CHROMA:
+    ink_chroma = float(np.hypot(ink[1] - 128.0, ink[2] - 128.0))
+    if ink_chroma >= _LETTERING_MIN_CHROMA:
         return None
     if float(ink[0]) > 95.0:
         return None
@@ -2988,7 +3036,12 @@ def _white_outlined_dark_chain(
     # Keep white_halo strict (sat <= 18) and reuse it for outer_bg so pale
     # skin/pastel art (sat ~20-44, e.g. kairoudou/4) counts as coloured art
     # while flat cream backgrounds without a white halo (urakan/28) never pass.
-    dark = (gray <= 95) & (chroma <= 25.0)
+    # For dark muted-chromatic white-outlined lettering (e.g. karamitsuku/185's
+    # dark olive-green 課長っ♡ with ink_chroma ~22), widen the dark chroma cap
+    # so the coloured stroke interior chains alongside its black outline.
+    max_dark_chroma = max(25.0, min(45.0, ink_chroma + 18.0))
+    max_dark_gray = 110 if ink_chroma >= 15.0 else 95
+    dark = (gray <= max_dark_gray) & (chroma <= max_dark_chroma)
     white_halo = (gray >= 220) & (sat <= 18)
     max_g = cv2.dilate(gray, _ellipse(7))
     min_s = cv2.erode(sat, _ellipse(7))
@@ -7751,7 +7804,16 @@ def _expand_balloon_erase_region(
     if bg_vals.size < 40:
         return r
     p10, p50, p90 = (float(v) for v in np.percentile(bg_vals, [10, 50, 90]))
-    is_uniform_paper = len(bubble.parts) < 2 and p50 >= 205.0 and (p90 - p10) <= 30.0
+    bright_paper_share = float(np.mean(bg_vals >= 225))
+    is_pure_white_paper = (
+        len(bubble.parts) < 2
+        and p50 >= 235.0
+        and p90 >= 245.0
+        and bright_paper_share >= 0.65
+    )
+    is_uniform_paper = (
+        len(bubble.parts) < 2 and p50 >= 205.0 and (p90 - p10) <= 30.0
+    ) or is_pure_white_paper
 
     if is_uniform_paper:
         dark = (eroded > 0) & (gray <= p50 - 30.0)
@@ -7766,9 +7828,17 @@ def _expand_balloon_erase_region(
         return r
 
     eroded_border = (eroded > 0) & (cv2.erode(eroded, np.ones((3, 3), np.uint8)) == 0)
-    stroke_dist = None if is_uniform_paper else cv2.distanceTransform(
-        dark.astype(np.uint8), cv2.DIST_L2, 5
+    stroke_dist = (
+        cv2.distanceTransform(dark.astype(np.uint8), cv2.DIST_L2, 5)
+        if (not is_uniform_paper or is_pure_white_paper)
+        else None
     )
+    has_white_halo: np.ndarray | None = None
+    if is_pure_white_paper:
+        sat = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)[:, :, 1]
+        has_white_halo = (cv2.dilate(gray, _ellipse(9)) >= 225) & (
+            cv2.erode(sat, _ellipse(9)) <= 18
+        )
     num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(
         dark.astype(np.uint8), connectivity=8
     )
@@ -7780,8 +7850,25 @@ def _expand_balloon_erase_region(
         comp = labels == cid
         if not np.any(comp & ~own_dil):
             continue
-        if np.any(comp & eroded_border) or np.any(comp & (other_in_b > 0)):
+        if np.any(comp & (other_in_b > 0)):
             continue
+        if np.any(comp & eroded_border):
+            # Thick jet-black brush lettering inside a pure white shout balloon
+            # (e.g. tabisaki/39's ひゃあああっ) can graze the balloon border
+            # where the flood fill wrapped around the strokes.  Include such a
+            # component only when it is genuinely jet-black thick brush ink
+            # framed by white paper/halo, never thin art lines or grey fills.
+            if not is_pure_white_paper or has_white_halo is None or stroke_dist is None:
+                continue
+            if float(np.median(gray[comp])) > 55.0:
+                continue
+            if float(stroke_dist[comp].max()) < 4.5:
+                continue
+            rim = (
+                cv2.dilate(comp.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+            ) & ~comp
+            if not np.any(rim) or float(np.mean(has_white_halo[rim])) < 0.72:
+                continue
         if not is_uniform_paper:
             cx1 = int(stats[cid, cv2.CC_STAT_LEFT])
             cx2 = cx1 + int(stats[cid, cv2.CC_STAT_WIDTH]) - 1
@@ -7820,6 +7907,156 @@ def _expand_balloon_erase_region(
         cropped=image[ny1:ny2, nx1:nx2].copy(),
         mask=merged,
     )
+
+
+def _balloon_protruding_brush_window(
+    image: np.ndarray, unit: RenderTextUnit, units: list[RenderTextUnit]
+) -> tuple[int, int, np.ndarray] | None:
+    """Return a LaMa window for white-haloed thick brush strokes protruding from a white shout balloon.
+
+    Oversized brush screams inside a confirmed white balloon (e.g.
+    ``tabisaki/39``'s ``ひゃあああっ``) can poke across the balloon's edge onto
+    coloured background art with a crisp white sticker halo.  Because
+    ``inpaint_text_region`` clips to ``bubble.mask``, those protruding strokes
+    stay behind unless rebuilt with LaMa.  Only jet-black thick brush strokes
+    (``stroke_dist.max() >= 4.5``) wrapped in a bright white halo and chained
+    directly to the balloon's own text are included, so ordinary art lines and
+    character hair touching a balloon are never touched.
+    """
+    r = unit.region
+    bubble = unit.bubble
+    if (
+        bubble is None
+        or not bubble.confirmed
+        or len(bubble.parts) >= 2
+        or r.mask is None
+        or r.mask.shape[:2] != (r.h, r.w)
+        or bubble.mask.shape[:2] != (bubble.h, bubble.w)
+    ):
+        return None
+    eroded = cv2.erode(bubble.mask, _ellipse(9))
+    bubble_area = int(np.count_nonzero(bubble.mask))
+    if int(np.count_nonzero(eroded)) < 100 or bubble_area < 200:
+        return None
+
+    img_h, img_w = image.shape[:2]
+    bx, by, bw, bh = bubble.x, bubble.y, bubble.w, bubble.h
+    if bx < 0 or by < 0 or bx + bw > img_w or by + bh > img_h:
+        return None
+
+    bcrop = image[by : by + bh, bx : bx + bw]
+    bgray = cv2.cvtColor(bcrop, cv2.COLOR_BGR2GRAY)
+    own_in_b = np.zeros((bh, bw), dtype=np.uint8)
+    ox1, oy1 = max(bx, r.x), max(by, r.y)
+    ox2, oy2 = min(bx + bw, r.x + r.w), min(by + bh, r.y + r.h)
+    if ox2 <= ox1 or oy2 <= oy1:
+        return None
+    own_in_b[oy1 - by : oy2 - by, ox1 - bx : ox2 - bx] = (
+        r.mask[oy1 - r.y : oy2 - r.y, ox1 - r.x : ox2 - r.x] > 0
+    ).astype(np.uint8) * 255
+    own_dark = (own_in_b > 0) & (bgray <= 85)
+    if int(np.count_nonzero(own_dark)) < 80:
+        return None
+    own_dist = cv2.distanceTransform(own_dark.astype(np.uint8), cv2.DIST_L2, 5)
+    if float(own_dist.max()) < 4.5:
+        return None
+
+    own_dil = cv2.dilate(own_in_b, _ellipse(7)) > 0
+    bg_vals = bgray[(eroded > 0) & (~own_dil)]
+    if bg_vals.size < 40:
+        return None
+    p50, p90 = (float(v) for v in np.percentile(bg_vals, [50, 90]))
+    if p50 < 235.0 or p90 < 245.0 or float(np.mean(bg_vals >= 225)) < 0.65:
+        return None
+
+    pad = min(140, max(60, int(round(0.45 * min(bw, bh)))))
+    wx1, wy1 = max(0, bx - pad), max(0, by - pad)
+    wx2, wy2 = min(img_w, bx + bw + pad), min(img_h, by + bh + pad)
+    win = image[wy1:wy2, wx1:wx2]
+    wgray = cv2.cvtColor(win, cv2.COLOR_BGR2GRAY)
+    wsat = cv2.cvtColor(win, cv2.COLOR_BGR2HSV)[:, :, 1]
+    wh, ww = wgray.shape
+
+    b_in_w = np.zeros((wh, ww), dtype=np.uint8)
+    b_in_w[by - wy1 : by - wy1 + bh, bx - wx1 : bx - wx1 + bw] = (
+        bubble.mask > 0
+    ).astype(np.uint8) * 255
+    b_near = cv2.dilate(b_in_w, _ellipse(9)) > 0
+
+    own_w = np.zeros((wh, ww), dtype=bool)
+    rx1, ry1 = max(wx1, r.x), max(wy1, r.y)
+    rx2, ry2 = min(wx2, r.x + r.w), min(wy2, r.y + r.h)
+    if rx2 > rx1 and ry2 > ry1:
+        own_w[ry1 - wy1 : ry2 - wy1, rx1 - wx1 : rx2 - wx1] = (
+            r.mask[ry1 - r.y : ry2 - r.y, rx1 - r.x : rx2 - r.x] > 0
+        )
+
+    other_w = np.zeros((wh, ww), dtype=bool)
+    for other in units:
+        if other is unit or other.region.mask is None:
+            continue
+        or_ = other.region
+        ix1, iy1 = max(wx1, or_.x), max(wy1, or_.y)
+        ix2, iy2 = min(wx2, or_.x + or_.w), min(wy2, or_.y + or_.h)
+        if ix2 > ix1 and iy2 > iy1 and or_.mask.shape[:2] == (or_.h, or_.w):
+            other_w[iy1 - wy1 : iy2 - wy1, ix1 - wx1 : ix2 - wx1] |= (
+                or_.mask[iy1 - or_.y : iy2 - or_.y, ix1 - or_.x : ix2 - or_.x] > 0
+            )
+    if np.any(other_w):
+        other_w = cv2.dilate(other_w.astype(np.uint8), _ellipse(9)) > 0
+
+    dark = wgray <= 85
+    white_halo = (wgray >= 225) & (wsat <= 18)
+    has_white_halo = (cv2.dilate(wgray, _ellipse(9)) >= 225) & (
+        cv2.erode(wsat, _ellipse(9)) <= 18
+    )
+    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(
+        dark.astype(np.uint8), connectivity=8
+    )
+    cand = np.zeros((wh, ww), dtype=np.uint8)
+    for cid in range(1, num_labels):
+        area = int(stats[cid, cv2.CC_STAT_AREA])
+        if area < 40 or area > int(0.35 * bubble_area):
+            continue
+        comp = labels == cid
+        if np.any(comp & other_w):
+            continue
+        in_b_px = int(np.count_nonzero(comp & b_near))
+        if in_b_px < 120 and in_b_px < int(0.25 * area):
+            continue
+        dmax = float(cv2.distanceTransform(comp.astype(np.uint8), cv2.DIST_L2, 5).max())
+        if dmax < 4.5:
+            continue
+        rim = (cv2.dilate(comp.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0) & ~comp
+        if not np.any(rim) or float(np.mean(has_white_halo[rim])) < 0.78:
+            continue
+        cand[comp] = 1
+
+    if not np.any(cand):
+        return None
+    gap = int(np.clip(round(0.25 * min(bw, bh)), 24, 65))
+    bridged = cv2.dilate(cand, _ellipse(2 * gap + 1))
+    _, lb = cv2.connectedComponents(bridged, connectivity=8)
+    seed = cv2.dilate(own_w.astype(np.uint8), _ellipse(9)) > 0
+    seed_ids = [int(i) for i in np.unique(lb[seed]) if i > 0]
+    if not seed_ids:
+        return None
+    chained = np.isin(lb, seed_ids) & (cand > 0)
+    protruding = chained & ~(b_in_w > 0)
+    if int(np.count_nonzero(protruding)) < 40:
+        return None
+    # Include the protruding strokes and their thin white sticker halo outside
+    # the balloon mask, plus a small overlap into the balloon border so LaMa
+    # blends the edge cleanly.
+    prot_u8 = protruding.astype(np.uint8) * 255
+    halo_out = white_halo & ~(b_in_w > 0) & (cv2.dilate(prot_u8, _ellipse(15)) > 0)
+    erase = (protruding | halo_out | (chained & (cv2.dilate(prot_u8, _ellipse(9)) > 0)))
+    erase &= ~other_w
+    mask = cv2.dilate(erase.astype(np.uint8) * 255, _ellipse(9))
+    mask[other_w] = 0
+    if cv2.countNonZero(mask) == 0:
+        return None
+    return wx1, wy1, mask
 
 
 def _bubble_clip_for_region(
