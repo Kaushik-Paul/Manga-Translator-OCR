@@ -2873,15 +2873,21 @@ def _hollow_white_lettering_chain(
         return None
 
     # Plain black text on a white B&W page has white everywhere outside the
-    # letters too; require coloured/shaded art outside the dark outlines.
+    # letters too, so normal hollow SFX require coloured/shaded art outside
+    # the dark outlines. Giant B&W hollow outline lettering (e.g. hige/33's
+    # パンッ with thick white interiors and thin black outlines) is allowed on
+    # white paper too, gated below on thick stroke interiors whose dark rims
+    # make up the masked ink (unlike text inside an unboxed speech balloon).
     own_u8 = own.astype(np.uint8)
     outer_bg = (
         (cv2.dilate(own_u8, _ellipse(33)) > 0)
         & ~(cv2.dilate(own_u8, _ellipse(15)) > 0)
         & ~dark
     )
-    if int(np.count_nonzero(outer_bg)) < 60 or float(np.mean(~white[outer_bg])) < 0.30:
-        return None
+    shaded_outer = (
+        int(np.count_nonzero(outer_bg)) >= 60
+        and float(np.mean(~white[outer_bg])) >= 0.30
+    )
 
     sh, sw = white.shape
     raw_gutter = _panel_gutter_barrier(win)
@@ -2899,6 +2905,8 @@ def _hollow_white_lettering_chain(
     # white rims (dw_p90 <= 2.0, << dd_p90).
     if dw_p90 < 2.5 or dw_p90 < 0.70 * dd_p90:
         return None
+    if not shaded_outer and (dw_p90 < 4.0 or dw_p90 < 1.8 * dd_p90):
+        return None
 
     n, labels, stats, _ = cv2.connectedComponentsWithStats(
         white.astype(np.uint8), connectivity=8
@@ -2908,8 +2916,10 @@ def _hollow_white_lettering_chain(
     # Confirm the masked white pixels actually sit inside closed dark-bounded
     # strokes (not an outer white halo whose outer rim touches coloured art)
     # and measure stroke half-width.
-    own_comp_dists: list[float] = []
+    own_comp_dists: list[tuple[float, int]] = []
     own_bounded_px = 0
+    own_max_comp_area = 0
+    own_rim_dark = np.zeros_like(white, dtype=bool)
     for c in range(1, n):
         cx, cy, cw, ch, area = (int(v) for v in stats[c])
         if area < 15:
@@ -2927,7 +2937,11 @@ def _hollow_white_lettering_chain(
             continue
         if float(np.mean(dark_near[rim])) >= 0.82:
             own_bounded_px += oh
-            own_comp_dists.append(p95)
+            own_comp_dists.append((p95, area))
+            own_max_comp_area = max(own_max_comp_area, area)
+            if not shaded_outer:
+                wide_rim = (cv2.dilate(piece.astype(np.uint8), _ellipse(5)) > 0) & ~piece
+                own_rim_dark |= wide_rim & dark
     if (
         not own_comp_dists
         or own_bounded_px < 0.55 * own_w_cnt
@@ -2935,9 +2949,15 @@ def _hollow_white_lettering_chain(
         or own_bounded_px < 0.18 * own_cnt
     ):
         return None
+    if not shaded_outer:
+        own_dil = cv2.dilate(own_u8, _ellipse(5)) > 0
+        rim_hits = int(np.count_nonzero(own_rim_dark & own_dil))
+        if own_max_comp_area < 1200 or rim_hits < 0.45 * own_d_cnt:
+            return None
 
-    p75_r = float(np.percentile(own_comp_dists, 75))
-    max_stroke_r = max(15.0, min(24.0, 2.1 * p75_r))
+    major_dists = [r for r, a in own_comp_dists if a >= 100]
+    p75_r = float(np.percentile(major_dists or [r for r, _ in own_comp_dists], 75))
+    max_stroke_r = max(15.0, min(32.0, 2.1 * p75_r))
 
     kept = np.zeros_like(white, dtype=np.uint8)
     for c in range(1, n):
