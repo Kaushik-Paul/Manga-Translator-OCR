@@ -760,14 +760,19 @@ def finish_page(
                     unit_idx=unit_idx,
                     renderable_unit_mask=renderable_unit_mask,
                 )
+                or (
+                    unit.bubble is None
+                    and effective_style == "sfx"
+                    and _render_crosses_panel_gutter(rendered_result, result, unit)
+                )
             )
             if collided:
-                # The render context let this translation bleed into a bubble
-                # or earlier translated text.  Retry anchored tightly to the
-                # unit's own OCR region so each translation stays clear.
+                # The render context let this translation bleed into a bubble,
+                # a panel border, or earlier translated text.  Retry anchored
+                # tightly to the unit's own OCR region so it stays clear.
                 logger.debug(
-                    "  Render for unit at (%d,%d) collided with earlier text or a balloon; "
-                    "retrying with tight region.",
+                    "  Render for unit at (%d,%d) collided with earlier text, "
+                    "a balloon, or a panel border; retrying with tight region.",
                     unit.region.x,
                     unit.region.y,
                 )
@@ -802,10 +807,49 @@ def finish_page(
                         unit_idx=unit_idx,
                         renderable_unit_mask=renderable_unit_mask,
                     )
+                    and not (
+                        unit.bubble is None
+                        and effective_style == "sfx"
+                        and _render_crosses_panel_gutter(retry_result, result, unit)
+                    )
                 ):
                     rendered_result = retry_result
                 else:
                     did_render = False
+            if (
+                not did_render
+                and collided
+                and unit.bubble is None
+                and effective_style == "sfx"
+                and any(ch.isalnum() for ch in translated)
+            ):
+                clamped_result, clamped_did_render = _render_panel_clamped_sfx(
+                    result=result,
+                    text=translated,
+                    unit=unit,
+                    units=units,
+                    unit_idx=unit_idx,
+                    renderable_unit_mask=renderable_unit_mask,
+                    rendered_pixel_mask=rendered_pixel_mask,
+                    bg_image=art_bg,
+                )
+                if (
+                    clamped_did_render
+                    and not _render_collides_with_previous(
+                        rendered_result=clamped_result,
+                        result=result,
+                        rendered_pixel_mask=rendered_pixel_mask,
+                    )
+                    and not _render_collides_with_balloons(
+                        rendered_result=clamped_result,
+                        result=result,
+                        unit=unit,
+                        units=units,
+                        unit_idx=unit_idx,
+                        renderable_unit_mask=renderable_unit_mask,
+                    )
+                ):
+                    rendered_result, did_render = clamped_result, True
             if (
                 not did_render
                 and unit.bubble is None
@@ -875,10 +919,17 @@ def finish_page(
                     max_font_size=_source_glyph_font_size(unit),
                     keep_all_words=keep_all,
                 )
-                if sfx_did_render and not _render_collides_with_previous(
-                    rendered_result=sfx_result,
-                    result=result,
-                    rendered_pixel_mask=rendered_pixel_mask,
+                if (
+                    sfx_did_render
+                    and not _render_collides_with_previous(
+                        rendered_result=sfx_result,
+                        result=result,
+                        rendered_pixel_mask=rendered_pixel_mask,
+                    )
+                    and not (
+                        unit.bubble is None
+                        and _render_crosses_panel_gutter(sfx_result, result, unit)
+                    )
                 ):
                     rendered_result, did_render = sfx_result, True
             allow_vertical_sfx = (
@@ -897,10 +948,14 @@ def finish_page(
                 vertical_result, vertical_did_render = _render_vertical_sfx(
                     result, translated, unit
                 )
-                if vertical_did_render and not _render_collides_with_previous(
-                    rendered_result=vertical_result,
-                    result=result,
-                    rendered_pixel_mask=rendered_pixel_mask,
+                if (
+                    vertical_did_render
+                    and not _render_collides_with_previous(
+                        rendered_result=vertical_result,
+                        result=result,
+                        rendered_pixel_mask=rendered_pixel_mask,
+                    )
+                    and not _render_crosses_panel_gutter(vertical_result, result, unit)
                 ):
                     rendered_result, did_render = vertical_result, True
             elif (
@@ -1816,18 +1871,323 @@ def _panel_gutter_barrier(crop: np.ndarray) -> np.ndarray | None:
     gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
     barrier = np.zeros((bh, bw), dtype=np.uint8)
     found = False
-    for mask in ((gray >= 245).astype(np.uint8), (gray <= 20).astype(np.uint8)):
+    for is_black, mask in (
+        (False, (gray >= 245).astype(np.uint8)),
+        (True, (gray <= 25).astype(np.uint8)),
+    ):
         count, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
         for c in range(1, count):
-            _, _, cw, ch, area = (int(v) for v in stats[c])
-            if (ch >= int(bh * 0.80) and area / max(1, ch) <= 18) or (
-                cw >= int(bw * 0.80) and area / max(1, cw) <= 18
-            ):
+            cx, cy, cw, ch, area = (int(v) for v in stats[c])
+            tall = ch >= int(bh * 0.72) and area / max(1, ch) <= 18
+            wide = cw >= int(bw * 0.72) and area / max(1, cw) <= 18
+            if tall or wide:
                 barrier[labels == c] = 1
                 found = True
+                # Extend crisp axis-aligned panel borders cleanly to the crop
+                # edge so a glyph touching one tip cannot bridge across.
+                if is_black and tall and cw <= 14:
+                    barrier[:, cx : cx + cw] = 1
+                if is_black and wide and ch <= 14:
+                    barrier[cy : cy + ch, :] = 1
+
+    # Also catch slanted or briefly interrupted double-lined white gutters
+    # (thin white strip flanked by black panel borders on both sides, e.g.
+    # basaki/69).
+    white = gray >= 240
+    black = (gray <= 45).astype(np.uint8)
+    left_k = np.zeros((1, 29), dtype=np.uint8)
+    left_k[0, :14] = 1
+    right_k = np.zeros((1, 29), dtype=np.uint8)
+    right_k[0, 15:] = 1
+    v_gutter = (
+        white
+        & (cv2.dilate(black, left_k) > 0)
+        & (cv2.dilate(black, right_k) > 0)
+    )
+    up_k = np.zeros((29, 1), dtype=np.uint8)
+    up_k[:14, 0] = 1
+    dn_k = np.zeros((29, 1), dtype=np.uint8)
+    dn_k[15:, 0] = 1
+    h_gutter = (
+        white
+        & (cv2.dilate(black, up_k) > 0)
+        & (cv2.dilate(black, dn_k) > 0)
+    )
+    for gmask, is_vert in ((v_gutter, True), (h_gutter, False)):
+        u8 = gmask.astype(np.uint8) * 255
+        if cv2.countNonZero(u8) < 40:
+            continue
+        span = bh if is_vert else bw
+        min_len = int(span * 0.50)
+        lines = cv2.HoughLinesP(
+            u8,
+            1,
+            np.pi / 180,
+            threshold=max(30, min_len // 2),
+            minLineLength=min_len,
+            maxLineGap=max(24, int(span * 0.18)),
+        )
+        if lines is None:
+            continue
+        for x1, y1, x2, y2 in lines[:, 0]:
+            dx, dy = abs(int(x2) - int(x1)), abs(int(y2) - int(y1))
+            if is_vert and dy >= int(bh * 0.65) and dx <= dy * 0.45:
+                slope = (int(x2) - int(x1)) / float(int(y2) - int(y1))
+                tx = int(round(int(x1) - slope * int(y1)))
+                bx = int(round(int(x1) + slope * (bh - 1 - int(y1))))
+                cv2.line(barrier, (tx, 0), (bx, bh - 1), 1, thickness=5)
+                found = True
+            elif not is_vert and dx >= int(bw * 0.65) and dy <= dx * 0.45:
+                slope = (int(y2) - int(y1)) / float(int(x2) - int(x1))
+                ly = int(round(int(y1) - slope * int(x1)))
+                ry = int(round(int(y1) + slope * (bw - 1 - int(x1))))
+                cv2.line(barrier, (0, ly), (bw - 1, ry), 1, thickness=5)
+                found = True
+
     if not found:
         return None
     return cv2.dilate(barrier, np.ones((11, 11), np.uint8))
+
+
+def _separated_by_panel_gutter(
+    image: np.ndarray, a: TextRegion, b: TextRegion
+) -> bool:
+    """Return True when two regions sit on opposite sides of a panel border."""
+    img_h, img_w = image.shape[:2]
+    pad = 24
+    wx1 = max(0, min(a.x, b.x) - pad)
+    wy1 = max(0, min(a.y, b.y) - pad)
+    wx2 = min(img_w, max(a.x + a.w, b.x + b.w) + pad)
+    wy2 = min(img_h, max(a.y + a.h, b.y + b.h) + pad)
+    gutter = _panel_gutter_barrier(image[wy1:wy2, wx1:wx2])
+    if gutter is None:
+        return False
+    free = (gutter == 0).astype(np.uint8)
+    _, labels = cv2.connectedComponents(free, connectivity=4)
+    wh, ww = free.shape
+
+    def _region_label(region: TextRegion) -> int:
+        center = _region_glyph_center(region)
+        if center is None:
+            center = (region.x + region.w // 2, region.y + region.h // 2)
+        lx = int(np.clip(center[0] - wx1, 0, ww - 1))
+        ly = int(np.clip(center[1] - wy1, 0, wh - 1))
+        if labels[ly, lx] > 0:
+            return int(labels[ly, lx])
+        if region.mask is not None and region.mask.shape[:2] == (region.h, region.w):
+            rx1, ry1 = max(wx1, region.x), max(wy1, region.y)
+            rx2, ry2 = min(wx2, region.x + region.w), min(wy2, region.y + region.h)
+            if rx2 > rx1 and ry2 > ry1:
+                own = (
+                    region.mask[
+                        ry1 - region.y : ry2 - region.y,
+                        rx1 - region.x : rx2 - region.x,
+                    ]
+                    > 0
+                )
+                vals = labels[ry1 - wy1 : ry2 - wy1, rx1 - wx1 : rx2 - wx1][own]
+                vals = vals[vals > 0]
+                if vals.size:
+                    counts = np.bincount(vals)
+                    return int(np.argmax(counts))
+        return 0
+
+    la = _region_label(a)
+    lb = _region_label(b)
+    return la > 0 and lb > 0 and la != lb
+
+
+def _render_crosses_panel_gutter(
+    rendered_result: np.ndarray,
+    result: np.ndarray,
+    unit: RenderTextUnit,
+) -> bool:
+    """Return True when a non-balloon render crosses a panel border.
+
+    Respects intentional artist cross-panel lettering: if the source glyphs
+    already put >= 25% of their pixels on both sides of the gutter, returns
+    False.
+    """
+    changed = np.any(rendered_result != result, axis=2)
+    ys, xs = np.nonzero(changed)
+    if xs.size == 0:
+        return False
+    page_h, page_w = result.shape[:2]
+    r = unit.region
+    bx1 = min(int(xs.min()), r.x)
+    by1 = min(int(ys.min()), r.y)
+    bx2 = max(int(xs.max()) + 1, r.x + r.w)
+    by2 = max(int(ys.max()) + 1, r.y + r.h)
+    pad = max(48, int(max(bx2 - bx1, by2 - by1) * 0.5))
+    wx1 = max(0, bx1 - pad)
+    wy1 = max(0, by1 - pad)
+    wx2 = min(page_w, bx2 + pad)
+    wy2 = min(page_h, by2 + pad)
+    gutter = _panel_gutter_barrier(result[wy1:wy2, wx1:wx2])
+    if gutter is None:
+        return False
+
+    free = (gutter == 0).astype(np.uint8)
+    _, labels = cv2.connectedComponents(free, connectivity=4)
+    wh, ww = free.shape
+
+    # Determine which side(s) of the gutter the source glyphs belong to.
+    own_mask = np.zeros((wh, ww), dtype=bool)
+    if r.mask is not None and r.mask.shape[:2] == (r.h, r.w):
+        rx1, ry1 = max(wx1, r.x), max(wy1, r.y)
+        rx2, ry2 = min(wx2, r.x + r.w), min(wy2, r.y + r.h)
+        if rx2 > rx1 and ry2 > ry1:
+            own_mask[ry1 - wy1 : ry2 - wy1, rx1 - wx1 : rx2 - wx1] = (
+                r.mask[
+                    ry1 - r.y : ry2 - r.y, rx1 - r.x : rx2 - r.x
+                ]
+                > 0
+            )
+    own_labels = labels[own_mask]
+    own_labels = own_labels[own_labels > 0]
+    if own_labels.size >= 20:
+        counts = np.bincount(own_labels)
+        own_comp = int(np.argmax(counts))
+        # Artist intentionally straddled the panel border with the source SFX.
+        if counts[own_comp] < 0.75 * own_labels.size:
+            return False
+    else:
+        center = _region_glyph_center(r) or (r.x + r.w // 2, r.y + r.h // 2)
+        lx = int(np.clip(center[0] - wx1, 0, ww - 1))
+        ly = int(np.clip(center[1] - wy1, 0, wh - 1))
+        own_comp = int(labels[ly, lx])
+        if own_comp == 0:
+            return False
+
+    local_changed = changed[wy1:wy2, wx1:wx2]
+    drawn_total = int(np.count_nonzero(local_changed))
+    if drawn_total == 0:
+        return False
+    drawn_labels = labels[local_changed]
+    other_side = int(np.count_nonzero((drawn_labels > 0) & (drawn_labels != own_comp)))
+    if other_side > 12:
+        return True
+    on_gutter = int(
+        np.count_nonzero(
+            local_changed
+            & (gutter > 0)
+            & ~(cv2.dilate(own_mask.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0)
+        )
+    )
+    return on_gutter > max(24, int(drawn_total * 0.08))
+
+
+def _render_panel_clamped_sfx(
+    *,
+    result: np.ndarray,
+    text: str,
+    unit: RenderTextUnit,
+    units: list[RenderTextUnit],
+    unit_idx: int,
+    renderable_unit_mask: list[bool],
+    rendered_pixel_mask: np.ndarray,
+    bg_image: np.ndarray | None = None,
+) -> tuple[np.ndarray, bool]:
+    """Place a non-balloon SFX inside its own panel, away from panel borders."""
+    if not any(ch.isalnum() for ch in text):
+        return result, False
+    page_h, page_w = result.shape[:2]
+    r = unit.region
+    center = _region_glyph_center(r) or (r.x + r.w // 2, r.y + r.h // 2)
+    gx, gy = center
+
+    pad_x = max(64, int(r.w * 1.2))
+    pad_y = max(64, int(r.h * 0.8))
+    wx1 = max(0, r.x - pad_x)
+    wy1 = max(0, r.y - pad_y)
+    wx2 = min(page_w, r.x + r.w + pad_x)
+    wy2 = min(page_h, r.y + r.h + pad_y)
+    gutter = _panel_gutter_barrier(result[wy1:wy2, wx1:wx2])
+    if gutter is None:
+        return result, False
+
+    obstacles = _render_obstacle_mask(
+        (page_h, page_w),
+        unit,
+        units,
+        unit_idx,
+        renderable_unit_mask,
+        rendered_pixel_mask,
+        balloon_pad=4,
+    )
+    free = ((gutter == 0) & (obstacles[wy1:wy2, wx1:wx2] == 0)).astype(np.uint8)
+    wh, ww = free.shape
+    lx = int(np.clip(gx - wx1, 0, ww - 1))
+    ly = int(np.clip(gy - wy1, 0, wh - 1))
+    if not free[ly, lx]:
+        ys, xs = np.nonzero(free)
+        if ys.size < 64:
+            return result, False
+        k = int(np.argmin((xs - lx) ** 2 + (ys - ly) ** 2))
+        lx, ly = int(xs[k]), int(ys[k])
+    _, labels = cv2.connectedComponents(free, connectivity=4)
+    own_panel = labels == labels[ly, lx]
+    if int(np.count_nonzero(own_panel)) < 64:
+        return result, False
+
+    # Build a local candidate mask anchored to the source glyphs and shifted
+    # away from the gutter into the open side of the same panel.
+    max_font = _source_glyph_font_size(unit)
+    for w_scale, h_scale in ((1.4, 1.2), (2.2, 1.4), (3.0, 1.6)):
+        cand_w = max(r.w + 24, int(round(r.w * w_scale)))
+        cand_h = max(r.h + 12, int(round(r.h * h_scale)))
+        # Measure available horizontal span in own_panel across the glyph band.
+        band_y1 = max(0, (r.y - wy1))
+        band_y2 = min(wh, (r.y + r.h - wy1))
+        band_cols = np.where(np.any(own_panel[band_y1:band_y2, :], axis=0))[0]
+        if band_cols.size < 20:
+            continue
+        panel_lx1, panel_lx2 = int(band_cols[0]), int(band_cols[-1]) + 1
+        bx1 = gx - cand_w // 2
+        bx2 = bx1 + cand_w
+        # Shift horizontally to stay inside [wx1 + panel_lx1, wx1 + panel_lx2].
+        p_x1, p_x2 = wx1 + panel_lx1, wx1 + panel_lx2
+        if bx2 > p_x2:
+            shift = bx2 - p_x2
+            bx1 -= shift
+            bx2 -= shift
+        if bx1 < p_x1:
+            shift = p_x1 - bx1
+            bx1 += shift
+            bx2 += shift
+        bx1 = max(wx1, bx1)
+        bx2 = min(wx2, bx2)
+        by1 = max(wy1, gy - cand_h // 2)
+        by2 = min(wy2, by1 + cand_h)
+        if bx2 - bx1 < 24 or by2 - by1 < 20:
+            continue
+        sub = own_panel[by1 - wy1 : by2 - wy1, bx1 - wx1 : bx2 - wx1]
+        comp = sub.astype(np.uint8) * 255
+        if cv2.countNonZero(comp) < 128:
+            continue
+        drawn, ok = render_text_in_bubble(
+            result,
+            text,
+            bx1,
+            by1,
+            comp,
+            max_font_size=max_font,
+            text_color=unit.text_color,
+            page_height=page_h,
+            min_stroke=2,
+            bg_image=bg_image,
+        )
+        if ok:
+            logger.debug(
+                "Panel-clamped SFX render: box=(%d,%d,%d,%d) text='%s'",
+                bx1,
+                by1,
+                bx2 - bx1,
+                by2 - by1,
+                " ".join(text.split())[:40],
+            )
+            return drawn, True
+    return result, False
 
 
 def _render_tilted_lettering(
@@ -7086,6 +7446,7 @@ def _merge_lettering_fragments(
             and u.bubble is None
             and _box_gap(u.region, fragment.region) <= max_gap
             and not _union_overlaps_other(fragment, u, result)
+            and not _separated_by_panel_gutter(image, fragment.region, u.region)
         ]
         neighbour = min(
             neighbours, key=lambda u: _box_gap(u.region, fragment.region), default=None

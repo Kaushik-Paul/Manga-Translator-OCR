@@ -761,8 +761,13 @@ def render_text_on_image(
         }
         alpha_words = [w.lower() for w in re.findall(r"[A-Za-z']+", text)]
         marker_like = word_count >= 3 and any(w in dialogue_markers for w in alpha_words)
+        is_repeated_sfx = (
+            len(alpha_words) >= 2
+            and len(set(alpha_words)) == 1
+            and not has_sentence_punct
+        )
 
-        if (
+        if not is_repeated_sfx and (
             maybe_dialogue
             or word_count >= 4
             or (word_count >= 2 and has_sentence_punct)
