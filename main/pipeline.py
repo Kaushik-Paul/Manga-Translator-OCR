@@ -1110,6 +1110,46 @@ def finish_page(
                     rendered_pixel_mask=rendered_pixel_mask,
                 ):
                     rendered_result, did_render = tilted_result, True
+            if (
+                not did_render
+                and not collided
+                and unit.bubble is None
+                and effective_style == "sfx"
+                and any(ch.isalnum() for ch in translated)
+            ):
+                # Narrow upright vocalizations / breath SFX on art (e.g.
+                # karamitsuku/185's フゥ♡, ハァ♡, ハァ〜♡) fail their tight raw
+                # box and skip vertical rotation; widen into free panel space
+                # clear of balloons and gutters before falling back to
+                # render-failed.
+                clamped_result, clamped_did_render = _render_panel_clamped_sfx(
+                    result=result,
+                    text=translated,
+                    unit=unit,
+                    units=units,
+                    unit_idx=unit_idx,
+                    renderable_unit_mask=renderable_unit_mask,
+                    rendered_pixel_mask=rendered_pixel_mask,
+                    preserved_sfx_mask=preserved_sfx_mask,
+                    bg_image=art_bg,
+                )
+                if (
+                    clamped_did_render
+                    and not _render_collides_with_previous(
+                        rendered_result=clamped_result,
+                        result=result,
+                        rendered_pixel_mask=rendered_pixel_mask,
+                    )
+                    and not _render_collides_with_balloons(
+                        rendered_result=clamped_result,
+                        result=result,
+                        unit=unit,
+                        units=units,
+                        unit_idx=unit_idx,
+                        renderable_unit_mask=renderable_unit_mask,
+                    )
+                ):
+                    rendered_result, did_render = clamped_result, True
             if not did_render and straddle_gutter_fallback is not None:
                 rendered_result, did_render = straddle_gutter_fallback, True
             if did_render:
@@ -3080,29 +3120,52 @@ def _white_outlined_dark_chain(
         return None
 
     # Plain black text on a white B&W page has white everywhere outside the
-    # halo too; require coloured/shaded art outside the white outline.
-    outer_bg = (
-        (cv2.dilate(core_u8, _ellipse(33)) > 0)
-        & ~(cv2.dilate(core_u8, _ellipse(15)) > 0)
-        & ~dark
+    # halo too; require coloured/shaded art outside the white outline, or a
+    # solid dark background (e.g. dark clothing/mask where ~dark removes the
+    # background itself, karamitsuku/185's フゥ♡ / ハァ♡ / ハァ〜♡).
+    outer_ring = (cv2.dilate(core_u8, _ellipse(33)) > 0) & ~(
+        cv2.dilate(core_u8, _ellipse(15)) > 0
     )
-    if int(np.count_nonzero(outer_bg)) < 60:
-        return None
-    if float(np.mean(~white_halo[outer_bg])) < 0.30:
-        return None
+    outer_bg = outer_ring & ~dark
+    dark_bg_ok = (
+        int(np.count_nonzero(outer_bg)) < 60
+        and int(np.count_nonzero(outer_ring)) >= 60
+        and float(np.mean(dark[outer_ring])) >= 0.70
+        and float(np.mean(white_halo[outer_ring])) <= 0.15
+    )
+    if not dark_bg_ok:
+        if int(np.count_nonzero(outer_bg)) < 60:
+            return None
+        if float(np.mean(~white_halo[outer_bg])) < 0.30:
+            return None
 
-    dark_clean = cv2.morphologyEx(
-        dark.astype(np.uint8), cv2.MORPH_OPEN, np.ones((2, 2), np.uint8)
+    sh, sw = dark.shape
+    raw_gutter = _panel_gutter_barrier(win)
+    gutter = (
+        (raw_gutter > 0)
+        if raw_gutter is not None
+        else np.zeros((sh, sw), dtype=bool)
+    )
+    gutter &= ~(cv2.dilate(own.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0)
+    gutter[ry1 - y1 : ry2 - y1, rx1 - x1 : rx2 - x1] = False
+
+    dark_clean = (
+        dark.astype(np.uint8)
+        if dark_bg_ok
+        else cv2.morphologyEx(
+            dark.astype(np.uint8), cv2.MORPH_OPEN, np.ones((2, 2), np.uint8)
+        )
     )
     n, labels, stats, _ = cv2.connectedComponentsWithStats(dark_clean, connectivity=8)
     kept = np.zeros_like(dark_clean)
     box_area = max(1, region.w * region.h)
-    sh, sw = dark_clean.shape
     for c in range(1, n):
         cx, cy, cw, ch, area = (int(v) for v in stats[c])
         if area < 12:
             continue
         piece = labels == c
+        if np.any(piece & gutter):
+            continue
         touches_border = cx == 0 or cy == 0 or cx + cw == sw or cy + ch == sh
         if touches_border and area > 2 * box_area:
             continue
@@ -3127,6 +3190,7 @@ def _white_outlined_dark_chain(
 
     gap = int(np.clip(round(0.35 * min(region.w, region.h)), 12, 40))
     bridged = cv2.dilate(kept, _ellipse(2 * gap + 1))
+    bridged[gutter] = 0
     _, lb = cv2.connectedComponents(bridged, connectivity=8)
     seed = cv2.dilate(own.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
     seed_ids = [int(i) for i in np.unique(lb[seed]) if i > 0]
@@ -6771,7 +6835,7 @@ def _script_profile(text: str) -> tuple[int, int, int, int]:
 
     for ch in text:
         code = ord(ch)
-        is_kana = 0x3040 <= code <= 0x30FF
+        is_kana = 0x3040 <= code <= 0x30FF and ch not in "・ー"
         is_kanji = 0x4E00 <= code <= 0x9FFF
         if is_kana:
             kana_count += 1
@@ -6789,7 +6853,7 @@ def _script_profile(text: str) -> tuple[int, int, int, int]:
 
 def _is_kana_char(ch: str) -> bool:
     code = ord(ch)
-    return 0x3040 <= code <= 0x30FF
+    return 0x3040 <= code <= 0x30FF and ch not in "・ー"
 
 
 def _merge_overlapping_detected_regions(
