@@ -576,14 +576,15 @@ _OCR_PLACEHOLDER_CIRCLES_RE = re.compile(r"[〇○◯]{2,}")
 
 
 def _strip_unmatched_jp_quotes(text: str) -> str:
-    """Drop stray unmatched Japanese corner brackets (「」 / 『』) from OCR text.
+    """Drop stray unmatched quotes and parentheses from OCR text.
 
     manga-ocr occasionally reads a narrow gap between vertical columns as a
-    lone 「 (e.g. dosei/30), which the translator then copies as an unclosed
-    English quote mark.  Properly paired brackets are kept intact.
+    lone 「 (e.g. dosei/30) or drops one side of thought parentheses （）
+    (e.g. tabisaki/25), which the translator then copies as an unclosed quote
+    or parenthesis.  Properly paired brackets are kept intact.
     """
     drop: set[int] = set()
-    for opener, closer in (("「", "」"), ("『", "』")):
+    for opener, closer in (("「", "」"), ("『", "』"), ("（", "）"), ("(", ")")):
         stack: list[int] = []
         for idx, ch in enumerate(text):
             if ch == opener:
@@ -993,13 +994,54 @@ _HONORIFIC_RE = re.compile(
 _TWO_DOT_RE = re.compile(r"(?<!\.)\.\.(?!\.)")
 
 
+def _clean_translation_parens(text: str) -> str:
+    """Strip unmatched ASCII parentheses and redundant full-line outer parens.
+
+    Japanese thought balloons often wrap an entire line in （...）, which in
+    English comic fonts either leaves a stray closing ``)`` when the opener is
+    lost or renders ``(AHH`` looking like ``CAHH``.  Balanced inline
+    parentheticals (e.g. ``GICHIJIMA (WANTED CRIMINAL)``) are preserved.
+    """
+    if "(" not in text and ")" not in text:
+        return text
+    drop: set[int] = set()
+    stack: list[int] = []
+    for idx, ch in enumerate(text):
+        if ch == "(":
+            stack.append(idx)
+        elif ch == ")":
+            if stack:
+                stack.pop()
+            else:
+                drop.add(idx)
+    drop.update(stack)
+    if drop:
+        text = "".join(ch for idx, ch in enumerate(text) if idx not in drop).strip()
+    while len(text) >= 2 and text[0] == "(" and text[-1] == ")":
+        depth = 0
+        wraps_whole = True
+        for idx, ch in enumerate(text):
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0 and idx < len(text) - 1:
+                    wraps_whole = False
+                    break
+        if not wraps_whole:
+            break
+        text = text[1:-1].strip()
+    return text
+
+
 def _postprocess_translation(text: str) -> str:
     """Clean up common LLM output quirks after translation.
 
     1. Strip Japanese honorifics the model kept despite the prompt.
     2. Remove markdown asterisks from SFX (e.g. *Thud* → Thud).
     3. Turn two-dot ellipses into three dots.
-    4. Uppercase very short exclamatory phrases to match pro style.
+    4. Strip unmatched or full-line wrapping parentheses.
+    5. Uppercase very short exclamatory phrases to match pro style.
     """
     if not text or not text.strip():
         return text
@@ -1018,10 +1060,13 @@ def _postprocess_translation(text: str) -> str:
     # 3. A two-dot "ellipsis" is a lost dot: "..I" -> "...I".
     result = _TWO_DOT_RE.sub("...", result)
 
-    # 4. Standard manga lettering is ALL CAPS.
+    # 4. Drop stray unmatched parentheses and redundant outer thought parens.
+    result = _clean_translation_parens(result)
+
+    # 5. Standard manga lettering is ALL CAPS.
     result = result.upper()
 
-    # 5. Convert remaining romaji SFX to ellipsis as last resort
+    # 6. Convert remaining romaji SFX to ellipsis as last resort
     if _is_romaji_sfx(result):
         result = "..."
 
