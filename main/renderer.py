@@ -5916,6 +5916,18 @@ def _fit_text_in_bubble(
                 cur_size + 3, int(round(cur_size * 1.2))
             ):
                 found = split_found
+    if found is not None:
+        cur_size = int(getattr(found[0], "size", 0))
+        if cur_size < floor * 1.4 and cur_size < max_size * 0.7:
+            plain = _without_flourish(clean)
+            if plain and plain != clean:
+                plain_comf = _search_comfortable(plain)
+                if plain_comf is None and "-" in plain:
+                    plain_comf = _search_comfortable(plain, split_hyphens=True)
+                if plain_comf is not None:
+                    plain_size = int(getattr(plain_comf[0], "size", 0))
+                    if plain_size >= max(cur_size + 3, int(round(cur_size * 1.2))):
+                        return plain, inside, plain_comf
     if found is None:
         # Before shrinking below the readable floor (or giving up), try
         # dropping leading/trailing flourishes ("...AGAIN?" -> "AGAIN?",

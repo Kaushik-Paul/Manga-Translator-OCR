@@ -108,14 +108,17 @@ def _fill_holes(mask: NDArray) -> NDArray:
     return filled
 
 
-def _regularize_balloon_shape(filled: NDArray) -> NDArray:
+def _regularize_balloon_shape(
+    filled: NDArray, roi: NDArray | None = None
+) -> NDArray:
     """Recover a balloon interior from a ragged fill (returns bool mask).
 
     Translucent balloons let the artwork show through, so the flood fill stops
     at background texture and leaves a ragged, partial interior.  Balloons are
     (nearly) convex, so when the fill is clearly ragged its convex hull is a
     much better estimate of the interior.  Solid fills keep their exact shape
-    so spiky/irregular balloons are not over-estimated.
+    so spiky/irregular balloons or opaque balloons with concave speech tails
+    are not bridged across their own ink outlines.
     """
     contours, _ = cv2.findContours(filled, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     if not contours:
@@ -130,6 +133,28 @@ def _regularize_balloon_shape(filled: NDArray) -> NDArray:
         return filled > 0
     hull_mask = np.zeros_like(filled)
     cv2.drawContours(hull_mask, [hull], -1, 255, thickness=cv2.FILLED)
+    if roi is not None and roi.shape[:2] == filled.shape[:2]:
+        defect = (hull_mask > 0) & (filled == 0)
+        if np.any(defect):
+            gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+            fg = gray[filled > 0]
+            if (
+                fg.size >= 32
+                and float(np.median(fg)) >= 220.0
+                and float(np.percentile(fg, 25)) >= 200.0
+            ):
+                seam = (filled > 0) & (
+                    cv2.dilate(
+                        defect.astype(np.uint8) * 255, np.ones((3, 3), np.uint8)
+                    )
+                    > 0
+                )
+                dark_near = cv2.erode(gray, np.ones((7, 7), np.uint8)) <= 120
+                if (
+                    int(np.count_nonzero(seam)) >= 12
+                    and float(np.mean(dark_near[seam])) >= 0.45
+                ):
+                    return filled > 0
     return hull_mask > 0
 
 
@@ -249,7 +274,7 @@ def _flood_fills_for_components(
         if int(np.count_nonzero(holes)) > 0.15 * max(1, int(np.count_nonzero(filled))):
             touches = True
         if not touches:
-            filled = _regularize_balloon_shape(filled_u8)
+            filled = _regularize_balloon_shape(filled_u8, roi)
         idx = len(fills)
         fill_label[filled & (fill_label < 0)] = idx
         comp_to_fill[cid] = idx
@@ -2755,7 +2780,7 @@ def _recover_unmasked_block_balloons(
             continue
 
         filled_u8 = _fill_holes(region.astype(np.uint8) * 255)
-        filled = _regularize_balloon_shape(filled_u8)
+        filled = _regularize_balloon_shape(filled_u8, roi)
         f_area = int(np.count_nonzero(filled))
         if f_area < max(200, int(1.2 * blk.w * blk.h)) or f_area > max_area:
             continue
