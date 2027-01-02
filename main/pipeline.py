@@ -7050,7 +7050,7 @@ def _source_glyph_font_size(unit: RenderTextUnit) -> int:
 
 # A balloon's own size can raise the glyph-size cap: short lines in big
 # balloons would otherwise stay as small as the Japanese glyphs they replace.
-_BALLOON_FONT_SHARE = 0.2  # of the balloon's height (width counts 1.5x)
+_BALLOON_FONT_SHARE = 0.24  # of the balloon's height (width counts 1.5x)
 _BALLOON_FONT_MAX_FACTOR = 2.6  # of the readable minimum for the page
 
 
