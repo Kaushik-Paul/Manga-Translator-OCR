@@ -648,6 +648,9 @@ def finish_page(
 
     # Second pass: render translated text onto the cleaned image
     rendered_pixel_mask = np.zeros(result.shape[:2], dtype=np.uint8)
+    preserved_sfx_mask = _build_preserved_sfx_mask(
+        prepared.text_mask, units, renderable_unit_mask, lettering_mask, image.shape[:2]
+    )
     rendered_units = 0
     failed_render_units = 0
     bubble_avoid = _bubble_avoid_masks(units, renderable_unit_mask, image.shape[:2])
@@ -765,14 +768,20 @@ def finish_page(
                     and effective_style == "sfx"
                     and _render_crosses_panel_gutter(rendered_result, result, unit)
                 )
+                or (
+                    unit.bubble is None
+                    and _render_collides_with_preserved_sfx(
+                        rendered_result, result, unit, preserved_sfx_mask
+                    )
+                )
             )
             if collided:
                 # The render context let this translation bleed into a bubble,
-                # a panel border, or earlier translated text.  Retry anchored
-                # tightly to the unit's own OCR region so it stays clear.
+                # a panel border, preserved SFX, or earlier translated text.
+                # Retry anchored tightly to the unit's own OCR region so it stays clear.
                 logger.debug(
                     "  Render for unit at (%d,%d) collided with earlier text, "
-                    "a balloon, or a panel border; retrying with tight region.",
+                    "a balloon, preserved SFX, or a panel border; retrying with tight region.",
                     unit.region.x,
                     unit.region.y,
                 )
@@ -812,6 +821,12 @@ def finish_page(
                         and effective_style == "sfx"
                         and _render_crosses_panel_gutter(retry_result, result, unit)
                     )
+                    and not (
+                        unit.bubble is None
+                        and _render_collides_with_preserved_sfx(
+                            retry_result, result, unit, preserved_sfx_mask
+                        )
+                    )
                 ):
                     rendered_result = retry_result
                 else:
@@ -831,6 +846,7 @@ def finish_page(
                     unit_idx=unit_idx,
                     renderable_unit_mask=renderable_unit_mask,
                     rendered_pixel_mask=rendered_pixel_mask,
+                    preserved_sfx_mask=preserved_sfx_mask,
                     bg_image=art_bg,
                 )
                 if (
@@ -867,6 +883,7 @@ def finish_page(
                     unit_idx=unit_idx,
                     renderable_unit_mask=renderable_unit_mask,
                     rendered_pixel_mask=rendered_pixel_mask,
+                    preserved_sfx_mask=preserved_sfx_mask,
                     bg_image=art_bg,
                 )
                 if art_did_render and not _render_collides_with_previous(
@@ -889,6 +906,7 @@ def finish_page(
                     unit_idx=unit_idx,
                     renderable_unit_mask=renderable_unit_mask,
                     rendered_pixel_mask=rendered_pixel_mask,
+                    preserved_sfx_mask=preserved_sfx_mask,
                 )
                 if rescue_did_render and not _render_collides_with_previous(
                     rendered_result=rescue_result,
@@ -926,6 +944,14 @@ def finish_page(
                         result=result,
                         rendered_pixel_mask=rendered_pixel_mask,
                     )
+                    and not _render_collides_with_balloons(
+                        rendered_result=sfx_result,
+                        result=result,
+                        unit=unit,
+                        units=units,
+                        unit_idx=unit_idx,
+                        renderable_unit_mask=renderable_unit_mask,
+                    )
                     and not (
                         unit.bubble is None
                         and _render_crosses_panel_gutter(sfx_result, result, unit)
@@ -955,6 +981,14 @@ def finish_page(
                         result=result,
                         rendered_pixel_mask=rendered_pixel_mask,
                     )
+                    and not _render_collides_with_balloons(
+                        rendered_result=vertical_result,
+                        result=result,
+                        unit=unit,
+                        units=units,
+                        unit_idx=unit_idx,
+                        renderable_unit_mask=renderable_unit_mask,
+                    )
                     and not _render_crosses_panel_gutter(vertical_result, result, unit)
                 ):
                     rendered_result, did_render = vertical_result, True
@@ -966,13 +1000,26 @@ def finish_page(
                     or len(re.findall(r"[A-Za-z]+", translated)) <= 3
                 )
             ):
-                rendered_result = _prefer_vertical_sfx(
+                cand_vertical = _prefer_vertical_sfx(
                     result=result,
                     horizontal=rendered_result,
                     text=translated,
                     unit=unit,
                     rendered_pixel_mask=rendered_pixel_mask,
                 )
+                if (
+                    cand_vertical is not rendered_result
+                    and not _render_collides_with_balloons(
+                        rendered_result=cand_vertical,
+                        result=result,
+                        unit=unit,
+                        units=units,
+                        unit_idx=unit_idx,
+                        renderable_unit_mask=renderable_unit_mask,
+                    )
+                    and not _render_crosses_panel_gutter(cand_vertical, result, unit)
+                ):
+                    rendered_result = cand_vertical
             if not did_render and unit.tilt is not None:
                 # Slanted lettering (a book title) on coloured art has no
                 # flat box for the upright renderers: draw along its slant.
@@ -998,6 +1045,22 @@ def finish_page(
                     unit=unit,
                     protected_mask=rendered_pixel_mask,
                 )
+                if (
+                    preserved_sfx_mask is not None
+                    and unit.region.mask is not None
+                    and unit.region.mask.shape[:2] == (unit.region.h, unit.region.w)
+                ):
+                    rx1, ry1 = max(0, unit.region.x), max(0, unit.region.y)
+                    rx2 = min(image.shape[1], unit.region.x + unit.region.w)
+                    ry2 = min(image.shape[0], unit.region.y + unit.region.h)
+                    if rx2 > rx1 and ry2 > ry1:
+                        preserved_sfx_mask[ry1:ry2, rx1:rx2] |= (
+                            unit.region.mask[
+                                ry1 - unit.region.y : ry2 - unit.region.y,
+                                rx1 - unit.region.x : rx2 - unit.region.x,
+                            ]
+                            > 0
+                        ).astype(np.uint8) * 255
                 for part in lettering_windows.get(unit_idx, []):
                     _paint_window(lettering_mask, part, 0)
 
@@ -1232,6 +1295,81 @@ def _save_image(output_path: Path, image_bgr: np.ndarray) -> None:
         cv2.imwrite(str(output_path), image_bgr)
 
 
+def _build_preserved_sfx_mask(
+    page_text_mask: np.ndarray | None,
+    units: list[RenderTextUnit],
+    renderable_unit_mask: list[bool],
+    lettering_mask: np.ndarray,
+    page_shape: tuple[int, int],
+) -> np.ndarray | None:
+    """Page mask of detector-found Japanese SFX/lettering left unerased on the page."""
+    if page_text_mask is None or page_text_mask.shape[:2] != page_shape:
+        return None
+    preserved = (page_text_mask > 0).astype(np.uint8)
+    if not np.any(preserved):
+        return None
+    page_h, page_w = page_shape
+    erased = (lettering_mask > 0).astype(np.uint8)
+    for unit, ok in zip(units, renderable_unit_mask):
+        if not ok:
+            continue
+        r = unit.region
+        if r.mask is not None and r.mask.shape[:2] == (r.h, r.w):
+            rx1, ry1 = max(0, r.x), max(0, r.y)
+            rx2, ry2 = min(page_w, r.x + r.w), min(page_h, r.y + r.h)
+            if rx2 > rx1 and ry2 > ry1:
+                erased[ry1:ry2, rx1:rx2] |= (
+                    r.mask[ry1 - r.y : ry2 - r.y, rx1 - r.x : rx2 - r.x] > 0
+                ).astype(np.uint8)
+        if unit.bubble is not None:
+            b = unit.bubble
+            bx1, by1 = max(0, b.x), max(0, b.y)
+            bx2, by2 = min(page_w, b.x + b.w), min(page_h, b.y + b.h)
+            if bx2 > bx1 and by2 > by1:
+                erased[by1:by2, bx1:bx2] |= (
+                    b.mask[by1 - b.y : by2 - b.y, bx1 - b.x : bx2 - b.x] > 0
+                ).astype(np.uint8)
+    erased = cv2.dilate(erased, np.ones((7, 7), np.uint8))
+    preserved[erased > 0] = 0
+    if not np.any(preserved):
+        return None
+    return (preserved > 0).astype(np.uint8) * 255
+
+
+def _render_collides_with_preserved_sfx(
+    rendered_result: np.ndarray,
+    result: np.ndarray,
+    unit: RenderTextUnit,
+    preserved_sfx_mask: np.ndarray | None,
+) -> bool:
+    """Return True when newly drawn text overlaps unerased Japanese SFX."""
+    if preserved_sfx_mask is None or not np.any(preserved_sfx_mask):
+        return False
+    changed = np.any(rendered_result != result, axis=2)
+    ys, xs = np.nonzero(changed)
+    new_count = int(xs.size)
+    if new_count == 0:
+        return False
+    cx1, cy1, cx2, cy2 = int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1
+    sub_pres = (preserved_sfx_mask[cy1:cy2, cx1:cx2] > 0).astype(np.uint8)
+    if not np.any(sub_pres):
+        return False
+    sub_pres = cv2.dilate(sub_pres, np.ones((5, 5), np.uint8)) > 0
+    # Exclude pixels immediately next to the unit's own source glyphs.
+    r = unit.region
+    if r.mask is not None and r.mask.shape[:2] == (r.h, r.w):
+        rx1, ry1 = max(cx1, r.x), max(cy1, r.y)
+        rx2, ry2 = min(cx2, r.x + r.w), min(cy2, r.y + r.h)
+        if rx2 > rx1 and ry2 > ry1:
+            own = np.zeros((cy2 - cy1, cx2 - cx1), dtype=np.uint8)
+            own[ry1 - cy1 : ry2 - cy1, rx1 - cx1 : rx2 - cx1] = (
+                r.mask[ry1 - r.y : ry2 - r.y, rx1 - r.x : rx2 - r.x] > 0
+            ).astype(np.uint8)
+            sub_pres &= ~(cv2.dilate(own, np.ones((9, 9), np.uint8)) > 0)
+    overlap = int(np.count_nonzero(changed[cy1:cy2, cx1:cx2] & sub_pres))
+    return overlap > max(20, int(new_count * 0.02))
+
+
 def _render_collides_with_previous(
     rendered_result: np.ndarray,
     result: np.ndarray,
@@ -1240,9 +1378,19 @@ def _render_collides_with_previous(
     """Return True when newly rendered pixels overlap earlier translations."""
     changed = np.any(rendered_result != result, axis=2)
     new_count = int(np.count_nonzero(changed))
-    if new_count == 0:
+    if new_count == 0 or not np.any(rendered_pixel_mask):
         return False
-    overlap = int(np.count_nonzero(changed & (rendered_pixel_mask > 0)))
+    ys, xs = np.nonzero(changed)
+    cx1, cy1, cx2, cy2 = int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1
+    page_h, page_w = result.shape[:2]
+    px1, py1 = max(0, cx1 - 2), max(0, cy1 - 2)
+    px2, py2 = min(page_w, cx2 + 2), min(page_h, cy2 + 2)
+    prev_crop = (rendered_pixel_mask[py1:py2, px1:px2] > 0).astype(np.uint8)
+    if not np.any(prev_crop):
+        return False
+    prev_dilated = cv2.dilate(prev_crop, np.ones((5, 5), np.uint8)) > 0
+    local_prev = prev_dilated[cy1 - py1 : cy2 - py1, cx1 - px1 : cx2 - px1]
+    overlap = int(np.count_nonzero(changed[cy1:cy2, cx1:cx2] & local_prev))
     # Adjacent balloons or art narration blocks are often close; even a single
     # colliding word makes both lines hard to read.  Cap the absolute tolerance
     # so long multi-line passages cannot sneak a whole overlapping word under
@@ -1275,7 +1423,7 @@ def _render_collides_with_balloons(
     cx1, cy1, cx2, cy2 = int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1
     page_h, page_w = result.shape[:2]
     is_dialogue = unit.style_hint == "dialogue"
-    pad = 5 if is_dialogue else 0
+    pad = 5 if is_dialogue else 3
     kernel = np.ones((2 * pad + 1, 2 * pad + 1), np.uint8) if pad > 0 else None
 
     balloon_mask = np.zeros((cy2 - cy1, cx2 - cx1), dtype=np.uint8)
@@ -1332,7 +1480,7 @@ def _render_collides_with_balloons(
             balloon_mask[ry1 - cy1 : ry2 - cy1, rx1 - cx1 : rx2 - cx1][own] = 0
 
     overlap = int(np.count_nonzero(changed[cy1:cy2, cx1:cx2] & (balloon_mask > 0)))
-    threshold = max(16, int(new_count * 0.015)) if is_dialogue else max(36, int(new_count * 0.05))
+    threshold = max(16, int(new_count * 0.015)) if is_dialogue else max(24, int(new_count * 0.025))
     return overlap > threshold
 
 
@@ -1480,10 +1628,11 @@ def _render_obstacle_mask(
     renderable_unit_mask: list[bool],
     rendered_pixel_mask: np.ndarray,
     *,
+    preserved_sfx_mask: np.ndarray | None = None,
     preserve_own_glyphs: bool = True,
     balloon_pad: int = 6,
 ) -> np.ndarray:
-    """Page-wide obstacle mask of rendered pixels and other balloons/regions."""
+    """Page-wide obstacle mask of rendered pixels, preserved SFX, and other balloons/regions."""
     page_h, page_w = page_shape
     obstacles = np.zeros((page_h, page_w), dtype=np.uint8)
     b_pad = max(1, int(balloon_pad))
@@ -1511,6 +1660,13 @@ def _render_obstacle_mask(
             x2, y2 = min(page_w, r.x + r.w + b_pad), min(page_h, r.y + r.h + b_pad)
             if x2 > x1 and y2 > y1:
                 obstacles[y1:y2, x1:x2] = 1
+
+    if preserved_sfx_mask is not None and preserved_sfx_mask.shape[:2] == page_shape:
+        if np.any(preserved_sfx_mask):
+            p_k = 2 * max(3, min(5, b_pad)) + 1
+            obstacles |= cv2.dilate(
+                (preserved_sfx_mask > 0).astype(np.uint8), np.ones((p_k, p_k), np.uint8)
+            )
 
     # Never mask out our own source glyphs when a neighbour's dilation touched them.
     region = unit.region
@@ -1547,6 +1703,7 @@ def _render_art_dialogue(
     unit_idx: int,
     renderable_unit_mask: list[bool],
     rendered_pixel_mask: np.ndarray,
+    preserved_sfx_mask: np.ndarray | None = None,
     bg_image: np.ndarray | None = None,
 ) -> tuple[np.ndarray, bool]:
     """Draw balloon-less dialogue/narration on art in a widened outlined box.
@@ -1609,6 +1766,7 @@ def _render_art_dialogue(
             unit_idx,
             renderable_unit_mask,
             rendered_pixel_mask,
+            preserved_sfx_mask=preserved_sfx_mask,
             balloon_pad=balloon_pad,
         )
         for h_idx, cand_h in enumerate(heights):
@@ -1753,6 +1911,7 @@ def _render_narrow_balloon_rescue(
     unit_idx: int,
     renderable_unit_mask: list[bool],
     rendered_pixel_mask: np.ndarray,
+    preserved_sfx_mask: np.ndarray | None = None,
 ) -> tuple[np.ndarray, bool]:
     """Last-resort balloon render when an unbreakable word exceeds the interior.
 
@@ -1778,6 +1937,7 @@ def _render_narrow_balloon_rescue(
         unit_idx,
         renderable_unit_mask,
         rendered_pixel_mask,
+        preserved_sfx_mask=preserved_sfx_mask,
     )
 
     row_w = np.sum(bubble.mask > 0, axis=1)
@@ -2086,9 +2246,10 @@ def _render_panel_clamped_sfx(
     unit_idx: int,
     renderable_unit_mask: list[bool],
     rendered_pixel_mask: np.ndarray,
+    preserved_sfx_mask: np.ndarray | None = None,
     bg_image: np.ndarray | None = None,
 ) -> tuple[np.ndarray, bool]:
-    """Place a non-balloon SFX inside its own panel, away from panel borders."""
+    """Place a non-balloon SFX clear of panel borders, balloons, preserved SFX, and earlier text."""
     if not any(ch.isalnum() for ch in text):
         return result, False
     page_h, page_w = result.shape[:2]
@@ -2103,8 +2264,6 @@ def _render_panel_clamped_sfx(
     wx2 = min(page_w, r.x + r.w + pad_x)
     wy2 = min(page_h, r.y + r.h + pad_y)
     gutter = _panel_gutter_barrier(result[wy1:wy2, wx1:wx2])
-    if gutter is None:
-        return result, False
 
     obstacles = _render_obstacle_mask(
         (page_h, page_w),
@@ -2113,9 +2272,13 @@ def _render_panel_clamped_sfx(
         unit_idx,
         renderable_unit_mask,
         rendered_pixel_mask,
+        preserved_sfx_mask=preserved_sfx_mask,
         balloon_pad=4,
     )
-    free = ((gutter == 0) & (obstacles[wy1:wy2, wx1:wx2] == 0)).astype(np.uint8)
+    free_mask = obstacles[wy1:wy2, wx1:wx2] == 0
+    if gutter is not None:
+        free_mask &= gutter == 0
+    free = free_mask.astype(np.uint8)
     wh, ww = free.shape
     lx = int(np.clip(gx - wx1, 0, ww - 1))
     ly = int(np.clip(gy - wy1, 0, wh - 1))
