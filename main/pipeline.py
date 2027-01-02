@@ -749,7 +749,7 @@ def finish_page(
                 keep_all_words=keep_all,
                 bg_image=art_bg,
             )
-            collided = did_render and (
+            non_gutter_collided = did_render and (
                 _render_collides_with_previous(
                     rendered_result=rendered_result,
                     result=result,
@@ -765,16 +765,37 @@ def finish_page(
                 )
                 or (
                     unit.bubble is None
-                    and effective_style == "sfx"
-                    and _render_crosses_panel_gutter(rendered_result, result, unit)
-                )
-                or (
-                    unit.bubble is None
                     and _render_collides_with_preserved_sfx(
                         rendered_result, result, unit, preserved_sfx_mask
                     )
                 )
             )
+            gutter_collided = (
+                did_render
+                and not non_gutter_collided
+                and unit.bubble is None
+                and _render_crosses_panel_gutter(
+                    rendered_result, result, unit, bg_image=art_bg
+                )
+            )
+            # If the source lettering intentionally straddles an interior gutter
+            # and clamping cannot fit it cleanly inside one panel, keep this
+            # collision-free render rather than falling back to render-failed.
+            straddle_gutter_fallback = (
+                rendered_result
+                if (
+                    gutter_collided
+                    and not _render_crosses_panel_gutter(
+                        rendered_result,
+                        result,
+                        unit,
+                        max_straddle_share=0.75,
+                        bg_image=art_bg,
+                    )
+                )
+                else None
+            )
+            collided = non_gutter_collided or gutter_collided
             if collided:
                 # The render context let this translation bleed into a bubble,
                 # a panel border, preserved SFX, or earlier translated text.
@@ -818,8 +839,9 @@ def finish_page(
                     )
                     and not (
                         unit.bubble is None
-                        and effective_style == "sfx"
-                        and _render_crosses_panel_gutter(retry_result, result, unit)
+                        and _render_crosses_panel_gutter(
+                            retry_result, result, unit, bg_image=art_bg
+                        )
                     )
                     and not (
                         unit.bubble is None
@@ -954,7 +976,9 @@ def finish_page(
                     )
                     and not (
                         unit.bubble is None
-                        and _render_crosses_panel_gutter(sfx_result, result, unit)
+                        and _render_crosses_panel_gutter(
+                            sfx_result, result, unit, bg_image=art_bg
+                        )
                     )
                 ):
                     rendered_result, did_render = sfx_result, True
@@ -972,7 +996,7 @@ def finish_page(
                 # English word cannot fit its width, so draw it along the
                 # column instead of leaving the Japanese in place.
                 vertical_result, vertical_did_render = _render_vertical_sfx(
-                    result, translated, unit
+                    result, translated, unit, bg_image=art_bg
                 )
                 if (
                     vertical_did_render
@@ -989,7 +1013,9 @@ def finish_page(
                         unit_idx=unit_idx,
                         renderable_unit_mask=renderable_unit_mask,
                     )
-                    and not _render_crosses_panel_gutter(vertical_result, result, unit)
+                    and not _render_crosses_panel_gutter(
+                        vertical_result, result, unit, bg_image=art_bg
+                    )
                 ):
                     rendered_result, did_render = vertical_result, True
             elif (
@@ -1006,6 +1032,7 @@ def finish_page(
                     text=translated,
                     unit=unit,
                     rendered_pixel_mask=rendered_pixel_mask,
+                    bg_image=art_bg,
                 )
                 if (
                     cand_vertical is not rendered_result
@@ -1017,7 +1044,9 @@ def finish_page(
                         unit_idx=unit_idx,
                         renderable_unit_mask=renderable_unit_mask,
                     )
-                    and not _render_crosses_panel_gutter(cand_vertical, result, unit)
+                    and not _render_crosses_panel_gutter(
+                        cand_vertical, result, unit, bg_image=art_bg
+                    )
                 ):
                     rendered_result = cand_vertical
             if not did_render and unit.tilt is not None:
@@ -1032,6 +1061,8 @@ def finish_page(
                     rendered_pixel_mask=rendered_pixel_mask,
                 ):
                     rendered_result, did_render = tilted_result, True
+            if not did_render and straddle_gutter_fallback is not None:
+                rendered_result, did_render = straddle_gutter_fallback, True
             if did_render:
                 rendered_units += 1
                 changed = np.any(rendered_result != result, axis=2)
@@ -1494,6 +1525,7 @@ def _render_vertical_sfx(
     text: str,
     unit: RenderTextUnit,
     min_aspect: float = _VERTICAL_SFX_MIN_ASPECT,
+    bg_image: np.ndarray | None = None,
 ) -> tuple[np.ndarray, bool]:
     """Draw short SFX along a tall, narrow column, reading top to bottom.
 
@@ -1517,6 +1549,47 @@ def _render_vertical_sfx(
             y1 = max(0, int(region.y + ys.min()) - pad)
             x2 = min(img_w, int(region.x + xs.max()) + 1 + pad)
             y2 = min(img_h, int(region.y + ys.max()) + 1 + pad)
+    # Trim or shift the vertical column clear of any panel border / outer frame.
+    gpad = max(96, int(max(x2 - x1, y2 - y1) * 0.5))
+    wx1, wy1 = max(0, x1 - gpad), max(0, y1 - gpad)
+    wx2, wy2 = min(img_w, x2 + gpad), min(img_h, y2 + gpad)
+    gutter = _combined_panel_gutter_barrier(result, bg_image, wx1, wy1, wx2, wy2)
+    if gutter is not None:
+        free = (gutter == 0).astype(np.uint8)
+        _, labels = cv2.connectedComponents(free, connectivity=4)
+        gutter_img = bg_image if bg_image is not None else result
+        crop_gray = cv2.cvtColor(gutter_img[wy1:wy2, wx1:wx2], cv2.COLOR_BGR2GRAY)
+        own_comp, _, _ = _pick_own_panel_comp(
+            labels=labels,
+            crop_gray=crop_gray,
+            region=region,
+            win=(wx1, wy1, wx2, wy2),
+            page_shape=(img_h, img_w),
+        )
+        if own_comp > 0:
+            own_panel = labels == own_comp
+            sub_y1, sub_y2 = max(0, y1 - wy1), min(wy2 - wy1, y2 - wy1)
+            sub_x1, sub_x2 = max(0, x1 - wx1), min(wx2 - wx1, x2 - wx1)
+            col_band = own_panel[sub_y1:sub_y2, :]
+            if np.any(col_band):
+                pcols = np.where(np.any(col_band, axis=0))[0]
+                px1, px2 = wx1 + int(pcols[0]), wx1 + int(pcols[-1]) + 1
+                orig_w = x2 - x1
+                if x1 < px1:
+                    shift = min(px1 - x1, max(0, px2 - x2))
+                    x1 = max(px1, x1 + shift)
+                    x2 = min(px2, max(x2 + shift, x1 + min(orig_w, px2 - px1)))
+                if x2 > px2:
+                    shift = min(x2 - px2, max(0, x1 - px1))
+                    x2 = min(px2, x2 - shift)
+                    x1 = max(px1, min(x1 - shift, x2 - min(orig_w, px2 - px1)))
+                sub_x1, sub_x2 = max(0, x1 - wx1), min(wx2 - wx1, x2 - wx1)
+            row_band = own_panel[:, sub_x1:sub_x2]
+            if np.any(row_band):
+                prows = np.where(np.any(row_band, axis=1))[0]
+                py1, py2 = wy1 + int(prows[0]), wy1 + int(prows[-1]) + 1
+                y1 = max(y1, py1)
+                y2 = min(y2, py2)
     col_w, col_h = x2 - x1, y2 - y1
     if col_w < 16 or col_h < col_w * min_aspect:
         return result, False
@@ -1572,6 +1645,7 @@ def _prefer_vertical_sfx(
     text: str,
     unit: RenderTextUnit,
     rendered_pixel_mask: np.ndarray,
+    bg_image: np.ndarray | None = None,
 ) -> np.ndarray:
     """The vertical render of a tall SFX column when the horizontal one is tiny.
 
@@ -1580,7 +1654,11 @@ def _prefer_vertical_sfx(
     column it is as big as the column is wide.
     """
     vertical, did_render = _render_vertical_sfx(
-        result, text, unit, min_aspect=_VERTICAL_SFX_PREFER_ASPECT
+        result,
+        text,
+        unit,
+        min_aspect=_VERTICAL_SFX_PREFER_ASPECT,
+        bg_image=bg_image,
     )
     if not did_render or _render_collides_with_previous(
         rendered_result=vertical, result=result, rendered_pixel_mask=rendered_pixel_mask
@@ -1758,17 +1836,43 @@ def _render_art_dialogue(
             heights.append(ch)
 
     fallback_fit: tuple[int, int, int, np.ndarray, tuple[int, int] | None] | None = None
+    obstacles = _render_obstacle_mask(
+        (page_h, page_w),
+        unit,
+        units,
+        unit_idx,
+        renderable_unit_mask,
+        rendered_pixel_mask,
+        preserved_sfx_mask=preserved_sfx_mask,
+        balloon_pad=6,
+    )
+    # Compute panel borders once over a wide padded window using both the
+    # OpenCV erase and LaMa rebuild so borders damaged by either pass remain intact.
+    gutter_img = bg_image if bg_image is not None else result
+    gpad = max(120, int(max(region.w, region.h) * 0.8))
+    gwx1 = max(0, region.x - gpad)
+    gwy1 = max(0, region.y - gpad)
+    gwx2 = min(page_w, region.x + region.w + gpad)
+    gwy2 = min(page_h, region.y + region.h + gpad)
+    wide_gutter = _combined_panel_gutter_barrier(
+        result, bg_image, gwx1, gwy1, gwx2, gwy2
+    )
+    page_gutter = np.zeros((page_h, page_w), dtype=np.uint8)
+    if wide_gutter is not None:
+        page_gutter[gwy1:gwy2, gwx1:gwx2] = wide_gutter
+
     for balloon_pad in (6, 2):
-        obstacles = _render_obstacle_mask(
-            (page_h, page_w),
-            unit,
-            units,
-            unit_idx,
-            renderable_unit_mask,
-            rendered_pixel_mask,
-            preserved_sfx_mask=preserved_sfx_mask,
-            balloon_pad=balloon_pad,
-        )
+        if balloon_pad != 6:
+            obstacles = _render_obstacle_mask(
+                (page_h, page_w),
+                unit,
+                units,
+                unit_idx,
+                renderable_unit_mask,
+                rendered_pixel_mask,
+                preserved_sfx_mask=preserved_sfx_mask,
+                balloon_pad=balloon_pad,
+            )
         for h_idx, cand_h in enumerate(heights):
             # First stay centred on the source glyphs; when wider/taller
             # candidates are needed for dialogue sandwiched between balloons
@@ -1796,40 +1900,38 @@ def _render_art_dialogue(
                     if bw < 48 or bh < 36:
                         continue
                     free = (obstacles[by1:by2, bx1:bx2] == 0).astype(np.uint8)
-                    gutter = _panel_gutter_barrier(result[by1:by2, bx1:bx2])
+                    gutter = _combined_panel_gutter_barrier(
+                        result, bg_image, bx1, by1, bx2, by2
+                    )
                     if gutter is not None:
-                        # Never block the unit's own source glyphs if they sit on a border.
-                        if region.mask is not None and region.mask.shape[:2] == (
-                            region.h,
-                            region.w,
-                        ):
-                            ox1, oy1 = max(bx1, region.x), max(by1, region.y)
-                            ox2 = min(bx2, region.x + region.w)
-                            oy2 = min(by2, region.y + region.h)
-                            if ox2 > ox1 and oy2 > oy1:
-                                own = (
-                                    region.mask[
-                                        oy1 - region.y : oy2 - region.y,
-                                        ox1 - region.x : ox2 - region.x,
-                                    ]
-                                    > 0
-                                )
-                                gutter[oy1 - by1 : oy2 - by1, ox1 - bx1 : ox2 - bx1][
-                                    own
-                                ] = 0
                         free &= (gutter == 0).astype(np.uint8)
-                    lx = int(np.clip(gx - bx1, 0, bw - 1))
-                    ly = int(np.clip(gy - by1, 0, bh - 1))
-                    if not free[ly, lx]:
-                        ys, xs = np.nonzero(free)
-                        if ys.size < 64:
-                            continue
-                        k = int(np.argmin((xs - lx) ** 2 + (ys - ly) ** 2))
-                        lx, ly = int(xs[k]), int(ys[k])
-                    # Keep only the free component connected to our glyphs so text
-                    # cannot leap across another balloon or rendered block.
+                    if wide_gutter is not None:
+                        free &= (page_gutter[by1:by2, bx1:bx2] == 0).astype(np.uint8)
+                    # Keep only the free component belonging to the unit's panel
+                    # so text cannot leap across another balloon, rendered block,
+                    # or outer panel border into a white page margin.
                     _, labels = cv2.connectedComponents(free, connectivity=4)
-                    comp = (labels == labels[ly, lx]).astype(np.uint8) * 255
+                    crop_gray = cv2.cvtColor(
+                        gutter_img[by1:by2, bx1:bx2], cv2.COLOR_BGR2GRAY
+                    )
+                    own_comp, _, _ = _pick_own_panel_comp(
+                        labels=labels,
+                        crop_gray=crop_gray,
+                        region=region,
+                        win=(bx1, by1, bx2, by2),
+                        page_shape=(page_h, page_w),
+                    )
+                    if own_comp == 0:
+                        lx = int(np.clip(gx - bx1, 0, bw - 1))
+                        ly = int(np.clip(gy - by1, 0, bh - 1))
+                        if not free[ly, lx]:
+                            ys, xs = np.nonzero(free)
+                            if ys.size < 64:
+                                continue
+                            k = int(np.argmin((xs - lx) ** 2 + (ys - ly) ** 2))
+                            lx, ly = int(xs[k]), int(ys[k])
+                        own_comp = int(labels[ly, lx])
+                    comp = (labels == own_comp).astype(np.uint8) * 255
                     if cv2.countNonZero(comp) < 256:
                         continue
                     size = bubble_text_size(
@@ -2038,8 +2140,9 @@ def _panel_gutter_barrier(crop: np.ndarray) -> np.ndarray | None:
         count, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
         for c in range(1, count):
             cx, cy, cw, ch, area = (int(v) for v in stats[c])
-            tall = ch >= int(bh * 0.72) and area / max(1, ch) <= 18
-            wide = cw >= int(bw * 0.72) and area / max(1, cw) <= 18
+            max_thick = 18 if is_black else 30
+            tall = ch >= int(bh * 0.72) and area / max(1, ch) <= max_thick
+            wide = cw >= int(bw * 0.72) and area / max(1, cw) <= max_thick
             if tall or wide:
                 barrier[labels == c] = 1
                 found = True
@@ -2104,9 +2207,199 @@ def _panel_gutter_barrier(crop: np.ndarray) -> np.ndarray | None:
                 cv2.line(barrier, (0, ly), (bw - 1, ry), 1, thickness=5)
                 found = True
 
+    # Axis-aligned double-bordered white gutters partially interrupted by a
+    # speech balloon or inpainted SFX (e.g. basaki/80 panel 1/2): a crisp
+    # white strip flanked on both sides by black borders across >= 30% of the
+    # window is still a full panel gutter.
+    if bw >= 80:
+        row_hg = np.mean(h_gutter, axis=1)
+        matched_hg = [y for y in range(4, bh - 4) if row_hg[y] >= 0.30]
+        i = 0
+        while i < len(matched_hg):
+            j = i
+            while j + 1 < len(matched_hg) and matched_hg[j + 1] <= matched_hg[j] + 2:
+                j += 1
+            y_start, y_end = matched_hg[i], matched_hg[j] + 1
+            if 2 <= y_end - y_start <= 32:
+                barrier[max(0, y_start - 3) : min(bh, y_end + 3), :] = 1
+                found = True
+            i = j + 1
+    if bh >= 80:
+        col_vg = np.mean(v_gutter, axis=0)
+        matched_vg = [x for x in range(4, bw - 4) if col_vg[x] >= 0.30]
+        i = 0
+        while i < len(matched_vg):
+            j = i
+            while j + 1 < len(matched_vg) and matched_vg[j + 1] <= matched_vg[j] + 2:
+                j += 1
+            x_start, x_end = matched_vg[i], matched_vg[j] + 1
+            if 2 <= x_end - x_start <= 32:
+                barrier[:, max(0, x_start - 3) : min(bw, x_end + 3)] = 1
+                found = True
+            i = j + 1
+
+    # Catch outer panel frames (a crisp straight black border separating a
+    # pure-white page margin from shaded/coloured panel art, even when the
+    # black border connects to dark art, a panel corner, or is partially
+    # interrupted by inpainted lettering).
+    if bh >= 80:
+        dark_v = cv2.dilate(black, np.ones((1, 3), np.uint8)) > 0
+        col_dark = np.mean(dark_v, axis=0)
+        matched_cols: list[int] = []
+        for x in range(10, bw - 10):
+            if col_dark[x] < 0.48:
+                continue
+            lf = float(np.mean(white[:, max(0, x - 30) : x - 2]))
+            rf = float(np.mean(white[:, x + 3 : min(bw, x + 31)]))
+            if (lf >= 0.85 and rf < 0.75) or (rf >= 0.85 and lf < 0.75):
+                matched_cols.append(x)
+        i = 0
+        while i < len(matched_cols):
+            j = i
+            while j + 1 < len(matched_cols) and matched_cols[j + 1] <= matched_cols[j] + 2:
+                j += 1
+            x_start, x_end = matched_cols[i], matched_cols[j] + 1
+            if x_end - x_start <= 12:
+                barrier[:, x_start:x_end] = 1
+                found = True
+            i = j + 1
+
+    if bw >= 80:
+        dark_h = cv2.dilate(black, np.ones((3, 1), np.uint8)) > 0
+        row_dark = np.mean(dark_h, axis=1)
+        matched_rows: list[int] = []
+        for y in range(10, bh - 10):
+            if row_dark[y] < 0.48:
+                continue
+            tf = float(np.mean(white[max(0, y - 30) : y - 2, :]))
+            bf = float(np.mean(white[y + 3 : min(bh, y + 31), :]))
+            if (tf >= 0.85 and bf < 0.75) or (bf >= 0.85 and tf < 0.75):
+                matched_rows.append(y)
+        i = 0
+        while i < len(matched_rows):
+            j = i
+            while j + 1 < len(matched_rows) and matched_rows[j + 1] <= matched_rows[j] + 2:
+                j += 1
+            y_start, y_end = matched_rows[i], matched_rows[j] + 1
+            if y_end - y_start <= 12:
+                barrier[y_start:y_end, :] = 1
+                found = True
+            i = j + 1
+
     if not found:
         return None
     return cv2.dilate(barrier, np.ones((11, 11), np.uint8))
+
+
+def _combined_panel_gutter_barrier(
+    result: np.ndarray,
+    bg_image: np.ndarray | None,
+    wx1: int,
+    wy1: int,
+    wx2: int,
+    wy2: int,
+) -> np.ndarray | None:
+    """Union panel barriers from ``result`` and ``bg_image`` (when present).
+
+    OpenCV Telea can smear an outer frame line that LaMa reconstructs cleanly,
+    while LaMa can paint over a white interior gutter that Telea kept white;
+    taking their union preserves both borders.
+    """
+    bar_res = _panel_gutter_barrier(result[wy1:wy2, wx1:wx2])
+    if bg_image is None:
+        return bar_res
+    bar_bg = _panel_gutter_barrier(bg_image[wy1:wy2, wx1:wx2])
+    if bar_res is None:
+        return bar_bg
+    if bar_bg is None:
+        return bar_res
+    return np.maximum(bar_res, bar_bg)
+
+
+def _page_margin_comps(
+    labels: np.ndarray,
+    crop_gray: np.ndarray,
+    win: tuple[int, int, int, int],
+    page_shape: tuple[int, int],
+) -> set[int]:
+    """Component labels in ``labels`` that represent a blank white page margin."""
+    wx1, wy1, wx2, wy2 = win
+    page_h, page_w = page_shape
+    edge_ids: set[int] = set()
+    if wx1 == 0:
+        edge_ids.update(int(v) for v in np.unique(labels[:, 0]) if v > 0)
+    if wx2 == page_w:
+        edge_ids.update(int(v) for v in np.unique(labels[:, -1]) if v > 0)
+    if wy1 == 0:
+        edge_ids.update(int(v) for v in np.unique(labels[0, :]) if v > 0)
+    if wy2 == page_h:
+        edge_ids.update(int(v) for v in np.unique(labels[-1, :]) if v > 0)
+    margins: set[int] = set()
+    for cid in edge_ids:
+        comp = labels == cid
+        if int(np.count_nonzero(comp)) >= 100 and float(np.mean(crop_gray[comp] >= 240)) >= 0.85:
+            margins.add(cid)
+    return margins
+
+
+def _pick_own_panel_comp(
+    *,
+    labels: np.ndarray,
+    crop_gray: np.ndarray,
+    region: TextRegion,
+    win: tuple[int, int, int, int],
+    page_shape: tuple[int, int],
+) -> tuple[int, float, set[int]]:
+    """Return ``(own_comp, own_panel_share, margin_comps)`` for ``region`` inside ``win``.
+
+    Prefers non-margin panel interiors over blank white page margins so lettering
+    that slightly pokes past an outer panel frame stays anchored inside its panel.
+    """
+    wx1, wy1, wx2, wy2 = win
+    wh, ww = labels.shape
+    margins = _page_margin_comps(labels, crop_gray, win, page_shape)
+
+    own_mask = np.zeros((wh, ww), dtype=bool)
+    if region.mask is not None and region.mask.shape[:2] == (region.h, region.w):
+        rx1, ry1 = max(wx1, region.x), max(wy1, region.y)
+        rx2, ry2 = min(wx2, region.x + region.w), min(wy2, region.y + region.h)
+        if rx2 > rx1 and ry2 > ry1:
+            own_mask[ry1 - wy1 : ry2 - wy1, rx1 - wx1 : rx2 - wx1] = (
+                region.mask[
+                    ry1 - region.y : ry2 - region.y, rx1 - region.x : rx2 - region.x
+                ]
+                > 0
+            )
+    own_labels = labels[own_mask]
+    own_labels = own_labels[own_labels > 0]
+    if own_labels.size >= 20:
+        counts = np.bincount(own_labels)
+        non_margin_counts = counts.copy()
+        for m in margins:
+            if m < non_margin_counts.size:
+                non_margin_counts[m] = 0
+        nm_total = int(non_margin_counts.sum())
+        if nm_total >= max(20, int(0.25 * own_labels.size)):
+            own_comp = int(np.argmax(non_margin_counts))
+            return own_comp, float(non_margin_counts[own_comp]) / float(nm_total), margins
+        own_comp = int(np.argmax(counts))
+        return own_comp, float(counts[own_comp]) / float(own_labels.size), margins
+
+    center = _region_glyph_center(region) or (
+        region.x + region.w // 2,
+        region.y + region.h // 2,
+    )
+    lx = int(np.clip(center[0] - wx1, 0, ww - 1))
+    ly = int(np.clip(center[1] - wy1, 0, wh - 1))
+    cid = int(labels[ly, lx])
+    if cid > 0 and cid not in margins:
+        return cid, 1.0, margins
+    non_margin_free = (labels > 0) & ~np.isin(labels, list(margins)) if margins else (labels > 0)
+    ys, xs = np.nonzero(non_margin_free)
+    if ys.size >= 64:
+        k = int(np.argmin((xs - lx) ** 2 + (ys - ly) ** 2))
+        return int(labels[int(ys[k]), int(xs[k])]), 1.0, margins
+    return cid, 1.0, margins
 
 
 def _separated_by_panel_gutter(
@@ -2161,12 +2454,15 @@ def _render_crosses_panel_gutter(
     rendered_result: np.ndarray,
     result: np.ndarray,
     unit: RenderTextUnit,
+    *,
+    max_straddle_share: float = 0.55,
+    bg_image: np.ndarray | None = None,
 ) -> bool:
-    """Return True when a non-balloon render crosses a panel border.
+    """Return True when a non-balloon render crosses a panel border or outer frame.
 
-    Respects intentional artist cross-panel lettering: if the source glyphs
-    already put >= 25% of their pixels on both sides of the gutter, returns
-    False.
+    Respects genuine multi-panel straddling when source glyphs split evenly
+    across interior panels (``own_share < max_straddle_share``), while always
+    rejecting overflow past an outer panel border into a blank white page margin.
     """
     changed = np.any(rendered_result != result, axis=2)
     ys, xs = np.nonzero(changed)
@@ -2178,63 +2474,55 @@ def _render_crosses_panel_gutter(
     by1 = min(int(ys.min()), r.y)
     bx2 = max(int(xs.max()) + 1, r.x + r.w)
     by2 = max(int(ys.max()) + 1, r.y + r.h)
-    pad = max(48, int(max(bx2 - bx1, by2 - by1) * 0.5))
+    pad = max(96, int(max(bx2 - bx1, by2 - by1) * 0.5))
     wx1 = max(0, bx1 - pad)
     wy1 = max(0, by1 - pad)
     wx2 = min(page_w, bx2 + pad)
     wy2 = min(page_h, by2 + pad)
-    gutter = _panel_gutter_barrier(result[wy1:wy2, wx1:wx2])
+    gutter_img = bg_image if bg_image is not None else result
+    crop = gutter_img[wy1:wy2, wx1:wx2]
+    gutter = _combined_panel_gutter_barrier(result, bg_image, wx1, wy1, wx2, wy2)
     if gutter is None:
         return False
 
     free = (gutter == 0).astype(np.uint8)
     _, labels = cv2.connectedComponents(free, connectivity=4)
-    wh, ww = free.shape
-
-    # Determine which side(s) of the gutter the source glyphs belong to.
-    own_mask = np.zeros((wh, ww), dtype=bool)
-    if r.mask is not None and r.mask.shape[:2] == (r.h, r.w):
-        rx1, ry1 = max(wx1, r.x), max(wy1, r.y)
-        rx2, ry2 = min(wx2, r.x + r.w), min(wy2, r.y + r.h)
-        if rx2 > rx1 and ry2 > ry1:
-            own_mask[ry1 - wy1 : ry2 - wy1, rx1 - wx1 : rx2 - wx1] = (
-                r.mask[
-                    ry1 - r.y : ry2 - r.y, rx1 - r.x : rx2 - r.x
-                ]
-                > 0
-            )
-    own_labels = labels[own_mask]
-    own_labels = own_labels[own_labels > 0]
-    if own_labels.size >= 20:
-        counts = np.bincount(own_labels)
-        own_comp = int(np.argmax(counts))
-        # Artist intentionally straddled the panel border with the source SFX.
-        if counts[own_comp] < 0.75 * own_labels.size:
-            return False
-    else:
-        center = _region_glyph_center(r) or (r.x + r.w // 2, r.y + r.h // 2)
-        lx = int(np.clip(center[0] - wx1, 0, ww - 1))
-        ly = int(np.clip(center[1] - wy1, 0, wh - 1))
-        own_comp = int(labels[ly, lx])
-        if own_comp == 0:
-            return False
+    crop_gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    own_comp, own_share, margins = _pick_own_panel_comp(
+        labels=labels,
+        crop_gray=crop_gray,
+        region=r,
+        win=(wx1, wy1, wx2, wy2),
+        page_shape=(page_h, page_w),
+    )
+    if own_comp == 0:
+        return False
 
     local_changed = changed[wy1:wy2, wx1:wx2]
     drawn_total = int(np.count_nonzero(local_changed))
     if drawn_total == 0:
         return False
     drawn_labels = labels[local_changed]
+
+    # Never allow rendered text to spill past an outer panel border into a
+    # blank white page margin when the unit belongs to a panel interior.
+    if margins and own_comp not in margins:
+        in_margin = int(np.count_nonzero(np.isin(drawn_labels, list(margins))))
+        if in_margin > 12:
+            return True
+
+    if own_share < max_straddle_share:
+        return False
+
     other_side = int(np.count_nonzero((drawn_labels > 0) & (drawn_labels != own_comp)))
     if other_side > 12:
         return True
-    on_gutter = int(
-        np.count_nonzero(
-            local_changed
-            & (gutter > 0)
-            & ~(cv2.dilate(own_mask.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0)
-        )
-    )
-    return on_gutter > max(24, int(drawn_total * 0.08))
+    # Erode the 11x11 dilated barrier back to ±2 px around the exact black
+    # border / white gutter so text drawn directly over a border is caught
+    # even when a source glyph tip touched that border.
+    core_gutter = cv2.erode(gutter, np.ones((7, 7), np.uint8)) > 0
+    on_core = int(np.count_nonzero(local_changed & core_gutter))
+    return on_core > 30
 
 
 def _render_panel_clamped_sfx(
@@ -2257,13 +2545,15 @@ def _render_panel_clamped_sfx(
     center = _region_glyph_center(r) or (r.x + r.w // 2, r.y + r.h // 2)
     gx, gy = center
 
-    pad_x = max(64, int(r.w * 1.2))
-    pad_y = max(64, int(r.h * 0.8))
+    pad_x = max(110, int(r.w * 1.2))
+    pad_y = max(110, int(r.h * 1.0))
     wx1 = max(0, r.x - pad_x)
     wy1 = max(0, r.y - pad_y)
     wx2 = min(page_w, r.x + r.w + pad_x)
     wy2 = min(page_h, r.y + r.h + pad_y)
-    gutter = _panel_gutter_barrier(result[wy1:wy2, wx1:wx2])
+    gutter_img = bg_image if bg_image is not None else result
+    crop = gutter_img[wy1:wy2, wx1:wx2]
+    gutter = _combined_panel_gutter_barrier(result, bg_image, wx1, wy1, wx2, wy2)
 
     obstacles = _render_obstacle_mask(
         (page_h, page_w),
@@ -2280,35 +2570,51 @@ def _render_panel_clamped_sfx(
         free_mask &= gutter == 0
     free = free_mask.astype(np.uint8)
     wh, ww = free.shape
-    lx = int(np.clip(gx - wx1, 0, ww - 1))
-    ly = int(np.clip(gy - wy1, 0, wh - 1))
-    if not free[ly, lx]:
-        ys, xs = np.nonzero(free)
-        if ys.size < 64:
-            return result, False
-        k = int(np.argmin((xs - lx) ** 2 + (ys - ly) ** 2))
-        lx, ly = int(xs[k]), int(ys[k])
     _, labels = cv2.connectedComponents(free, connectivity=4)
-    own_panel = labels == labels[ly, lx]
+    crop_gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    own_comp, _, _ = _pick_own_panel_comp(
+        labels=labels,
+        crop_gray=crop_gray,
+        region=r,
+        win=(wx1, wy1, wx2, wy2),
+        page_shape=(page_h, page_w),
+    )
+    if own_comp == 0:
+        return result, False
+    own_panel = labels == own_comp
     if int(np.count_nonzero(own_panel)) < 64:
         return result, False
 
-    # Build a local candidate mask anchored to the source glyphs and shifted
-    # away from the gutter into the open side of the same panel.
+    # Anchor candidate boxes to the in-panel portion of the source glyphs when
+    # the source straddled a border, then shift clear of both vertical and
+    # horizontal gutters inside own_panel.
+    if r.mask is not None and r.mask.shape[:2] == (r.h, r.w):
+        rx1, ry1 = max(wx1, r.x), max(wy1, r.y)
+        rx2, ry2 = min(wx2, r.x + r.w), min(wy2, r.y + r.h)
+        if rx2 > rx1 and ry2 > ry1:
+            in_own = own_panel[ry1 - wy1 : ry2 - wy1, rx1 - wx1 : rx2 - wx1] & (
+                r.mask[ry1 - r.y : ry2 - r.y, rx1 - r.x : rx2 - r.x] > 0
+            )
+            iys, ixs = np.nonzero(in_own)
+            if ixs.size >= 16:
+                gx = rx1 + int(round(float(np.mean(ixs))))
+                gy = ry1 + int(round(float(np.mean(iys))))
+
     max_font = _source_glyph_font_size(unit)
     for w_scale, h_scale in ((1.4, 1.2), (2.2, 1.4), (3.0, 1.6)):
         cand_w = max(r.w + 24, int(round(r.w * w_scale)))
         cand_h = max(r.h + 12, int(round(r.h * h_scale)))
         # Measure available horizontal span in own_panel across the glyph band.
-        band_y1 = max(0, (r.y - wy1))
-        band_y2 = min(wh, (r.y + r.h - wy1))
+        band_y1 = max(0, min(wh - 1, (gy - r.h // 2) - wy1))
+        band_y2 = min(wh, max(band_y1 + 1, (gy + r.h // 2) - wy1))
         band_cols = np.where(np.any(own_panel[band_y1:band_y2, :], axis=0))[0]
+        if band_cols.size < 20:
+            band_cols = np.where(np.any(own_panel, axis=0))[0]
         if band_cols.size < 20:
             continue
         panel_lx1, panel_lx2 = int(band_cols[0]), int(band_cols[-1]) + 1
         bx1 = gx - cand_w // 2
         bx2 = bx1 + cand_w
-        # Shift horizontally to stay inside [wx1 + panel_lx1, wx1 + panel_lx2].
         p_x1, p_x2 = wx1 + panel_lx1, wx1 + panel_lx2
         if bx2 > p_x2:
             shift = bx2 - p_x2
@@ -2320,9 +2626,30 @@ def _render_panel_clamped_sfx(
             bx2 += shift
         bx1 = max(wx1, bx1)
         bx2 = min(wx2, bx2)
-        by1 = max(wy1, gy - cand_h // 2)
-        by2 = min(wy2, by1 + cand_h)
-        if bx2 - bx1 < 24 or by2 - by1 < 20:
+        if bx2 - bx1 < 24:
+            continue
+        # Shift vertically inside own_panel across the chosen x-span to clear
+        # horizontal panel gutters too.
+        band_rows = np.where(
+            np.any(own_panel[:, bx1 - wx1 : bx2 - wx1], axis=1)
+        )[0]
+        if band_rows.size < 20:
+            continue
+        panel_ly1, panel_ly2 = int(band_rows[0]), int(band_rows[-1]) + 1
+        by1 = gy - cand_h // 2
+        by2 = by1 + cand_h
+        p_y1, p_y2 = wy1 + panel_ly1, wy1 + panel_ly2
+        if by2 > p_y2:
+            shift = by2 - p_y2
+            by1 -= shift
+            by2 -= shift
+        if by1 < p_y1:
+            shift = p_y1 - by1
+            by1 += shift
+            by2 += shift
+        by1 = max(wy1, by1)
+        by2 = min(wy2, by2)
+        if by2 - by1 < 20:
             continue
         sub = own_panel[by1 - wy1 : by2 - wy1, bx1 - wx1 : bx2 - wx1]
         comp = sub.astype(np.uint8) * 255
